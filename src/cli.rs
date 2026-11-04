@@ -79,7 +79,7 @@ fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> 
 
 pub fn run(args: &Args, config: &Config) -> Result<()> {
     if let Some(path) = &args.dump {
-        let plugin = plugin::load_one(path)?;
+        let plugin = plugin::load_one(path, config)?;
         let (result, output) = execute(&plugin, config);
         let json = dump_json(&plugin, &result, output.as_ref());
         println!("{}", serde_json::to_string_pretty(&json)?);
@@ -90,7 +90,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             .out
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("--render-tray requires --out <png>"))?;
-        let plugin = plugin::load_one(path)?;
+        let plugin = plugin::load_one(path, config)?;
         let (result, output) = execute(&plugin, config);
         let output = output.ok_or_else(|| {
             anyhow::anyhow!(
@@ -107,7 +107,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             .header
             .first()
             .ok_or_else(|| anyhow::anyhow!("{}: no header line", plugin.name))?;
-        let scale = (2.0 * config.tray_scale).clamp(1.0, 4.0);
+        let scale = crate::tray::render::scale_for(None, config.tray_scale);
         let rendered = crate::tray::render::render_line(line, theme::current(), scale)
             .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
         rendered.image.save(out)?;
@@ -123,8 +123,11 @@ fn execute(plugin: &Plugin, config: &Config) -> (runner::RunResult, Option<crate
         reason: RefreshReason::Manual,
         cfg: config,
         theme: theme::current(),
-        shell: None,
         item_args: Vec::new(),
+        seq: 0,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_root: None,
+        cache_root: None,
     };
     let result = runner::run(&request, &child);
     let output =
@@ -138,26 +141,30 @@ fn execute(plugin: &Plugin, config: &Config) -> (runner::RunResult, Option<crate
 
 pub fn actions_for(params: &Params) -> Vec<&'static str> {
     let mut actions = Vec::new();
-    if params
-        .get("href")
-        .is_some_and(|href| !href.trim().is_empty() && href.trim() != ".")
-    {
-        actions.push("href");
-    }
-    if params
-        .get("bash")
-        .or_else(|| params.get("shell"))
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        actions.push("bash");
-    }
-    if params.bool("refresh", false) {
-        actions.push("refresh");
+    for action in crate::menu::action::plan(params) {
+        match action {
+            crate::menu::action::Action::OpenUrl(_) => actions.push("href"),
+            crate::menu::action::Action::RunBash { .. } => actions.push("bash"),
+            crate::menu::action::Action::Refresh => actions.push("refresh"),
+        }
     }
     if crate::menu::action::webview_fallback(params) {
         actions.push("webview");
     }
     actions
+}
+
+fn inline_json(line: &MenuLine) -> serde_json::Value {
+    line.inline
+        .iter()
+        .map(|symbol| {
+            json!({
+                "index": symbol.index,
+                "icon": symbol.icon,
+                "filled": symbol.filled,
+            })
+        })
+        .collect()
 }
 
 fn line_json(line: &MenuLine) -> serde_json::Value {
@@ -170,6 +177,8 @@ fn line_json(line: &MenuLine) -> serde_json::Value {
         "title": line.title,
         "params": params,
         "icon": line.icon,
+        "icon_filled": line.icon_filled,
+        "inline": inline_json(line),
         "actions": actions_for(&line.params),
     })
 }
@@ -183,6 +192,8 @@ fn item_json(item: &Item) -> serde_json::Value {
             "disabled": false,
             "checked": false,
             "icon": null,
+            "icon_filled": false,
+            "inline": [],
             "tooltip": null,
             "actions": [],
             "children": [],
@@ -203,6 +214,8 @@ fn item_json(item: &Item) -> serde_json::Value {
         "disabled": disabled,
         "checked": item.line.params.bool("checked", false),
         "icon": item.line.icon,
+        "icon_filled": item.line.icon_filled,
+        "inline": inline_json(&item.line),
         "tooltip": item.line.params.get("tooltip"),
         "actions": actions_for(&item.line.params),
         "children": item.children.iter().map(item_json).collect::<Vec<_>>(),
@@ -212,6 +225,7 @@ fn item_json(item: &Item) -> serde_json::Value {
 fn metadata_json(plugin: &Plugin) -> serde_json::Value {
     let metadata = &plugin.metadata;
     let variables: Vec<_> = plugin
+        .metadata
         .variables
         .iter()
         .map(|variable| {
@@ -285,7 +299,13 @@ fn dump_json(
             "id": plugin.id,
             "name": plugin.name,
             "entry": plugin.entry,
-            "interval_secs": plugin.interval.map(|d| d.as_secs()),
+            "interval_secs": plugin.interval.map(|d| {
+                if d.subsec_nanos() == 0 {
+                    serde_json::json!(d.as_secs())
+                } else {
+                    serde_json::json!(d.as_secs_f64())
+                }
+            }),
             "metadata": metadata_json(plugin),
         },
         "header": header,

@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::metadata::{self, Metadata, Variable};
+use crate::metadata::{self, Metadata};
 
 #[derive(Debug, Clone)]
 pub struct Plugin {
@@ -18,8 +18,6 @@ pub struct Plugin {
     pub root: PathBuf,
     pub interval: Option<Duration>,
     pub metadata: Metadata,
-    pub variables: Vec<Variable>,
-    pub enabled: bool,
 }
 
 impl Plugin {
@@ -50,6 +48,7 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
             }
         };
         let ignore = load_ignore(&root);
+        seen.insert(root.clone());
         walk(&root, &root, &ignore, config, &mut seen, &mut plugins);
     }
     plugins.sort_by(|a, b| {
@@ -143,12 +142,19 @@ fn walk(
 }
 
 fn load_file(path: &Path, root: &Path, config: &Config) -> Option<Plugin> {
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
     let canonical = path.canonicalize().ok()?;
     if !config.is_enabled(&canonical, path.strip_prefix(root).unwrap_or(path)) {
         return None;
     }
     #[cfg(unix)]
-    prepare_executable(&canonical, config.auto_chmod);
+    if !is_symlink {
+        prepare_executable(&canonical, config.auto_chmod);
+    }
+    #[cfg(not(unix))]
+    let _ = is_symlink;
     build_plugin(canonical.clone(), None, root.to_path_buf(), canonical, path)
 }
 
@@ -173,7 +179,14 @@ fn load_bundle(path: &Path, root: &Path, config: &Config) -> Option<Plugin> {
         return None;
     };
     #[cfg(unix)]
-    prepare_executable(entry, config.auto_chmod);
+    {
+        let is_symlink = fs::symlink_metadata(entry)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_symlink {
+            prepare_executable(entry, config.auto_chmod);
+        }
+    }
     build_plugin(
         canonical.clone(),
         Some(canonical),
@@ -210,9 +223,7 @@ fn build_plugin(
         bundle,
         root,
         interval,
-        variables: metadata.variables.clone(),
         metadata,
-        enabled: true,
     })
 }
 
@@ -222,9 +233,12 @@ fn prepare_executable(path: &Path, auto_chmod: bool) {
     if !auto_chmod {
         return;
     }
-    let Ok(metadata) = fs::metadata(path) else {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
     };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
     if metadata.permissions().mode() & 0o111 != 0 {
         return;
     }
@@ -272,16 +286,19 @@ fn parse_interval_component(component: &str) -> Option<Duration> {
 }
 
 /// Load a single plugin path for one-shot CLI commands.
-pub fn load_one(path: &Path) -> Result<Plugin> {
+pub fn load_one(path: &Path, config: &Config) -> Result<Plugin> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("cannot resolve plugin path {}", path.display()))?;
     let metadata = fs::metadata(&canonical)
         .with_context(|| format!("cannot read plugin {}", canonical.display()))?;
-    let root = canonical
+    let root = path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    if !config.is_enabled(&canonical, path.strip_prefix(&root).unwrap_or(path)) {
+        bail!("{}: disabled by configuration override", path.display());
+    }
     if metadata.is_dir() {
         if !canonical
             .file_name()
@@ -290,10 +307,10 @@ pub fn load_one(path: &Path) -> Result<Plugin> {
         {
             bail!("{}: not a .swiftbar bundle", canonical.display());
         }
-        load_bundle(&canonical, &root, &Config::default())
+        load_bundle(path, &root, config)
             .ok_or_else(|| anyhow::anyhow!("{}: cannot load bundle", canonical.display()))
     } else {
-        load_file(&canonical, &root, &Config::default())
+        load_file(path, &root, config)
             .ok_or_else(|| anyhow::anyhow!("{}: cannot load plugin", canonical.display()))
     }
 }
@@ -305,15 +322,18 @@ pub struct StateFile {
 }
 
 pub fn state_path() -> PathBuf {
-    dirs::data_dir()
+    crate::platform::data_root()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("state.json")
 }
 
 pub fn load_state() -> StateFile {
-    let path = state_path();
-    let Ok(text) = fs::read_to_string(&path) else {
+    load_state_from(&state_path())
+}
+
+pub fn load_state_from(path: &Path) -> StateFile {
+    let Ok(text) = fs::read_to_string(path) else {
         return StateFile::default();
     };
     match serde_json::from_str(&text) {
@@ -326,14 +346,19 @@ pub fn load_state() -> StateFile {
 }
 
 pub fn save_state(state: &StateFile) -> Result<()> {
-    let path = state_path();
+    save_state_to(state, &state_path())
+}
+
+pub fn save_state_to(state: &StateFile, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("{}", parent.display()))?;
+        crate::fsutil::create_private_dir(parent)
+            .with_context(|| format!("{}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(state)?;
     let tmp = path.with_file_name(".state.json.tmp");
-    fs::write(&tmp, text).with_context(|| format!("{}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("{}", path.display()))
+    crate::fsutil::write_private(&tmp, text.as_bytes())
+        .with_context(|| format!("{}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("{}", path.display()))
 }
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -351,7 +376,7 @@ pub fn effective_variables(plugin: &Plugin) -> BTreeMap<String, String> {
     if !plugin.metadata.environment.is_empty() {
         values.extend(plugin.metadata.environment.clone());
     }
-    for variable in &plugin.variables {
+    for variable in &plugin.metadata.variables {
         values
             .entry(variable.name.clone())
             .or_insert_with(|| variable.default.clone());

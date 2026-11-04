@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::MenuItemKind;
 use trayscripter::menu::{self, ClickAction};
 use trayscripter::metadata::Metadata;
-use trayscripter::model::Params;
 use trayscripter::plugin::Plugin;
 use trayscripter::scheduler::PluginState;
 use trayscripter::theme::Theme;
@@ -23,8 +22,6 @@ fn plugin(name: &str) -> Plugin {
         root: PathBuf::from("/tmp"),
         interval: Some(Duration::from_secs(60)),
         metadata,
-        variables: Vec::new(),
-        enabled: true,
     }
 }
 
@@ -51,6 +48,7 @@ fn menu_order_and_mapping() {
          Submenu\n-- Child | checked=true\n-- ---\n-- Disabled | disabled=true\nA & B",
     );
     let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
+    let prefix = state.plugin.fnv8();
     let items = built.menu.items();
     let labels: Vec<_> = items.iter().map(text).collect();
     assert_eq!(labels[0], "H");
@@ -62,16 +60,26 @@ fn menu_order_and_mapping() {
     assert!(labels.contains(&"Refresh".to_string()));
     assert!(labels.iter().any(|l| l.contains("Disable p")));
     assert!(labels.iter().any(|l| l.contains("Last updated")));
+    assert!(labels.iter().any(|l| l.contains("About Fixture")));
+    assert!(built.actions.contains_key(&format!("{prefix}:about")));
+    assert!(built.actions.contains_key(&format!("{prefix}:quit")));
 
-    let prefix = state.plugin.fnv8();
     assert!(matches!(
         built.actions.get(&format!("{prefix}:h0")),
         Some(ClickAction::Header { index: 0, .. })
     ));
-    assert!(matches!(
-        built.actions.get(&format!("{prefix}:0")),
-        Some(ClickAction::Item { .. })
-    ));
+    match built.actions.get(&format!("{prefix}:h0")) {
+        Some(ClickAction::Header { params, .. }) => {
+            assert_eq!(params.get("x"), Some("1"));
+        }
+        other => panic!("unexpected header action: {other:?}"),
+    }
+    match built.actions.get(&format!("{prefix}:0")) {
+        Some(ClickAction::Item { params, .. }) => {
+            assert_eq!(params.get("bash"), Some("/bin/true"));
+        }
+        other => panic!("unexpected item action: {other:?}"),
+    }
     assert!(matches!(
         built.actions.get(&format!("{prefix}:refresh")),
         Some(ClickAction::Refresh { .. })
@@ -115,7 +123,7 @@ fn disabled_item_without_action_or_children_is_disabled() {
 #[test]
 fn variables_submenu_lists_values_and_edit_action() {
     let mut state = state("H\n---\nA | bash=/bin/true");
-    state.plugin.variables =
+    state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
     let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
     let prefix = state.plugin.fnv8();
@@ -141,7 +149,6 @@ fn error_rows_are_shown() {
     state.error = Some(trayscripter::scheduler::RunError {
         message: "Plugin exited with status 3".into(),
         detail: "boom".into(),
-        last_updated: Instant::now(),
     });
     let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
     let labels: Vec<_> = built.menu.items().iter().map(text).collect();
@@ -151,12 +158,71 @@ fn error_rows_are_shown() {
     assert!(labels.iter().any(|l| l == "boom"));
 }
 
+/// Regression for N12: submenu parents keep their icon and non-empty label.
 #[test]
-fn accelerator_parsing_is_limited_to_key_parameter() {
-    let params = Params::new();
-    let mut state = state("H | key=ctrl+shift+k\n---\nA | bash=/bin/true");
-    state.plugin.variables.clear();
+fn symbol_only_submenu_keeps_a_label_and_icon() {
+    let state = state("H\n---\n:gear: Parent\n-- Child");
     let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
-    assert!(!built.menu.items().is_empty());
-    let _ = params;
+    let submenu = built
+        .menu
+        .items()
+        .into_iter()
+        .find_map(|kind| match kind {
+            MenuItemKind::Submenu(submenu) => Some(submenu),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!submenu.text().is_empty());
+}
+
+#[test]
+fn icon_wins_over_checkmark() {
+    let state = state("H\n---\nItem :gear: | checked=true bash=/bin/true");
+    let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
+    let item = built
+        .menu
+        .items()
+        .into_iter()
+        .find(|kind| text(kind).contains("Item"))
+        .unwrap();
+    assert!(matches!(item, MenuItemKind::Icon(_)));
+}
+
+#[test]
+fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
+    let mut state = state("H\n---\nA | bash=/bin/true");
+    let stem = std::env::temp_dir().join(format!("trayscripter-menu-vars-{}", std::process::id()));
+    let entry = stem.with_extension("sh");
+    state.plugin.entry = entry.clone();
+    state.plugin.metadata.variables =
+        vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
+    let vars = entry.with_file_name(format!(
+        "{}.vars.json",
+        entry.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&vars, "not json").unwrap();
+    let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
+    let variable_texts = |built: &trayscripter::menu::BuiltMenu| {
+        built
+            .menu
+            .items()
+            .into_iter()
+            .find_map(|kind| match kind {
+                MenuItemKind::Submenu(submenu) if submenu.text() == "Variables" => {
+                    Some(submenu.items().iter().map(text).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(variable_texts(&built)
+        .iter()
+        .any(|label| label.contains("Vars file error")));
+    std::fs::write(&vars, r#"{"NAME":"a&b"}"#).unwrap();
+    let built = menu::build(0, &state, Theme::Light, 2.0, Instant::now()).unwrap();
+    assert!(variable_texts(&built)
+        .iter()
+        .any(|label| label.contains("NAME = a&&b")));
+    let _ = std::fs::remove_file(vars);
+    let _ = std::fs::remove_file(entry);
 }

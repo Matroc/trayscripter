@@ -10,3 +10,6 @@ xbar reference implementations.
 Bundled Phosphor icon fonts and stylesheet:
 Copyright (c) Phosphor Icons, MIT licensed.
 See assets/phosphor/LICENSE.
+
+Additional attribution and third-party licence texts are in THIRD_PARTY.md.
+The emojis crate uses (MIT OR Apache-2.0) AND Unicode-3.0.

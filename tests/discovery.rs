@@ -86,6 +86,44 @@ fn symlink_cycles_are_broken_and_targets_deduplicated() {
     assert_eq!(plugins[0].name, "a");
 }
 
+/// Regression for N1/F01: one-shot loads must not chmod a symlink target.
+#[cfg(unix)]
+#[test]
+fn symlinked_plugin_does_not_chmod_its_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = common::temp_dir("discovery-symlink-mode");
+    let root = base.join("plugins");
+    std::fs::create_dir_all(&root).unwrap();
+    let secret = base.join("secret");
+    common::write_raw(&secret, "#!/bin/sh\necho secret\n");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("p.1m.sh")).unwrap();
+    let plugins = discover(&root);
+    assert_eq!(plugins.len(), 1);
+    let loaded = plugin::load_one(&root.join("p.1m.sh"), &Config::default()).unwrap();
+    assert_eq!(loaded.name, "p");
+    let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn one_shot_load_reports_configuration_disables() {
+    let root = common::temp_dir("discovery-load-disabled");
+    common::write(&root.join("off.1m.sh"), "#!/bin/sh\necho off\n");
+    let config = Config {
+        plugin_dirs: vec![root.clone()],
+        overrides: vec![trayscripter::config::Override {
+            path: "off.1m.sh".into(),
+            enabled: Some(false),
+        }],
+        ..Config::default()
+    };
+    let error = plugin::load_one(&root.join("off.1m.sh"), &config).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("disabled by configuration override"));
+}
+
 #[test]
 fn metadata_and_variable_suffix_are_not_plugins() {
     let root = common::temp_dir("discovery-suffix");

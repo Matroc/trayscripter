@@ -1,3 +1,5 @@
+use base64::Engine;
+
 use trayscripter::icons;
 
 #[test]
@@ -76,6 +78,23 @@ fn template_images_become_monochrome() {
     .unwrap();
     assert_eq!(image.dimensions(), (4, 4));
     assert!(image.pixels().all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+}
+
+#[test]
+fn oversized_images_are_rejected() {
+    let image = image::RgbaImage::from_pixel(9000, 1, image::Rgba([0, 0, 0, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let error = icons::decode_image(
+        &encoded,
+        trayscripter::theme::Theme::Light,
+        [0, 0, 0],
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("too large"), "{error}");
 }
 
 #[test]

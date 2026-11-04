@@ -11,17 +11,28 @@
 - If the architecture cannot be implemented as written, or the implementation would need a different mechanism, structure, API, name or scope: stop, explain the obstacle, present the options with consequences, and wait for the user. Do not deviate silently.
 - If code and architecture diverge, treat it as a process breach: report it immediately, state the divergence, and ask how to remedy it before continuing.
 
+## Documentation
+
+- `ARCHITECTURE.md` is the developer-facing ground truth for how the project is built.
+- `README.md` is the new-user document: install, configuration and usage.
+- `docs/` contains deeper developer/operations material.
+- `AGENTS.md` (this file) defines how AI agents work in and around the project.
+- `PROBLEMS.md` contains only known problems for the current milestone. It is empty at milestone completion.
+- Reviews are a process step, not a repository artifact. Do not create a `reviews/` directory or milestone review reports.
+
 ## Milestones
 
 - Work proceeds milestone by milestone in the order in `ARCHITECTURE.md`.
-- A milestone is finished only after: implementation, tests, the review phase, all review findings resolved, and the user's verification/acceptance.
+- A milestone is finished only after: implementation, tests, the review phase, all review findings resolved or accepted, an empty `PROBLEMS.md`, and the user's verification/acceptance.
 
 ## Review phase
 
-- Before a milestone is finished, run a dedicated review pass over the whole codebase, with the milestone's changes as the main focus.
-- The author of the code does not sign off their own review. Use a separate reviewer pass/agent and have it produce `reviews/milestone-<N>.md`.
-- Review dimensions: correctness, quality, maintainability, stability, architecture adherence, testability, test quality and coverage, error handling, resource ownership (processes, threads, windows, file handles), platform `cfg` correctness, security (HTML escaping, argument passing, path handling), documentation accuracy, dead code, dependency/licence hygiene.
-- Every finding is recorded with severity, file:line, mechanism and resolution. A milestone cannot be finished with an open finding; fix it or obtain the user's explicit decision to defer it.
+- Before a milestone is finished, run a dedicated adversarial review over the whole codebase, with the milestone's changes as the main focus.
+- The author of the code does not sign off their own review. Use a separate reviewer pass/agent or the user.
+- Reviews are process, not repository artifacts: do not write review reports into the repository. Active findings live in `PROBLEMS.md` until they are resolved.
+- Review dimensions: correctness, quality, maintainability, stability, architecture adherence, testability, test quality and coverage, error handling, resource ownership (processes, threads, windows, file handles), platform `cfg` correctness, security (argument passing, path handling), documentation accuracy, dead code, dependency/licence hygiene.
+- A finding is closed when the implementer and a second reviewer (an adversarial reviewer or the user) agree that it is fixed or safe to remove. Remove its `PROBLEMS.md` entry only after both acknowledge it.
+- A milestone cannot finish with an open entry in `PROBLEMS.md`; fix it, obtain the user's explicit decision to defer it, or remove it after the two acknowledgements above.
 
 ## Testing
 
@@ -36,7 +47,8 @@
 
 - Never ignore, suppress, swallow, special-case away or work around a problem.
 - Reproduce it, identify the mechanism, fix the cause where it lives, and add a regression check where practical.
-- Record every problem in `PROBLEMS.md` (symptom, reproduction, mechanism, status, fix). Appending to `PROBLEMS.md` needs no approval; changing `ARCHITECTURE.md` does.
+- Record every confirmed problem in `PROBLEMS.md` (symptom, reproduction, mechanism, status, fix). Appending to `PROBLEMS.md` needs no approval; changing `ARCHITECTURE.md` does.
+- Keep only current-milestone entries. Fixed entries are removed after the implementer and a second reviewer (adversarial reviewer or user) both acknowledge them as solved or ready to delete. `PROBLEMS.md` is empty at milestone completion.
 - If the root cause is outside the project or the correct fix is unclear or larger than the task, stop and present the situation to the user.
 
 ## Marking features implemented
@@ -47,7 +59,7 @@
 
 ## Interaction boundary
 
-- The AI may write code, tests, documentation and reviews in the working tree, and run local builds/tests/analysis.
+- The AI may write code, tests and documentation in the working tree, perform review passes, and run local builds/tests/analysis.
 - The AI MUST NOT, on its own: create commits or branches, push, open/close/comment on issues or pull requests, contact maintainers, send email, publish packages or releases, deploy, or perform any other external or irreversible action.
 - All interaction with the project and the outside world goes through the user, who acts at their own responsibility. Prepare the exact command/action and hand it to the user instead of running it.
 

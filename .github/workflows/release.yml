@@ -52,7 +52,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/trayscripter dist/
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter
+          cp LICENSE NOTICE THIRD_PARTY.md dist/
+          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter LICENSE NOTICE THIRD_PARTY.md
 
       - name: Package macOS
         if: runner.os == 'macOS'
@@ -72,7 +73,8 @@ jobs:
           </dict>
           </plist>
           PLIST
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.app
+          cp LICENSE NOTICE THIRD_PARTY.md dist/
+          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.app LICENSE NOTICE THIRD_PARTY.md
 
       - name: Package Windows
         if: runner.os == 'Windows'
@@ -80,7 +82,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/trayscripter.exe dist/
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.exe
+          cp LICENSE NOTICE THIRD_PARTY.md dist/
+          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.exe LICENSE NOTICE THIRD_PARTY.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -15,8 +15,6 @@ fn plugin(interval: Option<Duration>) -> Plugin {
         root: PathBuf::from("/tmp"),
         interval,
         metadata: Metadata::default(),
-        variables: Vec::new(),
-        enabled: true,
     }
 }
 
@@ -120,9 +118,15 @@ fn state_file_roundtrip_is_json() {
     let state = trayscripter::plugin::StateFile {
         disabled: vec!["/a".into(), "/b".into()],
     };
-    let json = serde_json::to_string_pretty(&state).unwrap();
-    assert!(json.contains("\"disabled\""));
-    let parsed: trayscripter::plugin::StateFile = serde_json::from_str(&json).unwrap();
+    let path = dir.join("state.json");
+    trayscripter::plugin::save_state_to(&state, &path).unwrap();
+    let parsed = trayscripter::plugin::load_state_from(&path);
     assert_eq!(parsed.disabled, ["/a", "/b"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

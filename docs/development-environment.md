@@ -7,7 +7,7 @@
 | Distribution | Manjaro ARM |
 | `PRETTY_NAME` | `Manjaro ARM` |
 | Architecture | `aarch64` |
-| Kernel | `6.16.10-200.fc42.aarch64` |
+| Kernel | `6.16.10-200.fc42.aarch64` (Fedora-built kernel string on Manjaro ARM) |
 | Rust | `rustc 1.90.0 (1159e78c4 2025-09-14)` |
 | Cargo | `cargo 1.90.0 (840b83a10 2025-07-30)` |
 | GTK 3 | `3.24.41` |
@@ -26,9 +26,13 @@
 | Rust std `x86_64-pc-windows-msvc` | `1.90.0` | `rustup target add x86_64-pc-windows-msvc` | `cargo check`/`cargo clippy` for the Windows `cfg` paths | no (`rustup`) |
 | Rust std `aarch64-apple-darwin` | `1.90.0` | `rustup target add aarch64-apple-darwin` | `cargo check`/`cargo clippy` for the macOS `cfg` paths | no (`rustup`) |
 | `oniguruma` | `6.9.9-1` | installed as a `jq` dependency | Regular-expression library used by `jq` | yes (`pacman`) |
+| `sway` | `1:1.9-1` | `pacman -S --noconfirm sway` | Headless Wayland compositor for Linux tray verification | yes (`pacman`) |
+| `waybar` | `0.9.24-3` | `pacman -S --noconfirm waybar` | StatusNotifier tray host for Linux verification | yes (`pacman`) |
+| `grim` | `1.4.1-1` | `pacman -S --noconfirm grim` | Screenshot capture for headless tray verification | yes (`pacman`) |
 
 ## Notes
 
 - `rustup` set `1.90.0` as the default toolchain; `rustc --version` reports 1.90.0 in a fresh shell.
 - No WebKitGTK or other dependency used only by planned features is installed.
-- Nix is not installed in this VM. Nix flake checks are run by the user on Nix machines and are reported as unverified in the hand-off.
+- The installed `sway` binary carries `cap_sys_nice`, which the container's bounding set lacks; Linux tray verification runs a capability-free copy from `/tmp`. The packaged executable itself is not modified.
+- Nix 2.35.4 is installed in this VM. Flake checks are still blocked by repository ownership/evaluation state and are reported as unverified until run from a normal checkout.

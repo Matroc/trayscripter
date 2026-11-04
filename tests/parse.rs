@@ -46,14 +46,40 @@ fn crlf_is_normalised() {
 }
 
 #[test]
+fn inline_symbols_and_fill_variants_are_preserved() {
+    let out = parse_output("CPU :thermometer: 50% :warning.fill: hot");
+    let line = &out.header[0];
+    assert_eq!(line.title, "CPU  50%  hot");
+    assert_eq!(line.icon.as_deref(), Some("thermometer"));
+    assert_eq!(line.inline.len(), 1);
+    assert_eq!(line.inline[0].icon, "warning");
+    assert!(line.inline[0].filled);
+
+    let filled = parse_output(":warning.fill:");
+    assert_eq!(filled.header[0].icon.as_deref(), Some("warning"));
+    assert!(filled.header[0].icon_filled);
+}
+
+/// Regression for N3: emoji expansion must shift inline symbol offsets.
+#[test]
+fn emoji_expansion_shifts_inline_symbol_positions() {
+    let out = parse_output("Done :smile: ok :gear: more :bell: end");
+    let line = &out.header[0];
+    assert_eq!(line.title, "Done 😄 ok  more  end");
+    assert_eq!(line.inline.len(), 1);
+    assert_eq!(line.inline[0].icon, "bell");
+    assert!(line.inline[0].index < line.title.chars().count());
+    assert!(line.inline[0].index > 10);
+}
+
+#[test]
 fn text_pipeline_runs_in_order() {
-    let out = parse_output("**bold** :warning: :smile:  | ansi=true md=true length=20");
-    let title = &out.header[0].title;
-    assert!(title.chars().count() <= 21, "{title}");
-    assert!(!title.contains("**"), "{title}");
-    let mut out = parse_output("plain :smile:");
-    let line = out.header.remove(0);
-    assert!(!line.title.contains(":smile:"), "{}", line.title);
+    let out = parse_output("**bold** :warning: :smile: | ansi=true md=true length=20");
+    let line = &out.header[0];
+    assert_eq!(line.title, "bold  😄");
+    assert_eq!(line.icon.as_deref(), Some("warning"));
+    let line = parse_output("plain :smile:").header.remove(0);
+    assert_eq!(line.title, "plain 😄");
 }
 
 #[test]

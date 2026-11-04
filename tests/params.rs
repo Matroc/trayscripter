@@ -30,10 +30,24 @@ fn unknown_keys_are_stored() {
 }
 
 #[test]
+fn spaces_around_equals_are_accepted() {
+    let params = parse_params("tooltip = \"hello\" refresh = true");
+    assert_eq!(params.get("tooltip"), Some("hello"));
+    assert!(params.bool("refresh", false));
+}
+
+#[test]
 fn tokeniser_stops_when_a_key_has_no_equals() {
     let params = parse_params("a=1 broken b=2");
     assert_eq!(params.get("a"), Some("1"));
     assert_eq!(params.get("b"), None);
+}
+
+#[test]
+fn stdin_is_not_reported_as_an_executable_action() {
+    let mut params = Params::new();
+    params.insert("stdin", "x");
+    assert!(!trayscripter::model::has_action(&params));
 }
 
 #[test]
@@ -68,7 +82,10 @@ fn alternate_is_parsed_and_attached() {
 
 #[test]
 fn separators_have_no_action() {
-    let out = trayscripter::parse::parse_output("H\n---\nA\n-- ---");
+    let out = trayscripter::parse::parse_output("H\n---\nItem | refresh=true\n-- ---");
+    assert!(trayscripter::model::has_action(&out.body[0].line.params));
     assert!(out.body[0].children[0].separator);
-    assert!(!trayscripter::model::has_action(&Params::new()));
+    assert!(!trayscripter::model::has_action(
+        &out.body[0].children[0].line.params
+    ));
 }

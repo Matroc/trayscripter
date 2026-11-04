@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,6 +8,8 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 
 use crate::config::Config;
+use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
 use crate::menu::{self, ClickAction};
 use crate::model::has_action;
 use crate::plugin;
@@ -34,25 +38,30 @@ struct App {
     config: Config,
     states: Vec<PluginState>,
     trays: Vec<Option<Tray>>,
+    app_tray: Option<Tray>,
     actions: HashMap<String, ClickAction>,
+    disabled: HashSet<String>,
     proxy: EventLoopProxy<UserEvent>,
     theme: Theme,
     last_cycle: Instant,
     last_theme_poll: Instant,
     logged_webview: HashSet<String>,
+    action_registry: Arc<menu::action::ActionRegistry>,
     #[cfg(target_os = "linux")]
     logged_refresh_on_open: HashSet<String>,
-    pending_menu_open: Option<usize>,
+    pending_menu_open: HashSet<usize>,
+    app_menu_key: Option<u64>,
     scale: f32,
 }
 
 impl App {
     fn new(config: Config, proxy: EventLoopProxy<UserEvent>, scale: f32) -> Self {
         let state_file = plugin::load_state();
+        let disabled: HashSet<String> = state_file.disabled.into_iter().collect();
         let states: Vec<PluginState> = plugin::discover(&config)
             .into_iter()
             .map(|plugin| {
-                let enabled = !state_file.disabled.iter().any(|id| id == &plugin.id);
+                let enabled = !disabled.contains(&plugin.id);
                 if !enabled {
                     log::info!("{} is disabled", plugin.name);
                 }
@@ -64,44 +73,164 @@ impl App {
             config,
             states,
             trays,
+            app_tray: None,
             actions: HashMap::new(),
+            disabled,
             proxy,
             theme: theme::current(),
             last_cycle: Instant::now(),
             last_theme_poll: Instant::now(),
             logged_webview: HashSet::new(),
+            action_registry: Arc::new(menu::action::ActionRegistry::default()),
             #[cfg(target_os = "linux")]
             logged_refresh_on_open: HashSet::new(),
-            pending_menu_open: None,
+            pending_menu_open: HashSet::new(),
+            app_menu_key: None,
             scale,
         }
     }
 
     fn initialize(&mut self) {
         for index in 0..self.states.len() {
-            if let Ok(built) = menu::build(
+            match menu::build(
                 index,
                 &self.states[index],
                 self.theme,
                 self.scale,
                 Instant::now(),
             ) {
-                self.actions.extend(built.actions);
-                let tray = tray::create(&self.states[index], self.theme, self.scale, built.menu);
-                if let Some(tray) = &tray {
-                    self.apply_click_policy(index, tray);
+                Ok(built) => {
+                    self.actions.extend(built.actions);
+                    let tray =
+                        tray::create(&self.states[index], self.theme, self.scale, built.menu);
+                    if let Some(tray) = &tray {
+                        self.apply_click_policy(index, tray);
+                    }
+                    self.trays[index] = tray;
                 }
-                self.trays[index] = tray;
+                Err(e) => log::warn!(
+                    "cannot build menu for {}: {e}",
+                    self.states[index].plugin.name
+                ),
             }
             if self.states[index].enabled {
                 self.start_run(index, RefreshReason::FirstLaunch);
             }
         }
+        self.update_app_tray();
+    }
+
+    fn build_app_menu(&mut self) -> Option<Menu> {
+        let menu = Menu::new();
+        let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+        items.push(Box::new(MenuItem::new("trayscripter", false, None)));
+        items.push(Box::new(PredefinedMenuItem::separator()));
+
+        let refresh_id = "app:refresh".to_string();
+        self.actions
+            .insert(refresh_id.clone(), ClickAction::RefreshAll);
+        items.push(Box::new(MenuItem::with_id(
+            refresh_id,
+            "Refresh all",
+            true,
+            None,
+        )));
+
+        let mut plugin_items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+        for (index, state) in self.states.iter().enumerate() {
+            let id = format!("app:toggle:{index}");
+            self.actions
+                .insert(id.clone(), ClickAction::Toggle { plugin: index });
+            let label = if state.enabled {
+                format!("Disable {}", state.plugin.name)
+            } else {
+                format!("Enable {}", state.plugin.name)
+            };
+            plugin_items.push(Box::new(MenuItem::with_id(
+                id,
+                menu::escape_text(&label, false),
+                true,
+                None,
+            )));
+        }
+        if plugin_items.is_empty() {
+            plugin_items.push(Box::new(MenuItem::new("No plugins found", false, None)));
+        }
+        let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+            plugin_items.iter().map(|item| item.as_ref()).collect();
+        match Submenu::with_items("Plugins", true, &refs) {
+            Ok(submenu) => items.push(Box::new(submenu)),
+            Err(e) => log::warn!("cannot build app Plugins submenu: {e}"),
+        }
+
+        items.push(Box::new(PredefinedMenuItem::separator()));
+        let quit_id = "app:quit".to_string();
+        self.actions.insert(quit_id.clone(), ClickAction::Quit);
+        items.push(Box::new(MenuItem::with_id(
+            quit_id,
+            "Quit trayscripter",
+            true,
+            None,
+        )));
+
+        let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+            items.iter().map(|item| item.as_ref()).collect();
+        if let Err(e) = menu.append_items(&refs) {
+            log::warn!("cannot build app menu: {e}");
+            return None;
+        }
+        Some(menu)
+    }
+
+    fn any_plugin_tray_visible(&self) -> bool {
+        self.states.iter().enumerate().any(|(index, state)| {
+            state.enabled
+                && self
+                    .trays
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|tray| tray.visible)
+        })
+    }
+
+    fn app_menu_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.config.always_show_app_tray.hash(&mut hasher);
+        self.states.len().hash(&mut hasher);
+        for state in &self.states {
+            state.plugin.id.hash(&mut hasher);
+            state.plugin.name.hash(&mut hasher);
+            state.enabled.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn update_app_tray(&mut self) {
+        let should_show = self.config.always_show_app_tray || !self.any_plugin_tray_visible();
+        if !should_show {
+            if let Some(tray) = &self.app_tray {
+                let _ = tray.icon.set_visible(false);
+            }
+            return;
+        }
+        let signature = self.app_menu_signature();
+        if self.app_tray.is_none() || self.app_menu_key != Some(signature) {
+            let Some(menu) = self.build_app_menu() else {
+                return;
+            };
+            if let Some(tray) = &self.app_tray {
+                tray.icon.set_menu(Some(Box::new(menu)));
+            } else {
+                self.app_tray = tray::create_app(self.theme, self.scale, menu);
+            }
+            self.app_menu_key = Some(signature);
+        }
+        if let Some(tray) = &self.app_tray {
+            let _ = tray.icon.set_visible(true);
+        }
     }
 
     fn rebuild_menu(&mut self, index: usize) {
-        let prefix = self.states[index].plugin.fnv8();
-        self.actions.retain(|id, _| !id.starts_with(&prefix));
         let Ok(built) = menu::build(
             index,
             &self.states[index],
@@ -112,30 +241,37 @@ impl App {
             log::warn!("cannot build menu for {}", self.states[index].plugin.name);
             return;
         };
+        let prefix = self.states[index].plugin.fnv8();
+        self.actions.retain(|id, _| !id.starts_with(&prefix));
         self.actions.extend(built.actions);
         if let Some(Some(tray)) = self.trays.get(index) {
             tray.icon.set_menu(Some(Box::new(built.menu)));
             self.apply_click_policy(index, tray);
+        } else {
+            let tray = tray::create(&self.states[index], self.theme, self.scale, built.menu);
+            if let Some(tray) = &tray {
+                self.apply_click_policy(index, tray);
+            }
+            self.trays[index] = tray;
         }
     }
 
     fn apply_click_policy(&self, index: usize, tray: &Tray) {
-        #[cfg(not(target_os = "linux"))]
-        if self.states[index].plugin.metadata.refresh_on_open {
-            tray.icon.set_show_menu_on_left_click(false);
-            tray.icon.set_show_menu_on_right_click(false);
-            return;
-        }
         let header_action = self.states[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
-        tray.icon.set_show_menu_on_left_click(!header_action);
-        tray.icon.set_show_menu_on_right_click(true);
+        let (left, right) = click_policy(
+            self.states[index].plugin.metadata.refresh_on_open,
+            header_action,
+        );
+        tray.icon.set_show_menu_on_left_click(left);
+        tray.icon.set_show_menu_on_right_click(right);
     }
 
     fn update_tray(&mut self, index: usize) {
         if !self.states[index].enabled {
-            if let Some(Some(tray)) = self.trays.get(index) {
+            if let Some(Some(tray)) = self.trays.get_mut(index) {
+                tray.visible = false;
                 let _ = tray.icon.set_visible(false);
             }
             return;
@@ -143,10 +279,14 @@ impl App {
         let header_action = self.states[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
+        let (left, right) = click_policy(
+            self.states[index].plugin.metadata.refresh_on_open,
+            header_action,
+        );
         if let Some(Some(tray)) = self.trays.get_mut(index) {
             tray::update(tray, &self.states[index], self.theme, self.scale);
-            tray.icon.set_show_menu_on_left_click(!header_action);
-            tray.icon.set_show_menu_on_right_click(true);
+            tray.icon.set_show_menu_on_left_click(left);
+            tray.icon.set_show_menu_on_right_click(right);
         }
     }
 
@@ -156,15 +296,18 @@ impl App {
             return;
         }
         if state.running {
+            state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
-                if let Some(pid) = *slot {
-                    runner::kill_tree(pid);
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
                 }
             }
         }
         state.running = true;
         state.run_seq = state.run_seq.wrapping_add(1);
         let seq = state.run_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.cancel = Arc::clone(&cancel);
         let plugin = state.plugin.clone();
         let config = self.config.clone();
         let child = Arc::clone(&state.child);
@@ -176,8 +319,11 @@ impl App {
                 reason,
                 cfg: &config,
                 theme,
-                shell: None,
                 item_args: Vec::new(),
+                seq,
+                cancel,
+                data_root: None,
+                cache_root: None,
             };
             let result = runner::run(&request, &child);
             let _ = proxy.send_event(UserEvent::RunDone {
@@ -190,10 +336,12 @@ impl App {
     }
 
     fn kill_all(&mut self) {
+        self.action_registry.kill_all();
         for state in &mut self.states {
+            state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
-                if let Some(pid) = *slot {
-                    runner::kill_tree(pid);
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
                 }
             }
         }
@@ -205,31 +353,37 @@ impl App {
             return;
         };
         match action {
-            ClickAction::Header { plugin, index } => {
-                let params = self
-                    .states
-                    .get(plugin)
-                    .and_then(|state| state.output.as_ref())
-                    .and_then(|output| output.header.get(index))
-                    .map(|line| line.params.clone());
-                if let Some(params) = params {
-                    self.run_actions(plugin, &params);
-                }
+            ClickAction::Header { plugin, params, .. } => {
+                self.run_actions(plugin, &params);
             }
-            ClickAction::Item { plugin, path } => {
-                let params = self
-                    .states
-                    .get(plugin)
-                    .and_then(|state| state.output.as_ref())
-                    .and_then(|output| item_at(&output.body, &path))
-                    .map(|item| item.line.params.clone());
-                if let Some(params) = params {
-                    self.run_actions(plugin, &params);
-                }
+            ClickAction::Item { plugin, params, .. } => {
+                self.run_actions(plugin, &params);
             }
             ClickAction::Refresh { plugin } => self.start_run(plugin, RefreshReason::Manual),
+            ClickAction::RefreshAll => {
+                for index in 0..self.states.len() {
+                    if self.states[index].enabled {
+                        self.start_run(index, RefreshReason::Manual);
+                    }
+                }
+            }
             ClickAction::Toggle { plugin } => self.toggle(plugin),
             ClickAction::EditVars { plugin } => self.edit_vars(plugin),
+            ClickAction::About { plugin } => {
+                let metadata = &self.states[plugin].plugin.metadata;
+                if !metadata.about_url.is_empty() {
+                    if let Err(e) = crate::platform::open_url(&metadata.about_url) {
+                        log::warn!("cannot open {}: {e}", metadata.about_url);
+                    }
+                } else {
+                    log::info!(
+                        "{} {}: {}",
+                        metadata.title,
+                        metadata.version,
+                        metadata.description
+                    );
+                }
+            }
             ClickAction::Quit => {
                 self.kill_all();
                 std::process::exit(0);
@@ -256,46 +410,62 @@ impl App {
                 reason: RefreshReason::Manual,
             });
         });
-        menu::action::spawn(actions, plugin, self.config.clone(), self.theme, callback);
+        menu::action::spawn(
+            actions,
+            plugin,
+            self.config.clone(),
+            self.theme,
+            callback,
+            Arc::clone(&self.action_registry),
+        );
     }
 
     fn toggle(&mut self, index: usize) {
-        let state = &mut self.states[index];
-        state.enabled = !state.enabled;
-        if !state.enabled {
-            state.run_seq = state.run_seq.wrapping_add(1);
-            if let Ok(slot) = state.child.lock() {
-                if let Some(pid) = *slot {
-                    runner::kill_tree(pid);
+        let enabled = {
+            let state = &mut self.states[index];
+            state.enabled = !state.enabled;
+            if !state.enabled {
+                state.run_seq = state.run_seq.wrapping_add(1);
+                state.cancel.store(true, Ordering::SeqCst);
+                if let Ok(slot) = state.child.lock() {
+                    if let Some(handle) = *slot {
+                        runner::kill_tree(handle.pid);
+                    }
                 }
+                state.running = false;
             }
-            state.running = false;
-            if let Some(Some(tray)) = self.trays.get(index) {
-                let _ = tray.icon.set_visible(false);
-            }
-        } else {
+            state.enabled
+        };
+        let plugin_id = self.states[index].plugin.id.clone();
+        if !enabled {
+            self.pending_menu_open.remove(&index);
+        }
+        if enabled {
+            self.disabled.remove(&plugin_id);
             if let Some(Some(tray)) = self.trays.get(index) {
                 let _ = tray.icon.set_visible(true);
             }
             self.start_run(index, RefreshReason::Manual);
+        } else {
+            self.disabled.insert(plugin_id);
+            if let Some(Some(tray)) = self.trays.get(index) {
+                let _ = tray.icon.set_visible(false);
+            }
         }
-        let disabled: Vec<String> = self
-            .states
-            .iter()
-            .filter(|state| !state.enabled)
-            .map(|state| state.plugin.id.clone())
-            .collect();
+        let mut disabled: Vec<String> = self.disabled.iter().cloned().collect();
+        disabled.sort();
         if let Err(e) = plugin::save_state(&plugin::StateFile { disabled }) {
             log::warn!("cannot save state: {e}");
         }
         self.rebuild_menu(index);
         self.update_tray(index);
+        self.update_app_tray();
     }
 
     fn edit_vars(&mut self, index: usize) {
         let plugin = &self.states[index].plugin;
         let path = plugin.vars_path();
-        match crate::metadata::ensure_vars_file(&path, &plugin.variables) {
+        match crate::metadata::ensure_vars_file(&path, &plugin.metadata.variables) {
             Ok(path) => {
                 if let Err(e) = crate::platform::open_url(&path.to_string_lossy()) {
                     log::warn!("cannot open {}: {e}", path.display());
@@ -340,8 +510,12 @@ impl App {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                if self.pending_menu_open != Some(index) {
-                    self.pending_menu_open = Some(index);
+                if let Some(params) = &header_params {
+                    if has_action(params) {
+                        self.run_actions(index, params);
+                    }
+                }
+                if self.pending_menu_open.insert(index) {
                     self.start_run(index, RefreshReason::MenuOpen);
                 }
                 return;
@@ -368,6 +542,7 @@ impl App {
                 self.states[index].advance_cycle();
                 self.update_tray(index);
             }
+            self.update_app_tray();
         }
         if now.duration_since(self.last_theme_poll) >= Duration::from_secs(5) {
             self.last_theme_poll = now;
@@ -375,20 +550,28 @@ impl App {
             if detected != self.theme {
                 self.theme = detected;
                 for index in 0..self.states.len() {
+                    self.rebuild_menu(index);
                     self.update_tray(index);
                 }
+                self.update_app_tray();
             }
         }
     }
 }
 
-fn item_at<'a>(items: &'a [crate::model::Item], path: &[usize]) -> Option<&'a crate::model::Item> {
-    let (first, rest) = path.split_first()?;
-    let item = items.get(*first)?;
-    if rest.is_empty() {
-        Some(item)
-    } else {
-        item_at(&item.children, rest)
+fn click_policy(refresh_on_open: bool, header_action: bool) -> (bool, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = refresh_on_open;
+        (!header_action, true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if refresh_on_open {
+            (false, false)
+        } else {
+            (!header_action, true)
+        }
     }
 }
 
@@ -400,11 +583,12 @@ pub fn run(config: Config) -> anyhow::Result<()> {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
-    let scale = event_loop
-        .primary_monitor()
-        .map(|monitor| monitor.scale_factor() as f32 * config.tray_scale)
-        .unwrap_or(2.0 * config.tray_scale)
-        .clamp(1.0, 4.0);
+    let scale = crate::tray::render::scale_for(
+        event_loop
+            .primary_monitor()
+            .map(|monitor| monitor.scale_factor()),
+        config.tray_scale,
+    );
     let proxy = event_loop.create_proxy();
     let menu_proxy = proxy.clone();
     tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
@@ -449,8 +633,8 @@ pub fn run(config: Config) -> anyhow::Result<()> {
                 }
                 app.rebuild_menu(plugin);
                 app.update_tray(plugin);
-                if app.pending_menu_open == Some(plugin) {
-                    app.pending_menu_open = None;
+                app.update_app_tray();
+                if app.pending_menu_open.remove(&plugin) {
                     #[cfg(not(target_os = "linux"))]
                     if let Some(Some(tray)) = app.trays.get(plugin) {
                         tray.icon.show_menu();
@@ -465,4 +649,24 @@ pub fn run(config: Config) -> anyhow::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::click_policy;
+
+    #[test]
+    fn click_policy_matrix() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(click_policy(true, true), (false, true));
+            assert_eq!(click_policy(true, false), (true, true));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(click_policy(true, true), (false, false));
+            assert_eq!(click_policy(true, false), (false, false));
+            assert_eq!(click_policy(false, false), (true, true));
+        }
+    }
 }

@@ -21,16 +21,23 @@ fn main() {
         return;
     }
 
-    let mut config = match config::Config::load(args.config.as_deref()) {
+    let mut config = match config::Config::load_raw(args.config.as_deref()) {
         Ok(config) => config,
         Err(e) => {
             eprintln!("trayscripter: {e:#}");
             std::process::exit(1);
         }
     };
+    let level = args.log_level.as_deref().unwrap_or(&config.log_level);
+    if !config::valid_log_level(level) {
+        eprintln!(
+            "trayscripter: invalid log level {level:?}; use trace, debug, info, warn or error"
+        );
+        std::process::exit(2);
+    }
+    setup_logging(level);
     config.set_plugin_dirs(args.plugin_dirs.clone());
     config.normalize();
-    setup_logging(args.log_level.as_deref().unwrap_or(&config.log_level));
 
     if let Err(e) = run(&args, &config) {
         log::error!("{e:#}");
@@ -52,7 +59,7 @@ fn setup_logging(level: &str) {
     builder.parse_filters(&std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string()));
     #[cfg(all(windows, not(debug_assertions)))]
     {
-        if let Some(dir) = dirs::data_dir() {
+        if let Some(dir) = trayscripter::platform::data_root() {
             let dir = dir.join("trayscripter").join("logs");
             if std::fs::create_dir_all(&dir).is_ok() {
                 if let Ok(file) = std::fs::OpenOptions::new()

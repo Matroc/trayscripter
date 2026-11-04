@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
-
 use anstyle_parse::{Parser, Perform};
 
-use crate::model::{Item, MenuLine, Output, Params};
+use crate::model::{InlineSymbol, Item, MenuLine, Output, Params};
 
 /// Parse a plugin's stdout into header lines and a body tree.
 pub fn parse_output(raw: &str) -> Output {
@@ -126,7 +124,22 @@ pub fn parse_params(input: &str) -> Params {
             break;
         }
         let key_start = i;
-        while i < chars.len() && chars[i] != '=' && chars[i] != ' ' && chars[i] != '\t' {
+        while i < chars.len() {
+            if chars[i] == '=' {
+                break;
+            }
+            if chars[i] == ' ' || chars[i] == '\t' {
+                let mut j = i;
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '=' {
+                    i = j;
+                    break;
+                }
+                i = chars.len();
+                break;
+            }
             i += 1;
         }
         if i >= chars.len() || chars[i] != '=' {
@@ -180,18 +193,23 @@ fn render_line(title: &str, mut params: Params) -> MenuLine {
     if params.bool("md", false) {
         text = strip_markdown(&text);
     }
-    let icon = if params.bool("symbolize", true) {
-        let (rendered, icon) = symbolize(&text);
+    let (icon, inline) = if params.bool("symbolize", true) {
+        let (rendered, icon, inline) = symbolize(&text);
         text = rendered;
-        icon
+        (icon, inline)
     } else {
-        None
+        (None, Vec::new())
     };
+    let mut inline = inline;
     if params.bool("emojize", true) {
-        text = emojize(&text);
+        text = emojize(&text, &mut inline);
     }
     if params.bool("trim", true) {
+        let leading = text.chars().count() - text.trim_start().chars().count();
         text = text.trim().to_string();
+        for symbol in &mut inline {
+            symbol.index = symbol.index.saturating_sub(leading);
+        }
     }
     if let Some(length) = params.int("length") {
         if length >= 0 {
@@ -199,16 +217,21 @@ fn render_line(title: &str, mut params: Params) -> MenuLine {
             if text.chars().count() > length {
                 let tooltip = text.clone();
                 text = text.chars().take(length).collect::<String>() + "\u{2026}";
+                inline.retain(|symbol| symbol.index < length);
                 if params.get("tooltip").is_none() {
                     params.insert("tooltip", tooltip);
                 }
             }
         }
     }
+    let icon_filled = icon.as_ref().is_some_and(|(_, filled)| *filled);
+    let icon = icon.map(|(name, _)| name);
     MenuLine {
         title: text,
         params,
         icon,
+        icon_filled,
+        inline,
     }
 }
 
@@ -265,19 +288,26 @@ fn symbol_tokens(input: &str) -> Vec<(usize, usize, String)> {
     tokens
 }
 
-fn symbolize(input: &str) -> (String, Option<String>) {
+fn symbolize(input: &str) -> (String, Option<(String, bool)>, Vec<InlineSymbol>) {
     let tokens = symbol_tokens(input);
     if tokens.is_empty() {
-        return (input.to_string(), None);
+        return (input.to_string(), None, Vec::new());
     }
     let mut out = String::with_capacity(input.len());
     let mut icon = None;
+    let mut inline = Vec::new();
     let mut last = 0;
     for (start, end, name) in tokens {
         out.push_str(&input[last..start]);
         if let Some(resolved) = crate::icons::resolve(&name) {
             if icon.is_none() {
-                icon = Some(resolved.icon.to_string());
+                icon = Some((resolved.icon.to_string(), resolved.filled));
+            } else {
+                inline.push(InlineSymbol {
+                    index: out.chars().count(),
+                    icon: resolved.icon.to_string(),
+                    filled: resolved.filled,
+                });
             }
             // Native menus cannot render inline symbol images.
         } else {
@@ -286,10 +316,10 @@ fn symbolize(input: &str) -> (String, Option<String>) {
         last = end;
     }
     out.push_str(&input[last..]);
-    (out, icon)
+    (out, icon, inline)
 }
 
-fn emojize(input: &str) -> String {
+fn emojize(input: &str, inline: &mut [InlineSymbol]) -> String {
     let tokens = symbol_tokens(input);
     if tokens.is_empty() {
         return input.to_string();
@@ -298,23 +328,28 @@ fn emojize(input: &str) -> String {
     let mut last = 0;
     for (start, end, name) in tokens {
         out.push_str(&input[last..start]);
+        let original_start = input[..start].chars().count();
+        let original_len = input[start..end].chars().count();
         match emojis::get_by_shortcode(&name) {
-            Some(emoji) => out.push_str(emoji.as_str()),
+            Some(emoji) => {
+                let replacement = emoji.as_str();
+                let replacement_len = replacement.chars().count();
+                let delta = replacement_len as isize - original_len as isize;
+                out.push_str(replacement);
+                if delta != 0 {
+                    for symbol in inline.iter_mut() {
+                        if symbol.index > original_start {
+                            symbol.index = (symbol.index as isize + delta).max(0) as usize;
+                        }
+                    }
+                }
+            }
             None => out.push_str(&input[start..end]),
         }
         last = end;
     }
     out.push_str(&input[last..]);
     out
-}
-
-/// Parse `key=value` pairs from `--dump` style objects.
-pub fn params_from_map(map: &BTreeMap<String, String>) -> Params {
-    let mut params = Params::new();
-    for (k, v) in map {
-        params.insert(k.clone(), v.clone());
-    }
-    params
 }
 
 #[cfg(test)]

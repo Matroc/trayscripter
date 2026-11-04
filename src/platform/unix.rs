@@ -8,14 +8,22 @@ pub fn default_plugin_dir() -> PathBuf {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
+    let mut child = std::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("xdg-open: {e}"))
+        .map_err(|e| format!("xdg-open: {e}"))?;
+    let target = url.to_string();
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            if !status.success() {
+                log::warn!("opener failed for {target}: {status}");
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn os_version() -> (u32, u32, u32) {
@@ -23,10 +31,29 @@ pub fn os_version() -> (u32, u32, u32) {
     let Ok(output) = output else {
         return (0, 0, 0);
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.trim().split('.');
-    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    parse_unix_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_unix_version(text: &str) -> (u32, u32, u32) {
+    let mut components = [0u32; 3];
+    for (index, part) in text.trim().split('.').take(3).enumerate() {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        components[index] = digits.parse().unwrap_or(0);
+    }
+    (components[0], components[1], components[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kernel_versions_with_suffixes() {
+        assert_eq!(
+            parse_unix_version("6.16.10-200.fc42.aarch64\n"),
+            (6, 16, 10)
+        );
+        assert_eq!(parse_unix_version("14.5.0"), (14, 5, 0));
+        assert_eq!(parse_unix_version(""), (0, 0, 0));
+    }
 }

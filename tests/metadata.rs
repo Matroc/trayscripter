@@ -40,6 +40,7 @@ fn environment_accepts_equals_colon_mixed_and_brackets() {
     assert!(!map.contains_key("bad"));
 }
 
+/// Regression for N2/F07: defaults and descriptions may contain parentheses.
 #[test]
 fn variables_parse_all_kinds() {
     let s = parse_variable(r#"string(S="hi"): A string."#).unwrap();
@@ -54,6 +55,21 @@ fn variables_parse_all_kinds() {
 
     let b = parse_variable(r#"boolean(B="true"): A boolean"#).unwrap();
     assert_eq!((b.name.as_str(), b.kind), ("B", VariableKind::Boolean));
+
+    let url = parse_variable(r#"string(URL="https://example.com"): Endpoint URL"#).unwrap();
+    assert_eq!(url.default, "https://example.com");
+
+    let paren = parse_variable(r#"number(N="5"): Count (per day)."#).unwrap();
+    assert_eq!(paren.default, "5");
+    assert_eq!(paren.description, "Count (per day)");
+
+    let nested = parse_variable(r#"string(OPTS="--flag=(on)"): Toggle (per group)."#).unwrap();
+    assert_eq!(nested.default, "--flag=(on)");
+    assert_eq!(nested.description, "Toggle (per group)");
+
+    let unquoted = parse_variable(r#"string(OPTS=--flag=(on)): Toggle (per group)."#).unwrap();
+    assert_eq!(unquoted.default, "--flag=(on)");
+    assert_eq!(unquoted.description, "Toggle (per group)");
 
     let sel = parse_variable(r#"select(C="red"): Pick. [red, green]"#).unwrap();
     assert_eq!(sel.kind, VariableKind::Select);
@@ -82,6 +98,12 @@ fn vars_file_roundtrip_and_defaults() {
     ];
     let created = metadata::ensure_vars_file(&path, &variables).unwrap();
     assert_eq!(created, path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     let map = metadata::read_vars(&path).unwrap();
     assert_eq!(map.get("NAME").unwrap().as_str(), Some("World"));
 

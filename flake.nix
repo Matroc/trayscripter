@@ -10,14 +10,19 @@
       package = pkgs: pkgs.rustPlatform.buildRustPackage {
         pname = "trayscripter";
         version = "0.1.0";
-        src = ./.;
+        src = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: _type:
+            let base = builtins.baseNameOf (toString path);
+            in base != "target" && base != ".git" && base != "result";
+        };
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config ]
-          ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.wrapGAppsHook3;
-        buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [
+          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.wrapGAppsHook3;
+        buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.gtk3
           pkgs.libxkbcommon
-          pkgs.xorg.libX11
+          pkgs.libx11
         ];
       };
     in {

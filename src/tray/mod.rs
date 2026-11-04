@@ -8,7 +8,7 @@ pub mod render;
 
 pub struct Tray {
     pub icon: TrayIcon,
-    pub template: bool,
+    pub visible: bool,
 }
 
 pub fn create(
@@ -28,10 +28,10 @@ pub fn create(
         .with_menu_on_left_click(true)
         .with_menu_on_right_click(true);
 
-    let mut template = false;
     if let Some(line) = state.current_header() {
         let (icon, is_template) = icon_for(line, theme, scale);
-        template = is_template;
+        #[cfg(not(target_os = "macos"))]
+        let _ = is_template;
         if let Some(icon) = icon {
             #[cfg(target_os = "macos")]
             {
@@ -59,12 +59,23 @@ pub fn create(
         builder = builder.with_autosave_name(state.plugin.fnv8());
     }
 
+    let visible = state.error.is_some()
+        || state.current_header().is_some_and(|line| {
+            #[cfg(target_os = "macos")]
+            {
+                title_for(line).is_some() || icon_for(line, theme, scale).0.is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                render::pixmap(line, theme, scale).is_some()
+            }
+        });
     match builder.build() {
         Ok(icon) => {
-            if state.current_header().is_none() && state.error.is_none() {
+            if !visible {
                 let _ = icon.set_visible(false);
             }
-            Some(Tray { icon, template })
+            Some(Tray { icon, visible })
         }
         Err(e) => {
             log::error!("cannot create tray icon for {}: {e}", state.plugin.name);
@@ -97,19 +108,31 @@ pub fn update(tray: &mut Tray, state: &PluginState, theme: Theme, scale: f32) {
         let _ = tray
             .icon
             .set_tooltip(Some(format!("{}: error", state.plugin.name)));
+        tray.visible = true;
         let _ = tray.icon.set_visible(true);
         return;
     }
 
     let Some(line) = state.current_header() else {
+        tray.visible = false;
         let _ = tray.icon.set_visible(false);
         return;
     };
+    if !render::has_visible_content(line) {
+        tray.visible = false;
+        let _ = tray.icon.set_visible(false);
+        return;
+    }
+    #[cfg(target_os = "macos")]
     let (icon, template) = icon_for(line, theme, scale);
-    tray.template = template;
 
     #[cfg(target_os = "macos")]
     {
+        if icon.is_none() && title_for(line).is_none() {
+            tray.visible = false;
+            let _ = tray.icon.set_visible(false);
+            return;
+        }
         if template {
             let _ = tray.icon.set_icon_templated(icon);
         } else {
@@ -124,13 +147,54 @@ pub fn update(tray: &mut Tray, state: &PluginState, theme: Theme, scale: f32) {
                 let _ = tray.icon.set_icon(Some(icon));
             }
             None => {
-                let _ = tray.icon.set_icon(None);
+                tray.visible = false;
+                let _ = tray.icon.set_visible(false);
+                return;
             }
         }
-        let _ = icon;
     }
     let _ = tray.icon.set_tooltip(Some(tooltip(state)));
+    tray.visible = true;
     let _ = tray.icon.set_visible(true);
+}
+
+pub fn create_app(theme: Theme, scale: f32, menu: tray_icon::menu::Menu) -> Option<Tray> {
+    let mut line = MenuLine::plain("trayscripter");
+    line.icon = Some("gear".into());
+    let mut builder = TrayIconBuilder::new()
+        .with_id("trayscripter:app")
+        .with_tooltip("trayscripter")
+        .with_menu(Box::new(menu));
+
+    #[cfg(target_os = "macos")]
+    {
+        let (icon, template) = icon_for(&line, theme, scale);
+        if let Some(icon) = icon {
+            builder = if template {
+                builder.with_icon_templated(icon)
+            } else {
+                builder.with_icon(icon)
+            };
+        }
+        builder = builder.with_title("trayscripter");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(icon) = render::pixmap(&line, theme, scale) {
+            builder = builder.with_icon(icon);
+        }
+    }
+
+    match builder.build() {
+        Ok(icon) => Some(Tray {
+            icon,
+            visible: true,
+        }),
+        Err(e) => {
+            log::error!("cannot create application tray icon: {e}");
+            None
+        }
+    }
 }
 
 pub fn tooltip(state: &PluginState) -> String {
@@ -173,7 +237,7 @@ pub fn icon_for(line: &MenuLine, theme: Theme, scale: f32) -> (Option<tray_icon:
     let Some(name) = line.icon.as_deref() else {
         return (None, false);
     };
-    let image = crate::icons::symbol_image(name, 18.0 * scale, theme);
+    let image = crate::icons::symbol_image_filled(name, line.icon_filled, 18.0 * scale, theme);
     let icon = image.and_then(|image| {
         let (width, height) = image.dimensions();
         tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()

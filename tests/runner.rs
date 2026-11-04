@@ -21,7 +21,7 @@ fn config(root: &Path) -> Config {
 }
 
 fn load(root: &Path, name: &str) -> Plugin {
-    plugin::load_one(&root.join(name)).unwrap()
+    plugin::load_one(&root.join(name), &config(root)).unwrap()
 }
 
 fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResult {
@@ -30,8 +30,11 @@ fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResul
         reason,
         cfg,
         theme: Theme::Light,
-        shell: None,
         item_args: Vec::new(),
+        seq: 0,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_root: Some(plugin.root.join(".test-data")),
+        cache_root: Some(plugin.root.join(".test-cache")),
     };
     runner::run(&request, &Arc::new(Mutex::new(None)))
 }
@@ -88,11 +91,62 @@ fn environment_contract_and_reason() {
         reason: RefreshReason::MenuOpen,
         cfg: &config(&root),
         theme: Theme::Dark,
-        shell: None,
         item_args: Vec::new(),
+        seq: 0,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_root: Some(root.join("data")),
+        cache_root: Some(root.join("cache")),
     };
     let result = runner::run(&dark, &Arc::new(Mutex::new(None)));
     assert_eq!(result.stdout.trim(), "MenuOpen|Dark|true|1|1");
+}
+
+#[test]
+fn background_descendant_holding_stdout_does_not_block() {
+    let root = common::temp_dir("runner-background");
+    common::write(&root.join("bg.sh"), "#!/bin/sh\nsleep 2 & echo ok\n");
+    let started = Instant::now();
+    let result = run(&load(&root, "bg.sh"), &config(&root), RefreshReason::Manual);
+    assert_eq!(result.stdout.trim(), "ok");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn launch_time_is_stable_across_runs() {
+    let root = common::temp_dir("runner-launch-time");
+    common::write(&root.join("env.sh"), "#!/bin/sh\n");
+    let plugin = load(&root, "env.sh");
+    let first = runner::build_env(&plugin, RefreshReason::Manual, Theme::Light);
+    let second = runner::build_env(&plugin, RefreshReason::Manual, Theme::Light);
+    assert_eq!(
+        first.get("SWIFTBAR_LAUNCH_TIME"),
+        second.get("SWIFTBAR_LAUNCH_TIME")
+    );
+    assert!(first
+        .get("SWIFTBAR_LAUNCH_TIME")
+        .is_some_and(|v| !v.is_empty()));
+}
+
+/// Regression for N8: a timed-out reader must kill descendants holding the pipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn detached_reader_kills_the_background_group() {
+    let root = common::temp_dir("runner-background-kill");
+    common::write(
+        &root.join("bg.sh"),
+        "#!/bin/sh\nsleep 30 & echo $! > bg.pid; echo ok\n",
+    );
+    let result = run(&load(&root, "bg.sh"), &config(&root), RefreshReason::Manual);
+    assert_eq!(result.stdout.trim(), "ok");
+    std::thread::sleep(Duration::from_millis(100));
+    let pid = std::fs::read_to_string(root.join("bg.pid")).unwrap();
+    let pid = pid.trim();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat.split_whitespace().nth(2).unwrap_or("missing");
+    assert!(
+        matches!(state, "Z" | "X" | "missing"),
+        "background process {pid} still running in state {state}"
+    );
 }
 
 #[test]
@@ -146,11 +200,11 @@ fn direct_execution_honours_the_shebang() {
     let script = root.join("py.1m.sh");
     common::write(
         &script,
-        "#!/usr/bin/env python3\n# <swiftbar.runInBash>false</swiftbar.runInBash>\nprint('python')\n",
+        "#!/bin/sh\n# <swiftbar.runInBash>false</swiftbar.runInBash>\necho direct\n",
     );
     let plugin = load(&root, "py.1m.sh");
     let result = run(&plugin, &config(&root), RefreshReason::Manual);
-    assert_eq!(result.stdout.trim(), "python");
+    assert_eq!(result.stdout.trim(), "direct");
 }
 
 #[test]
@@ -172,5 +226,9 @@ fn large_stdout_is_truncated() {
 
 #[test]
 fn missing_plugin_is_an_error() {
-    assert!(plugin::load_one(&PathBuf::from("/definitely/not/a/plugin.sh")).is_err());
+    assert!(plugin::load_one(
+        &PathBuf::from("/definitely/not/a/plugin.sh"),
+        &Config::default()
+    )
+    .is_err());
 }

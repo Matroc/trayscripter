@@ -2768,7 +2768,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tao",
- "thiserror 2.0.17",
  "time",
  "toml 1.1.0+spec-1.1.0",
  "tray-icon",

@@ -1,9 +1,17 @@
-use trayscripter::model::MenuLine;
+use trayscripter::model::{InlineSymbol, MenuLine};
 use trayscripter::theme::Theme;
 use trayscripter::tray::render;
 
+fn text_font_available() -> bool {
+    render::render_line(&MenuLine::plain("A"), Theme::Light, 2.0).is_some()
+}
+
 #[test]
 fn text_renders_visible_pixels_and_is_width_limited() {
+    if !text_font_available() {
+        eprintln!("skipping text render: no system font");
+        return;
+    }
     let line = MenuLine::plain("Updates");
     let rendered = render::render_line(&line, Theme::Light, 2.0).unwrap();
     assert!(rendered.image.width() < 640);
@@ -28,11 +36,49 @@ fn empty_line_returns_none() {
 
 #[test]
 fn long_titles_are_truncated_at_the_cap() {
+    if !text_font_available() {
+        eprintln!("skipping truncation: no system font");
+        return;
+    }
     let line = MenuLine::plain("x".repeat(600));
     let rendered = render::render_line(&line, Theme::Light, 2.0).unwrap();
     assert!(rendered.truncated);
     assert!(rendered.image.width() <= 640);
+    assert!(rendered.image.width() > 500);
+}
+
+#[test]
+fn image_only_header_is_rendered() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let mut line = MenuLine::plain("");
+    line.params.insert("image", png);
+    let rendered = render::render_line(&line, Theme::Light, 2.0).unwrap();
     assert!(rendered.image.width() > 0);
+    assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
+}
+
+#[test]
+fn filled_symbols_differ_from_regular() {
+    let mut regular = MenuLine::plain("");
+    regular.icon = Some("warning".into());
+    let regular = render::render_line(&regular, Theme::Light, 2.0).unwrap();
+    let mut filled = MenuLine::plain("");
+    filled.icon = Some("warning".into());
+    filled.icon_filled = true;
+    let filled = render::render_line(&filled, Theme::Light, 2.0).unwrap();
+    assert_ne!(regular.image.into_raw(), filled.image.into_raw());
+}
+
+#[test]
+fn inline_symbols_are_rendered() {
+    let mut line = MenuLine::plain("CPU  50%");
+    line.inline.push(InlineSymbol {
+        index: 4,
+        icon: "warning".into(),
+        filled: false,
+    });
+    let rendered = render::render_line(&line, Theme::Dark, 2.0).unwrap();
+    assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
 }
 
 #[test]

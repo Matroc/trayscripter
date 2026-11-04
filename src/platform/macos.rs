@@ -10,14 +10,22 @@ pub fn default_plugin_dir() -> PathBuf {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    std::process::Command::new("open")
+    let mut child = std::process::Command::new("open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("open: {e}"))
+        .map_err(|e| format!("open: {e}"))?;
+    let target = url.to_string();
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            if !status.success() {
+                log::warn!("opener failed for {target}: {status}");
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn os_version() -> (u32, u32, u32) {

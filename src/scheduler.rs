@@ -1,9 +1,10 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::Output;
 use crate::plugin::Plugin;
-use crate::runner::RunResult;
+use crate::runner::{ChildHandle, RunResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshReason {
@@ -28,17 +29,16 @@ impl RefreshReason {
 pub struct RunError {
     pub message: String,
     pub detail: String,
-    pub last_updated: Instant,
 }
 
 #[derive(Debug)]
 pub struct PluginState {
     pub plugin: Plugin,
     pub output: Option<Output>,
-    pub raw: String,
     pub error: Option<RunError>,
     pub running: bool,
-    pub child: Arc<Mutex<Option<u32>>>,
+    pub child: Arc<Mutex<Option<ChildHandle>>>,
+    pub cancel: Arc<AtomicBool>,
     pub next_due: Option<Instant>,
     pub header_index: usize,
     pub enabled: bool,
@@ -51,10 +51,10 @@ impl PluginState {
         Self {
             plugin,
             output: None,
-            raw: String::new(),
             error: None,
             running: false,
             child: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
             next_due: None,
             header_index: 0,
             enabled,
@@ -85,7 +85,6 @@ impl PluginState {
     pub fn apply_result(&mut self, result: RunResult, reason: RefreshReason, now: Instant) {
         self.running = false;
         self.last_updated = Some(now);
-        self.raw = result.stdout.clone();
         self.next_due = self
             .plugin
             .interval
@@ -96,7 +95,6 @@ impl PluginState {
             self.error = Some(RunError {
                 message: "Plugin timed out".to_string(),
                 detail: non_empty(&result.stderr),
-                last_updated: now,
             });
             return;
         }
@@ -121,11 +119,7 @@ impl PluginState {
                 } else {
                     result.stderr
                 };
-                self.error = Some(RunError {
-                    message,
-                    detail,
-                    last_updated: now,
-                });
+                self.error = Some(RunError { message, detail });
             }
         }
         log::debug!(

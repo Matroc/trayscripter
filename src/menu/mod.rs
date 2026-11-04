@@ -13,11 +13,29 @@ pub mod action;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickAction {
-    Header { plugin: usize, index: usize },
-    Item { plugin: usize, path: Vec<usize> },
-    Refresh { plugin: usize },
-    Toggle { plugin: usize },
-    EditVars { plugin: usize },
+    Header {
+        plugin: usize,
+        index: usize,
+        params: Params,
+    },
+    Item {
+        plugin: usize,
+        path: Vec<usize>,
+        params: Params,
+    },
+    Refresh {
+        plugin: usize,
+    },
+    RefreshAll,
+    Toggle {
+        plugin: usize,
+    },
+    EditVars {
+        plugin: usize,
+    },
+    About {
+        plugin: usize,
+    },
     Quit,
 }
 
@@ -49,12 +67,13 @@ pub fn build(
                 continue;
             }
             let id = format!("{}:h{}", builder.prefix, index);
-            let item = builder.line_item(line, &id, false);
+            let item = builder.line_item(line, &id);
             builder.actions.insert(
                 id,
                 ClickAction::Header {
                     plugin: plugin_index,
                     index,
+                    params: line.params.clone(),
                 },
             );
             items.push(item);
@@ -83,16 +102,23 @@ pub fn build(
         refresh_id, "Refresh", true, None,
     )));
 
-    if !state.plugin.variables.is_empty() {
+    if !state.plugin.metadata.variables.is_empty() {
         let variables = crate::plugin::effective_variables(&state.plugin);
         let mut variable_items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
-        for variable in &state.plugin.variables {
+        if let Err(e) = crate::metadata::read_vars(&state.plugin.vars_path()) {
+            variable_items.push(Box::new(MenuItem::new(
+                escape_text(&format!("Vars file error: {e}"), false),
+                false,
+                None,
+            )));
+        }
+        for variable in &state.plugin.metadata.variables {
             let value = variables
                 .get(&variable.name)
                 .cloned()
                 .unwrap_or_else(|| variable.default.clone());
             variable_items.push(Box::new(MenuItem::new(
-                format!("{} = {}", variable.name, value),
+                escape_text(&format!("{} = {}", variable.name, value), false),
                 false,
                 None,
             )));
@@ -122,7 +148,11 @@ pub fn build(
         if text.chars().count() > 120 {
             text = text.chars().take(120).collect::<String>() + "\u{2026}";
         }
-        items.push(Box::new(MenuItem::new(text, false, None)));
+        items.push(Box::new(MenuItem::new(
+            escape_text(&text, false),
+            false,
+            None,
+        )));
         if !error.detail.trim().is_empty() {
             let detail: String = error.detail.lines().take(3).collect::<Vec<_>>().join(" ");
             let detail = if detail.chars().count() > 200 {
@@ -130,7 +160,11 @@ pub fn build(
             } else {
                 detail
             };
-            items.push(Box::new(MenuItem::new(detail, false, None)));
+            items.push(Box::new(MenuItem::new(
+                escape_text(&detail, false),
+                false,
+                None,
+            )));
         }
     }
 
@@ -141,8 +175,17 @@ pub fn build(
         } else {
             metadata.title.clone()
         };
-        items.push(Box::new(PredefinedMenuItem::about(
-            Some(&format!("About {title}")),
+        let id = format!("{}:about", builder.prefix);
+        builder.actions.insert(
+            id.clone(),
+            ClickAction::About {
+                plugin: plugin_index,
+            },
+        );
+        items.push(Box::new(MenuItem::with_id(
+            id,
+            escape_text(&format!("About {title}"), false),
+            true,
             None,
         )));
     }
@@ -160,7 +203,12 @@ pub fn build(
         } else {
             format!("Enable {}", state.plugin.name)
         };
-        items.push(Box::new(MenuItem::with_id(id, label, true, None)));
+        items.push(Box::new(MenuItem::with_id(
+            id,
+            escape_text(&label, false),
+            true,
+            None,
+        )));
     }
 
     if !metadata.hide_last_updated {
@@ -230,7 +278,11 @@ impl Builder {
                 .join(".")
         );
         if !item.children.is_empty() {
-            let text = escape_text(&item.line.title, true);
+            let icon = self.icon(&item.line, &item.line.params);
+            let mut text = escape_text(&item.line.title, icon.is_some());
+            if text.is_empty() {
+                text = " ".to_string();
+            }
             let enabled = !item.line.params.bool("disabled", false);
             let mut child_refs: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
             for (index, child) in item.children.iter().enumerate() {
@@ -240,10 +292,18 @@ impl Builder {
             }
             let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
                 child_refs.iter().map(|item| item.as_ref()).collect();
-            if let Ok(submenu) = Submenu::with_id_and_items(id, text, enabled, &refs) {
-                return Box::new(submenu);
+            match Submenu::with_id_and_items(id, text, enabled, &refs) {
+                Ok(submenu) => {
+                    if let Some(icon) = icon {
+                        submenu.set_icon(Some(icon));
+                    }
+                    return Box::new(submenu);
+                }
+                Err(e) => {
+                    log::warn!("cannot build submenu: {e}");
+                    return Box::new(PredefinedMenuItem::separator());
+                }
             }
-            return Box::new(PredefinedMenuItem::separator());
         }
 
         if has_action(&item.line.params) {
@@ -252,27 +312,20 @@ impl Builder {
                 ClickAction::Item {
                     plugin: self.plugin_index,
                     path: path.to_vec(),
+                    params: item.line.params.clone(),
                 },
             );
         }
-        self.line_item(&item.line, &id, false)
+        self.line_item(&item.line, &id)
     }
 
-    fn line_item(
-        &self,
-        line: &MenuLine,
-        id: &str,
-        force_disabled: bool,
-    ) -> Box<dyn tray_icon::menu::IsMenuItem> {
+    fn line_item(&self, line: &MenuLine, id: &str) -> Box<dyn tray_icon::menu::IsMenuItem> {
         let params = &line.params;
         let icon = self.icon(line, params);
         let text = escape_text(&line.title, icon.is_some());
-        let enabled = !force_disabled && !params.bool("disabled", false) && has_action(params);
+        let enabled = !params.bool("disabled", false) && has_action(params);
         let accelerator = accelerator(params);
 
-        if params.bool("checked", false) {
-            return Box::new(CheckMenuItem::with_id(id, text, enabled, true, accelerator));
-        }
         if let Some(icon) = icon {
             return Box::new(IconMenuItem::with_id(
                 id,
@@ -282,6 +335,9 @@ impl Builder {
                 accelerator,
             ));
         }
+        if params.bool("checked", false) {
+            return Box::new(CheckMenuItem::with_id(id, text, enabled, true, accelerator));
+        }
         Box::new(MenuItem::with_id(id, text, enabled, accelerator))
     }
 
@@ -289,28 +345,36 @@ impl Builder {
         let template = params.get("templateimage");
         let image_value = template.or_else(|| params.get("image"));
         if let Some(value) = image_value {
-            if let Ok(image) = crate::icons::decode_image(
+            match crate::icons::decode_image(
                 value,
                 self.theme,
                 self.theme.text_color(),
                 template.is_some(),
                 Some((self.icon_size, self.icon_size)),
             ) {
-                let (width, height) = image.dimensions();
-                if let Ok(icon) = tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height)
-                {
-                    return Some(icon);
+                Ok(image) => {
+                    let (width, height) = image.dimensions();
+                    match tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height) {
+                        Ok(icon) => return Some(icon),
+                        Err(e) => log::warn!("cannot create menu icon: {e}"),
+                    }
                 }
+                Err(e) => log::warn!("cannot decode menu image: {e}"),
             }
         }
         let name = line.icon.as_deref()?;
-        let image = crate::icons::symbol_image(name, self.icon_size as f32, self.theme)?;
+        let image = crate::icons::symbol_image_filled(
+            name,
+            line.icon_filled,
+            self.icon_size as f32,
+            self.theme,
+        )?;
         let (width, height) = image.dimensions();
         tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height).ok()
     }
 }
 
-fn escape_text(text: &str, has_icon: bool) -> String {
+pub(crate) fn escape_text(text: &str, has_icon: bool) -> String {
     let escaped = text.replace('&', "&&");
     if escaped.is_empty() && !has_icon {
         " ".to_string()
@@ -367,6 +431,19 @@ mod tests {
         assert_eq!(escape_text("A & B", false), "A && B");
         assert_eq!(escape_text("", false), " ");
         assert_eq!(escape_text("", true), "");
+    }
+
+    #[test]
+    fn accelerators_validate_modifiers_and_keys() {
+        let mut params = Params::new();
+        params.insert("key", "ctrl+shift+k");
+        assert!(accelerator(&params).is_some());
+        params.insert("key", "f24");
+        assert!(accelerator(&params).is_some());
+        params.insert("key", "hyper+k");
+        assert!(accelerator(&params).is_none());
+        params.insert("shortcut", "ctrl+k");
+        assert!(accelerator(&params).is_none());
     }
 
     #[test]

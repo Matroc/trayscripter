@@ -181,24 +181,48 @@ fn find_tag_start(input: &str) -> Option<usize> {
     }
 }
 
-pub fn parse_variable(input: &str) -> Option<Variable> {
-    let (declaration, description) = match input.split_once(':') {
-        Some((a, b)) => (a.trim(), b.trim()),
-        None => (input.trim(), ""),
-    };
-    let open = declaration.find('(')?;
-    let close = declaration.rfind(')')?;
-    if close < open {
-        return None;
+fn declaration_close(input: &str, open: usize) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, ch) in input[open + 1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == ')' {
+            let absolute = open + 1 + offset;
+            let rest = input[absolute + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with(':') {
+                return Some(absolute);
+            }
+        }
     }
-    let kind = match declaration[..open].trim().to_ascii_lowercase().as_str() {
+    None
+}
+
+pub fn parse_variable(input: &str) -> Option<Variable> {
+    let open = input.find('(')?;
+    let close = declaration_close(input, open)?;
+    let kind = match input[..open].trim().to_ascii_lowercase().as_str() {
         "string" => VariableKind::String,
         "number" => VariableKind::Number,
         "boolean" => VariableKind::Boolean,
         "select" => VariableKind::Select,
         _ => return None,
     };
-    let inner = &declaration[open + 1..close];
+    let inner = &input[open + 1..close];
     let (name, default) = inner.split_once('=')?;
     let name = name.trim();
     if name.is_empty() || name.chars().any(char::is_whitespace) {
@@ -212,7 +236,8 @@ pub fn parse_variable(input: &str) -> Option<Variable> {
         default = default[1..default.len() - 1].to_string();
     }
 
-    let mut description = description.trim().to_string();
+    let rest = input[close + 1..].trim();
+    let mut description = rest.strip_prefix(':').unwrap_or(rest).trim().to_string();
     let mut options = Vec::new();
     if kind == VariableKind::Select && description.ends_with(']') {
         if let Some(open) = description.rfind('[') {
@@ -319,7 +344,8 @@ pub fn ensure_vars_file(path: &Path, variables: &[Variable]) -> Result<PathBuf, 
         return Ok(path.to_path_buf());
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        crate::fsutil::create_private_dir(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let mut map = Map::new();
     for variable in variables {
@@ -338,7 +364,8 @@ pub fn write_vars(path: &Path, map: &VarsMap) -> Result<(), String> {
         ".{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
-    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    crate::fsutil::write_private(&tmp, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -14,8 +16,25 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn command() -> Command {
+    let dir = common::temp_dir("dump");
+    let config = dir.join("config.toml");
+    common::write_raw(&config, "");
+    let mut command = Command::new(bin());
+    command
+        .arg("--config")
+        .arg(&config)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("XDG_DATA_HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .env("APPDATA", &dir)
+        .env("LOCALAPPDATA", &dir);
+    command
+}
+
 fn dump(name: &str) -> serde_json::Value {
-    let output = Command::new(bin())
+    let output = command()
         .args(["--dump", fixture(name).to_str().unwrap()])
         .output()
         .unwrap();
@@ -65,6 +84,17 @@ fn dotfiles_fixture_has_symbol_tooltip_and_actions() {
     assert_eq!(menu[5]["actions"], serde_json::json!(["bash", "refresh"]));
 }
 
+/// Regression for N11: dump exposes icon_filled and inline symbol positions.
+#[test]
+fn inline_and_filled_symbol_fields_are_dumped() {
+    let json = dump("inline.1h.sh");
+    assert_eq!(json["header"][0]["icon"], "gear");
+    assert_eq!(json["header"][0]["icon_filled"], false);
+    assert_eq!(json["header"][0]["inline"][0]["icon"], "bell");
+    assert_eq!(json["header"][0]["inline"][0]["filled"], false);
+    assert!(json["header"][0]["inline"][0]["index"].as_u64().unwrap() > 0);
+}
+
 #[test]
 fn failure_fixture_reports_error() {
     let json = dump("fail.1m.sh");
@@ -81,7 +111,7 @@ fn render_tray_writes_an_rgba_png() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("tray.png");
-    let output = Command::new(bin())
+    let output = command()
         .args([
             "--render-tray",
             fixture("symbols.1h.sh").to_str().unwrap(),

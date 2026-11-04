@@ -11,6 +11,7 @@ pub struct Config {
     pub auto_chmod: bool,
     pub log_level: String,
     pub tray_scale: f32,
+    pub always_show_app_tray: bool,
     pub shell: String,
     pub windows_bash: String,
     pub overrides: Vec<Override>,
@@ -24,6 +25,7 @@ impl Default for Config {
             auto_chmod: true,
             log_level: "info".to_string(),
             tray_scale: 1.0,
+            always_show_app_tray: false,
             shell: String::new(),
             windows_bash: String::new(),
             overrides: Vec::new(),
@@ -42,9 +44,28 @@ impl Config {
     /// Load configuration. A missing explicit path is an error; a missing
     /// default path yields defaults.
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let mut config = Self::load_raw(explicit)?;
+        config.normalize();
+        Ok(config)
+    }
+
+    /// Load with an explicit default path. Used by tests to avoid the user's
+    /// real `config.toml`.
+    pub fn load_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
+        let mut config = Self::load_raw_with_default(explicit, default_path)?;
+        config.normalize();
+        Ok(config)
+    }
+
+    /// Load without normalisation so logging can be initialised first.
+    pub fn load_raw(explicit: Option<&Path>) -> Result<Self> {
+        Self::load_raw_with_default(explicit, &default_config_path())
+    }
+
+    pub fn load_raw_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
-            None => default_config_path(),
+            None => default_path.to_path_buf(),
         };
         if !path.exists() {
             if explicit.is_some() {
@@ -54,9 +75,8 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let mut config: Config = toml::from_str(&text)
+        let config: Config = toml::from_str(&text)
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
-        config.normalize();
         Ok(config)
     }
 
@@ -77,6 +97,14 @@ impl Config {
         if self.timeout_secs == 0 {
             log::warn!("timeout_secs must be positive; using 120");
             self.timeout_secs = 120;
+        } else if self.timeout_secs > 86_400 {
+            log::warn!("timeout_secs is too large; using 86400");
+            self.timeout_secs = 86_400;
+        }
+        for over in &self.overrides {
+            if globset::Glob::new(&over.path).is_err() {
+                log::warn!("invalid override glob: {}", over.path);
+            }
         }
     }
 
@@ -91,7 +119,6 @@ impl Config {
         let mut enabled = true;
         for over in &self.overrides {
             let Ok(matcher) = globset::Glob::new(&over.path) else {
-                log::warn!("invalid override glob: {}", over.path);
                 continue;
             };
             let matcher = matcher.compile_matcher();
@@ -104,6 +131,13 @@ impl Config {
         }
         enabled
     }
+}
+
+pub fn valid_log_level(level: &str) -> bool {
+    matches!(
+        level.trim().to_ascii_lowercase().as_str(),
+        "trace" | "debug" | "info" | "warn" | "error"
+    )
 }
 
 pub fn default_config_path() -> PathBuf {

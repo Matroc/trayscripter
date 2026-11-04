@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -52,10 +53,38 @@ pub fn webview_fallback(params: &Params) -> bool {
             .is_some_and(|href| !href.trim().is_empty() && href.trim() != ".")
 }
 
+#[derive(Default)]
+pub struct ActionRegistry {
+    pids: Mutex<HashSet<u32>>,
+}
+
+impl ActionRegistry {
+    pub fn add(&self, pid: u32) {
+        if let Ok(mut pids) = self.pids.lock() {
+            pids.insert(pid);
+        }
+    }
+
+    pub fn remove(&self, pid: u32) {
+        if let Ok(mut pids) = self.pids.lock() {
+            pids.remove(&pid);
+        }
+    }
+
+    pub fn kill_all(&self) {
+        if let Ok(pids) = self.pids.lock() {
+            for pid in pids.iter() {
+                crate::runner::kill_tree(*pid);
+            }
+        }
+    }
+}
+
 pub struct ActionContext<'a> {
     pub plugin: &'a Plugin,
     pub config: &'a Config,
     pub theme: crate::theme::Theme,
+    pub registry: &'a ActionRegistry,
 }
 
 /// Execute actions synchronously. Intended to run on a worker thread.
@@ -101,6 +130,12 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+    crate::platform::hide_console(&mut process);
     for (key, value) in crate::runner::build_env(
         context.plugin,
         crate::scheduler::RefreshReason::Manual,
@@ -109,6 +144,9 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         process.env(key, value);
     }
     for (key, value) in crate::runner::build_variables(context.plugin) {
+        if process.get_envs().any(|(name, _)| name == key.as_str()) {
+            continue;
+        }
         process.env(key, value);
     }
 
@@ -120,24 +158,18 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         }
     };
     let pid = child.id();
-    let stdout = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut text = String::new();
-            let _ = pipe.read_to_string(&mut text);
-            text
-        })
-    });
-    let stderr = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut text = String::new();
-            let _ = pipe.read_to_string(&mut text);
-            text
-        })
-    });
+    context.registry.add(pid);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|reader| crate::runner::spawn_reader(reader, 1_048_576));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|reader| crate::runner::spawn_reader(reader, 65_536));
 
     let deadline = Instant::now() + Duration::from_secs(context.config.timeout_secs.max(1));
+    let mut failed = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -152,23 +184,36 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
             Err(e) => {
                 log::warn!("action {command}: {e}");
                 crate::runner::kill_tree(pid);
+                let _ = child.wait();
+                failed = true;
                 break;
             }
         }
     }
-    if let Some(handle) = stdout {
-        if let Ok(text) = handle.join() {
-            if !text.trim().is_empty() {
-                log::info!("action {command} stdout: {text}");
-            }
-        }
+    context.registry.remove(pid);
+
+    let (stdout, stdout_truncated, stdout_detached) =
+        crate::runner::join_reader(stdout, 1_048_576, context.plugin.name.as_str());
+    if !stdout.trim().is_empty() {
+        log::info!("action {command} stdout: {stdout}");
     }
-    if let Some(handle) = stderr {
-        if let Ok(text) = handle.join() {
-            if !text.trim().is_empty() {
-                log::warn!("action {command} stderr: {text}");
-            }
-        }
+    if stdout_truncated {
+        log::warn!("action {command} stdout was truncated");
+    }
+    let (stderr, stderr_truncated, stderr_detached) =
+        crate::runner::join_reader(stderr, 65_536, context.plugin.name.as_str());
+    if !stderr.trim().is_empty() {
+        log::warn!("action {command} stderr: {stderr}");
+    }
+    if stderr_truncated {
+        log::warn!("action {command} stderr was truncated");
+    }
+    if stdout_detached || stderr_detached {
+        log::warn!("action {command}: descendant kept output open; killing the process group");
+        crate::runner::kill_tree(pid);
+    }
+    if failed {
+        log::warn!("action {command} did not complete cleanly");
     }
 }
 
@@ -179,12 +224,14 @@ pub fn spawn(
     config: Config,
     theme: crate::theme::Theme,
     refresh: Arc<dyn Fn() + Send + Sync>,
+    registry: Arc<ActionRegistry>,
 ) {
     std::thread::spawn(move || {
         let context = ActionContext {
             plugin: &plugin,
             config: &config,
             theme,
+            registry: &registry,
         };
         let mut callback = || refresh();
         execute(&actions, &context, &mut callback);
@@ -218,6 +265,40 @@ mod tests {
         params.insert("href", ".");
         let actions = plan(&params);
         assert!(!actions.iter().any(|a| matches!(a, Action::OpenUrl(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn action_timeout_kills_and_unregisters() {
+        let plugin = Plugin {
+            id: "action-test".into(),
+            name: "action-test".into(),
+            entry: std::path::PathBuf::from("/tmp/action-test.sh"),
+            bundle: None,
+            root: std::path::PathBuf::from("/tmp"),
+            interval: None,
+            metadata: crate::metadata::Metadata::default(),
+        };
+        let config = crate::config::Config {
+            timeout_secs: 1,
+            ..crate::config::Config::default()
+        };
+        let registry = ActionRegistry::default();
+        let context = ActionContext {
+            plugin: &plugin,
+            config: &config,
+            theme: crate::theme::Theme::Light,
+            registry: &registry,
+        };
+        let started = Instant::now();
+        run_bash(
+            "/bin/sh",
+            &["-c".into(), "sleep 10".into()],
+            false,
+            &context,
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(registry.pids.lock().unwrap().is_empty());
     }
 
     #[test]

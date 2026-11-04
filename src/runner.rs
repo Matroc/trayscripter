@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -13,13 +15,30 @@ use crate::theme::Theme;
 const STDOUT_CAP: usize = 1_048_576;
 const STDERR_CAP: usize = 65_536;
 
+static LAUNCH_TIME: LazyLock<String> = LazyLock::new(|| {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+});
+
+static OS_VERSION: LazyLock<(u32, u32, u32)> = LazyLock::new(crate::platform::os_version);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChildHandle {
+    pub seq: u64,
+    pub pid: u32,
+}
+
 pub struct RunRequest<'a> {
     pub plugin: &'a Plugin,
     pub reason: RefreshReason,
     pub cfg: &'a Config,
     pub theme: Theme,
-    pub shell: Option<&'a str>,
     pub item_args: Vec<String>,
+    pub seq: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub data_root: Option<PathBuf>,
+    pub cache_root: Option<PathBuf>,
 }
 
 pub struct RunResult {
@@ -30,7 +49,11 @@ pub struct RunResult {
     pub stdout_truncated: bool,
 }
 
-pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult {
+pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> RunResult {
+    if req.cancel.load(Ordering::SeqCst) {
+        return cancelled_result();
+    }
+
     let mut command = match build_command(req) {
         Ok(command) => command,
         Err(e) => {
@@ -44,12 +67,12 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult 
         }
     };
 
-    let data = data_dir(req.plugin);
-    let cache = cache_dir(req.plugin);
-    if let Err(e) = std::fs::create_dir_all(&data) {
+    let data = data_dir_with(req.plugin, req.data_root.as_deref());
+    let cache = cache_dir_with(req.plugin, req.cache_root.as_deref());
+    if let Err(e) = crate::fsutil::create_private_dir(&data) {
         log::warn!("cannot create {}: {e}", data.display());
     }
-    if let Err(e) = std::fs::create_dir_all(&cache) {
+    if let Err(e) = crate::fsutil::create_private_dir(&cache) {
         log::warn!("cannot create {}: {e}", cache.display());
     }
 
@@ -59,7 +82,13 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    for (key, value) in build_env(req.plugin, req.reason, req.theme) {
+    for (key, value) in build_env_with_paths(
+        req.plugin,
+        req.reason,
+        req.theme,
+        req.data_root.as_deref(),
+        req.cache_root.as_deref(),
+    ) {
         command.env(key, value);
     }
     for (key, value) in build_variables(req.plugin) {
@@ -89,18 +118,22 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult 
     };
 
     let pid = child.id();
-    if let Ok(mut slot) = child_slot.lock() {
-        *slot = Some(pid);
+    store_slot(child_slot, req.seq, pid);
+    if req.cancel.load(Ordering::SeqCst) {
+        kill_tree(pid);
+        let _ = child.wait();
+        clear_slot(child_slot, req.seq, pid);
+        return cancelled_result();
     }
 
     let stdout = child
         .stdout
         .take()
-        .map(|mut reader| std::thread::spawn(move || read_capped(&mut reader, STDOUT_CAP)));
+        .map(|reader| spawn_reader(reader, STDOUT_CAP));
     let stderr = child
         .stderr
         .take()
-        .map(|mut reader| std::thread::spawn(move || read_capped(&mut reader, STDERR_CAP)));
+        .map(|reader| spawn_reader(reader, STDERR_CAP));
 
     let deadline = Instant::now() + Duration::from_secs(req.cfg.timeout_secs.max(1));
     let mut timed_out = false;
@@ -117,17 +150,24 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult 
             Err(e) => {
                 log::warn!("waiting for plugin {}: {e}", req.plugin.id);
                 kill_tree(pid);
+                let _ = child.wait();
                 break None;
             }
         }
     };
 
-    if let Ok(mut slot) = child_slot.lock() {
-        *slot = None;
-    }
+    clear_slot(child_slot, req.seq, pid);
 
-    let (stdout, stdout_truncated) = join_reader(stdout);
-    let (stderr, _) = join_reader(stderr);
+    let (stdout, stdout_truncated, stdout_detached) =
+        join_reader(stdout, STDOUT_CAP, req.plugin.name.as_str());
+    let (stderr, _, stderr_detached) = join_reader(stderr, STDERR_CAP, req.plugin.name.as_str());
+    if stdout_detached || stderr_detached {
+        log::warn!(
+            "{}: descendant kept output open; killing the process group",
+            req.plugin.name
+        );
+        kill_tree(pid);
+    }
     if stdout_truncated {
         log::warn!(
             "{}: stdout exceeded {} bytes; truncated",
@@ -144,43 +184,118 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<u32>>>) -> RunResult 
     }
 }
 
-fn join_reader(handle: Option<std::thread::JoinHandle<(String, bool)>>) -> (String, bool) {
-    match handle {
-        Some(handle) => handle.join().unwrap_or_else(|_| (String::new(), false)),
-        None => (String::new(), false),
+fn cancelled_result() -> RunResult {
+    RunResult {
+        stdout: String::new(),
+        stderr: "run cancelled".to_string(),
+        status: None,
+        timed_out: false,
+        stdout_truncated: false,
     }
 }
 
-fn read_capped(reader: &mut impl Read, cap: usize) -> (String, bool) {
-    let mut buffer = Vec::with_capacity(cap.min(16 * 1024));
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buffer.len() < cap {
-                    let take = n.min(cap - buffer.len());
-                    buffer.extend_from_slice(&chunk[..take]);
-                }
-                if buffer.len() >= cap {
-                    truncated = true;
-                    // Keep draining so the child is not blocked on a full pipe.
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+fn store_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
+    if let Ok(mut slot) = slot.lock() {
+        if slot.is_none_or(|handle| handle.seq <= seq) {
+            *slot = Some(ChildHandle { seq, pid });
         }
     }
-    let mut text = String::from_utf8_lossy(&buffer).to_string();
+}
+
+fn clear_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
+    if let Ok(mut slot) = slot.lock() {
+        if slot.is_some_and(|handle| handle.seq == seq && handle.pid == pid) {
+            *slot = None;
+        }
+    }
+}
+
+pub(crate) enum ReadEvent {
+    Data(Vec<u8>),
+    Truncated,
+}
+
+pub(crate) fn spawn_reader<R>(mut reader: R, cap: usize) -> mpsc::Receiver<ReadEvent>
+where
+    R: Read + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let mut total = 0usize;
+        let mut truncated = false;
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if total < cap {
+                        let take = n.min(cap - total);
+                        if take > 0 {
+                            let _ = tx.send(ReadEvent::Data(chunk[..take].to_vec()));
+                            total += take;
+                        }
+                        if take < n && !truncated {
+                            let _ = tx.send(ReadEvent::Truncated);
+                            truncated = true;
+                        }
+                    } else if !truncated {
+                        let _ = tx.send(ReadEvent::Truncated);
+                        truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+pub(crate) fn join_reader(
+    rx: Option<mpsc::Receiver<ReadEvent>>,
+    cap: usize,
+    label: &str,
+) -> (String, bool, bool) {
+    let Some(rx) = rx else {
+        return (String::new(), false, false);
+    };
+    let mut data = Vec::new();
+    let mut truncated = false;
+    let mut detached = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(ReadEvent::Data(chunk)) => {
+                let remaining = cap.saturating_sub(data.len());
+                if chunk.len() > remaining {
+                    data.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                } else {
+                    data.extend_from_slice(&chunk);
+                }
+            }
+            Ok(ReadEvent::Truncated) => truncated = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("{label}: output reader did not finish; detached");
+                detached = true;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&data).to_string();
     if truncated {
         text.push_str("\n\u{2026}");
     }
-    (text, truncated)
+    (text, truncated, detached)
 }
 
 pub fn data_dir(plugin: &Plugin) -> PathBuf {
-    dirs::data_dir()
+    data_dir_with(plugin, None)
+}
+
+fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
+    root.map(Path::to_path_buf)
+        .or_else(crate::platform::data_root)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-data")
@@ -188,7 +303,12 @@ pub fn data_dir(plugin: &Plugin) -> PathBuf {
 }
 
 pub fn cache_dir(plugin: &Plugin) -> PathBuf {
-    dirs::cache_dir()
+    cache_dir_with(plugin, None)
+}
+
+fn cache_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
+    root.map(Path::to_path_buf)
+        .or_else(dirs::cache_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-cache")
@@ -196,11 +316,18 @@ pub fn cache_dir(plugin: &Plugin) -> PathBuf {
 }
 
 pub fn build_env(plugin: &Plugin, reason: RefreshReason, theme: Theme) -> BTreeMap<String, String> {
+    build_env_with_paths(plugin, reason, theme, None, None)
+}
+
+fn build_env_with_paths(
+    plugin: &Plugin,
+    reason: RefreshReason,
+    theme: Theme,
+    data_root: Option<&Path>,
+    cache_root: Option<&Path>,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let launch = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    let (major, minor, patch) = crate::platform::os_version();
+    let (major, minor, patch) = *OS_VERSION;
     env.insert("SWIFTBAR".into(), "1".into());
     env.insert("SWIFTBAR_VERSION".into(), env!("CARGO_PKG_VERSION").into());
     env.insert("SWIFTBAR_BUILD".into(), env!("CARGO_PKG_VERSION").into());
@@ -214,17 +341,21 @@ pub fn build_env(plugin: &Plugin, reason: RefreshReason, theme: Theme) -> BTreeM
     );
     env.insert(
         "SWIFTBAR_PLUGIN_CACHE_PATH".into(),
-        cache_dir(plugin).to_string_lossy().into_owned(),
+        cache_dir_with(plugin, cache_root)
+            .to_string_lossy()
+            .into_owned(),
     );
     env.insert(
         "SWIFTBAR_PLUGIN_DATA_PATH".into(),
-        data_dir(plugin).to_string_lossy().into_owned(),
+        data_dir_with(plugin, data_root)
+            .to_string_lossy()
+            .into_owned(),
     );
     env.insert(
         "SWIFTBAR_PLUGIN_REFRESH_REASON".into(),
         reason.as_str().into(),
     );
-    env.insert("SWIFTBAR_LAUNCH_TIME".into(), launch);
+    env.insert("SWIFTBAR_LAUNCH_TIME".into(), LAUNCH_TIME.clone());
     env.insert(
         "OS_APPEARANCE".into(),
         if theme.is_dark() { "Dark" } else { "Light" }.into(),
@@ -285,12 +416,13 @@ fn build_command(req: &RunRequest) -> Result<Command, String> {
 fn unix_command(req: &RunRequest) -> Result<Command, String> {
     let script = req.plugin.entry.to_string_lossy().to_string();
     if req.plugin.metadata.run_in_bash {
-        let shell = if let Some(shell) = req.shell.filter(|s| !s.is_empty()) {
-            shell.to_string()
-        } else if !req.cfg.shell.trim().is_empty() {
+        let shell = if !req.cfg.shell.trim().is_empty() {
             req.cfg.shell.clone()
         } else {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+            std::env::var("SHELL")
+                .ok()
+                .filter(|shell| !shell.is_empty())
+                .unwrap_or_else(|| "/bin/sh".to_string())
         };
         let basename = Path::new(&shell)
             .file_name()
@@ -323,7 +455,19 @@ fn windows_command(req: &RunRequest) -> Result<Command, String> {
         let mut parts = line.trim_start_matches("#!").split_whitespace();
         if let Some(interpreter) = parts.next() {
             if let Some(path) = crate::platform::find_executable(interpreter) {
-                let mut command = Command::new(path);
+                let extension = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut command = if matches!(extension.as_str(), "cmd" | "bat") {
+                    let mut command = Command::new("cmd");
+                    command.arg("/C").arg(&path);
+                    crate::platform::hide_console(&mut command);
+                    command
+                } else {
+                    Command::new(&path)
+                };
                 command.arg(&req.plugin.entry);
                 command.args(&req.item_args);
                 return Ok(command);
@@ -340,6 +484,7 @@ fn windows_command(req: &RunRequest) -> Result<Command, String> {
     }
     let mut command = Command::new(bash);
     command.args(["-c", &words.join(" ")]);
+    crate::platform::hide_console(&mut command);
     Ok(command)
 }
 
@@ -361,12 +506,14 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let mut command = Command::new("taskkill");
+        command
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        crate::platform::hide_console(&mut command);
+        let _ = command.status();
     }
     #[cfg(not(any(unix, windows)))]
     let _ = pid;
@@ -375,6 +522,83 @@ pub fn kill_tree(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_reader_marks_only_dropped_bytes() {
+        let rx = spawn_reader(std::io::Cursor::new(vec![b'x'; 32]), 32);
+        let (text, truncated, _) = join_reader(Some(rx), 32, "test");
+        assert_eq!(text.len(), 32);
+        assert!(!truncated);
+
+        let rx = spawn_reader(std::io::Cursor::new(vec![b'x'; 33]), 32);
+        let (text, truncated, _) = join_reader(Some(rx), 32, "test");
+        assert_eq!(text.len(), 32 + 4);
+        assert!(truncated);
+    }
+
+    /// Regression for N7/F11: slot ownership is sequence and PID specific.
+    #[test]
+    fn slot_clears_only_for_the_owning_run() {
+        let slot = Arc::new(Mutex::new(Some(ChildHandle { seq: 7, pid: 42 })));
+        clear_slot(&slot, 8, 43);
+        assert_eq!(slot.lock().unwrap().unwrap().seq, 7);
+        clear_slot(&slot, 7, 42);
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    /// Regression for N7: an older run must not overwrite a newer slot entry.
+    #[test]
+    fn slot_store_does_not_overwrite_a_newer_run() {
+        let slot = Arc::new(Mutex::new(Some(ChildHandle { seq: 7, pid: 42 })));
+        store_slot(&slot, 6, 41);
+        assert_eq!(slot.lock().unwrap().unwrap().seq, 7);
+        store_slot(&slot, 8, 43);
+        assert_eq!(slot.lock().unwrap().unwrap().seq, 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shebang_and_missing_bash_are_diagnosed() {
+        let dir = std::env::temp_dir().join(format!("trayscripter-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("p.1m.sh");
+        std::fs::write(&entry, "#!/usr/bin/env python3\nprint('x')\n").unwrap();
+        let plugin = Plugin {
+            id: entry.to_string_lossy().into_owned(),
+            name: "p".into(),
+            entry: entry.clone(),
+            bundle: None,
+            root: dir.clone(),
+            interval: None,
+            metadata: crate::metadata::Metadata::default(),
+        };
+        let config = Config {
+            windows_bash: String::new(),
+            ..Config::default()
+        };
+        let request = RunRequest {
+            plugin: &plugin,
+            reason: RefreshReason::Manual,
+            cfg: &config,
+            theme: Theme::Light,
+            item_args: Vec::new(),
+            seq: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            data_root: None,
+            cache_root: None,
+        };
+        let error = windows_command(&request).unwrap_err();
+        assert_eq!(
+            error,
+            "plugin has no runnable interpreter: set windows_bash"
+        );
+        assert_eq!(
+            first_line(&entry).as_deref(),
+            Some("#!/usr/bin/env python3")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn quotes_single_quotes() {

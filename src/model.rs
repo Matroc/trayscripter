@@ -68,10 +68,20 @@ impl Params {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSymbol {
+    /// Character offset in `MenuLine.title` where the symbol belongs.
+    pub index: usize,
+    pub icon: String,
+    pub filled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuLine {
     pub title: String,
     pub params: Params,
     pub icon: Option<String>,
+    pub icon_filled: bool,
+    pub inline: Vec<InlineSymbol>,
 }
 
 impl MenuLine {
@@ -80,11 +90,16 @@ impl MenuLine {
             title: title.into(),
             params: Params::new(),
             icon: None,
+            icon_filled: false,
+            inline: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.title.is_empty() && self.params.is_empty() && self.icon.is_none()
+        self.title.is_empty()
+            && self.params.is_empty()
+            && self.icon.is_none()
+            && self.inline.is_empty()
     }
 }
 
@@ -93,24 +108,6 @@ pub struct Item {
     pub line: MenuLine,
     pub children: Vec<Item>,
     pub separator: bool,
-}
-
-impl Item {
-    pub fn line(line: MenuLine) -> Self {
-        Self {
-            line,
-            children: Vec::new(),
-            separator: false,
-        }
-    }
-
-    pub fn separator() -> Self {
-        Self {
-            line: MenuLine::plain(""),
-            children: Vec::new(),
-            separator: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,7 +127,6 @@ pub fn has_action(params: &Params) -> bool {
             .get("bash")
             .or_else(|| params.get("shell"))
             .is_some_and(|v| !v.trim().is_empty())
-        || params.get("stdin").is_some_and(|v| !v.trim().is_empty())
         || params.bool("refresh", false)
 }
 

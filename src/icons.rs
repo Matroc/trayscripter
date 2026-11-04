@@ -233,7 +233,18 @@ fn phosphor_font(filled: bool) -> &'static Font {
 /// Rasterise a symbol into a cropped, theme-coloured RGBA image.
 pub fn symbol_image(name: &str, px: f32, theme: Theme) -> Option<RgbaImage> {
     let resolved = resolve(name)?;
-    let font = phosphor_font(resolved.filled);
+    symbol_image_resolved(resolved.icon, resolved.filled, px, theme)
+}
+
+/// Rasterise a symbol with an explicit fill variant.
+pub fn symbol_image_filled(name: &str, filled: bool, px: f32, theme: Theme) -> Option<RgbaImage> {
+    let resolved = resolve(name)?;
+    symbol_image_resolved(resolved.icon, resolved.filled || filled, px, theme)
+}
+
+fn symbol_image_resolved(icon: &str, filled: bool, px: f32, theme: Theme) -> Option<RgbaImage> {
+    let resolved = lookup(icon, filled)?;
+    let font = phosphor_font(filled);
     let (metrics, bitmap) = font.rasterize(resolved.ch, px);
     if metrics.width == 0 || metrics.height == 0 {
         return None;
@@ -271,6 +282,22 @@ pub fn decode_image(
 ) -> Result<RgbaImage, String> {
     let selected = select_theme_value(value, theme);
     let bytes = decode_data_uri(&selected)?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("cannot read image: {e}"))?;
+    let (source_width, source_height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("cannot read image dimensions: {e}"))?;
+    const MAX_DIMENSION: u32 = 8192;
+    const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+    if source_width > MAX_DIMENSION
+        || source_height > MAX_DIMENSION
+        || u64::from(source_width) * u64::from(source_height) > MAX_PIXELS
+    {
+        return Err(format!(
+            "image is too large: {source_width}x{source_height}"
+        ));
+    }
     let mut image =
         image::load_from_memory(&bytes).map_err(|e| format!("cannot decode image: {e}"))?;
     if let Some((w, h)) = size {

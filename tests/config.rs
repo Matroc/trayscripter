@@ -2,12 +2,13 @@ mod common;
 
 use std::path::PathBuf;
 
-use trayscripter::config::Config;
+use trayscripter::config::{self, Config};
 use trayscripter::plugin;
 
 #[test]
 fn defaults_without_a_file() {
-    let config = Config::load(None).unwrap();
+    let dir = common::temp_dir("config-defaults");
+    let config = Config::load_with_default(None, &dir.join("config.toml")).unwrap();
     assert_eq!(config.timeout_secs, 120);
     assert!(config.auto_chmod);
     assert_eq!(config.plugin_dirs.len(), 1);
@@ -70,6 +71,22 @@ fn override_globs_match_absolute_and_relative() {
         &PathBuf::from("/plugins/x.sh"),
         std::path::Path::new("x.sh")
     ));
+}
+
+#[test]
+fn huge_timeout_is_clamped() {
+    let dir = common::temp_dir("config-timeout");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "timeout_secs = 999999\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.timeout_secs, 86_400);
+}
+
+#[test]
+fn log_level_validation() {
+    assert!(config::valid_log_level("debug"));
+    assert!(config::valid_log_level("WARN"));
+    assert!(!config::valid_log_level("verbose"));
 }
 
 #[test]
