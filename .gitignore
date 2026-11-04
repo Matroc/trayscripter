@@ -1,0 +1,4 @@
+/target*
+/testdata/plugins/*.vars.json
+*.log
+.DS_Store

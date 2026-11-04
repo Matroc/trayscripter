@@ -1,0 +1,113 @@
+mod common;
+
+use trayscripter::metadata::{self, parse, parse_environment, parse_variable, VariableKind};
+
+#[test]
+fn metadata_tags_last_occurrence_wins() {
+    let metadata = parse(
+        "<xbar.title>One</xbar.title>\n<swiftbar.title>Two</swiftbar.title>\n\
+         <xbar.version>1</xbar.version>\n<swiftbar.desc>Desc</swiftbar.desc>",
+    );
+    assert_eq!(metadata.title, "Two");
+    assert_eq!(metadata.version, "1");
+    assert_eq!(metadata.description, "Desc");
+}
+
+#[test]
+fn defaults_match_reference_semantics() {
+    let metadata = parse("");
+    assert!(metadata.run_in_bash);
+    assert!(!metadata.refresh_on_open);
+    assert!(!metadata.hide_about);
+    assert!(!metadata.hide_last_updated);
+    assert!(!metadata.hide_disable_plugin);
+    assert_eq!(metadata.plugin_type, "Executable");
+}
+
+#[test]
+fn streamable_type_is_recognised() {
+    let metadata = parse("<swiftbar.type>streamable</swiftbar.type>");
+    assert_eq!(metadata.plugin_type, "streamable");
+}
+
+#[test]
+fn environment_accepts_equals_colon_mixed_and_brackets() {
+    let map = parse_environment("[A=1,B:2,C=3:4, D = five , bad, =x]");
+    assert_eq!(map.get("A").unwrap(), "1");
+    assert_eq!(map.get("B").unwrap(), "2");
+    assert_eq!(map.get("C").unwrap(), "3:4");
+    assert_eq!(map.get("D").unwrap(), "five");
+    assert!(!map.contains_key("bad"));
+}
+
+#[test]
+fn variables_parse_all_kinds() {
+    let s = parse_variable(r#"string(S="hi"): A string."#).unwrap();
+    assert_eq!(
+        (s.name.as_str(), s.kind, s.default.as_str()),
+        ("S", VariableKind::String, "hi")
+    );
+    assert_eq!(s.description, "A string");
+
+    let n = parse_variable(r#"number(N="1.5"): A number"#).unwrap();
+    assert_eq!((n.name.as_str(), n.kind), ("N", VariableKind::Number));
+
+    let b = parse_variable(r#"boolean(B="true"): A boolean"#).unwrap();
+    assert_eq!((b.name.as_str(), b.kind), ("B", VariableKind::Boolean));
+
+    let sel = parse_variable(r#"select(C="red"): Pick. [red, green]"#).unwrap();
+    assert_eq!(sel.kind, VariableKind::Select);
+    assert_eq!(sel.options, ["red", "green"]);
+    assert_eq!(sel.description, "Pick");
+}
+
+#[test]
+fn multiple_variables_are_collected_in_order() {
+    let metadata = parse(
+        "<xbar.var>string(A=\"1\"): a</xbar.var>\n\
+         <xbar.var>number(B=\"2\"): b</xbar.var>",
+    );
+    assert_eq!(metadata.variables.len(), 2);
+    assert_eq!(metadata.variables[0].name, "A");
+    assert_eq!(metadata.variables[1].name, "B");
+}
+
+#[test]
+fn vars_file_roundtrip_and_defaults() {
+    let dir = common::temp_dir("metadata-vars");
+    let path = dir.join("p.1m.sh.vars.json");
+    let variables = vec![
+        parse_variable(r#"string(NAME="World"): who"#).unwrap(),
+        parse_variable(r#"number(COUNT="3"): how many"#).unwrap(),
+    ];
+    let created = metadata::ensure_vars_file(&path, &variables).unwrap();
+    assert_eq!(created, path);
+    let map = metadata::read_vars(&path).unwrap();
+    assert_eq!(map.get("NAME").unwrap().as_str(), Some("World"));
+
+    let mut map = map;
+    map.insert("EXTRA".into(), serde_json::json!({"nested": true}));
+    metadata::write_vars(&path, &map).unwrap();
+    let read = metadata::read_vars(&path).unwrap();
+    assert_eq!(
+        read.get("EXTRA").unwrap()["nested"],
+        serde_json::Value::Bool(true)
+    );
+}
+
+#[test]
+fn variables_path_appends_to_full_name() {
+    let entry = std::path::Path::new("/p/a.1m.sh");
+    assert_eq!(
+        metadata::variables_path(entry, None),
+        std::path::Path::new("/p/a.1m.sh.vars.json")
+    );
+    let bundle = std::path::Path::new("/p/a.1m.swiftbar");
+    assert_eq!(
+        metadata::variables_path(
+            std::path::Path::new("/p/a.1m.swiftbar/plugin.sh"),
+            Some(bundle)
+        ),
+        std::path::Path::new("/p/a.1m.swiftbar.vars.json")
+    );
+}

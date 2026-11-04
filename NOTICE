@@ -1,0 +1,12 @@
+trayscripter
+Copyright (c) 2026 trayscripter contributors
+
+Portions ported from SwiftBar (MIT) and xbar (MIT).
+
+The plugin output parser, parameter tokeniser, menu-tree construction,
+metadata and variable parsing semantics are derived from the SwiftBar and
+xbar reference implementations.
+
+Bundled Phosphor icon fonts and stylesheet:
+Copyright (c) Phosphor Icons, MIT licensed.
+See assets/phosphor/LICENSE.
