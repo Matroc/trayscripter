@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VariableKind {
     String,
     Number,
@@ -12,7 +14,7 @@ pub enum VariableKind {
     Select,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Variable {
     pub name: String,
     pub kind: VariableKind,
@@ -21,7 +23,7 @@ pub struct Variable {
     pub options: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
     pub title: String,
     pub version: String,
@@ -42,6 +44,9 @@ pub struct Metadata {
     pub environment: BTreeMap<String, String>,
     pub run_in_bash: bool,
     pub refresh_on_open: bool,
+    /// Seconds the next scheduled refresh is pushed out when the menu opens,
+    /// so a refresh does not replace (and close) the menu right after it opens.
+    pub refresh_delay_secs: Option<u64>,
     pub collapse_on_close: bool,
     pub persistent_web_view: bool,
     pub use_trailing_stream_separator: bool,
@@ -71,6 +76,7 @@ impl Default for Metadata {
             environment: BTreeMap::new(),
             run_in_bash: true,
             refresh_on_open: false,
+            refresh_delay_secs: None,
             collapse_on_close: false,
             persistent_web_view: false,
             use_trailing_stream_separator: false,
@@ -113,6 +119,11 @@ pub fn parse(script: &str) -> Metadata {
             "environment" => metadata.environment = parse_environment(&value),
             "runinbash" => metadata.run_in_bash = bool_value(&value, true),
             "refreshonopen" => metadata.refresh_on_open = bool_value(&value, false),
+            "refreshdelay" => match value.trim().parse::<u64>() {
+                Ok(0) => metadata.refresh_delay_secs = None,
+                Ok(secs) => metadata.refresh_delay_secs = Some(secs),
+                Err(_) => log::warn!("refreshDelay is not a whole number of seconds: {value:?}"),
+            },
             "collapseonclose" => metadata.collapse_on_close = bool_value(&value, false),
             "persistentwebview" => metadata.persistent_web_view = bool_value(&value, false),
             "usetrailingstreamseparator" => {
@@ -138,15 +149,16 @@ fn bool_value(value: &str, default: bool) -> bool {
     }
 }
 
+/// Tag prefixes accepted for every metadata name. Plugins written for xbar,
+/// SwiftBar or trayscripter read the same, so the flavour a plugin uses does
+/// not matter.
+const PREFIXES: [&str; 3] = ["xbar", "swiftbar", "trayscripter"];
+
 fn tags(script: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = script;
-    while let Some(pos) = find_tag_start(rest) {
-        let (prefix, after_prefix) = if rest[pos..].starts_with("<xbar.") {
-            ("xbar", &rest[pos + "<xbar.".len()..])
-        } else {
-            ("swiftbar", &rest[pos + "<swiftbar.".len()..])
-        };
+    while let Some((pos, prefix)) = find_tag_start(rest) {
+        let after_prefix = &rest[pos + 1 + prefix.len() + 1..];
         let Some(name_end) = after_prefix.find('>') else {
             break;
         };
@@ -170,15 +182,16 @@ fn tags(script: &str) -> Vec<(String, String)> {
     out
 }
 
-fn find_tag_start(input: &str) -> Option<usize> {
-    let xbar = input.find("<xbar.");
-    let swiftbar = input.find("<swiftbar.");
-    match (xbar, swiftbar) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+/// Earliest known tag opening in `input`, with the prefix that matched.
+fn find_tag_start(input: &str) -> Option<(usize, &'static str)> {
+    PREFIXES
+        .iter()
+        .filter_map(|prefix| {
+            input
+                .find(&format!("<{prefix}."))
+                .map(|position| (position, *prefix))
+        })
+        .min_by_key(|(position, _)| *position)
 }
 
 fn declaration_close(input: &str, open: usize) -> Option<usize> {

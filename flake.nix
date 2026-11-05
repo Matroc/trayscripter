@@ -23,6 +23,11 @@
           pkgs.gtk3
           pkgs.libxkbcommon
           pkgs.libx11
+          pkgs.libGL
+          pkgs.wayland
+          pkgs.xorg.libXcursor
+          pkgs.xorg.libXi
+          pkgs.xorg.libXrandr
         ];
       };
     in {

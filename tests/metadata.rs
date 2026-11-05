@@ -133,3 +133,36 @@ fn variables_path_appends_to_full_name() {
         std::path::Path::new("/p/a.1m.swiftbar.vars.json")
     );
 }
+
+/// Every metadata name works under any of the known prefixes, so a plugin
+/// written for xbar, SwiftBar or trayscripter reads the same.
+#[test]
+fn prefixes_are_interchangeable() {
+    let metadata = parse(
+        "# <trayscripter.title>T</trayscripter.title>\n\
+         # <trayscripter.refreshOnOpen>true</trayscripter.refreshOnOpen>\n\
+         # <swiftbar.refreshDelay>45</swiftbar.refreshDelay>\n\
+         # <xbar.version>1.2</xbar.version>\n",
+    );
+    assert_eq!(metadata.title, "T");
+    assert!(metadata.refresh_on_open);
+    assert_eq!(metadata.refresh_delay_secs, Some(45));
+    assert_eq!(metadata.version, "1.2");
+}
+
+#[test]
+fn refresh_delay_accepts_seconds_and_ignores_junk() {
+    assert_eq!(
+        parse("<swiftbar.refreshDelay>30</swiftbar.refreshDelay>").refresh_delay_secs,
+        Some(30)
+    );
+    assert_eq!(
+        parse("<trayscripter.refreshDelay>0</trayscripter.refreshDelay>").refresh_delay_secs,
+        None
+    );
+    assert_eq!(
+        parse("<swiftbar.refreshDelay>soon</swiftbar.refreshDelay>").refresh_delay_secs,
+        None
+    );
+    assert!(parse("<swiftbar.refreshOnOpen>yes</swiftbar.refreshOnOpen>").refresh_on_open);
+}

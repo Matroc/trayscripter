@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 /// A plugin output line split into its text and its `key=value` parameters.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Params {
     map: BTreeMap<String, String>,
 }
@@ -67,7 +70,7 @@ impl Params {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineSymbol {
     /// Character offset in `MenuLine.title` where the symbol belongs.
     pub index: usize,
@@ -75,7 +78,7 @@ pub struct InlineSymbol {
     pub filled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuLine {
     pub title: String,
     pub params: Params,
@@ -103,17 +106,34 @@ impl MenuLine {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub line: MenuLine,
     pub children: Vec<Item>,
     pub separator: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     pub header: Vec<MenuLine>,
     pub body: Vec<Item>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A parser diagnostic attached to a line of plugin output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// 1-based line number in the original stdout.
+    pub line: usize,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    Warning,
+    Error,
 }
 
 /// True when a line has an action the action pipeline can execute.

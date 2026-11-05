@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::str::FromStr;
-use std::time::Instant;
 
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::model::{has_action, Item, MenuLine, Params};
+use crate::plugin::DisabledPlugin;
 use crate::scheduler::PluginState;
 use crate::theme::Theme;
 
@@ -27,8 +28,12 @@ pub enum ClickAction {
         plugin: usize,
     },
     RefreshAll,
-    Toggle {
+    DisablePlugin {
         plugin: usize,
+    },
+    Manage,
+    EnablePlugin {
+        path: std::path::PathBuf,
     },
     EditVars {
         plugin: usize,
@@ -44,13 +49,147 @@ pub struct BuiltMenu {
     pub actions: HashMap<String, ClickAction>,
 }
 
+/// Items every `trayscripter` menu carries: Refresh all, the configuration
+/// window entry, one submenu per plugin and Quit.
+///
+/// The app tray shows them at the top level; every plugin menu nests them in a
+/// `trayscripter` submenu so the management actions are reachable from any
+/// tray icon.
+fn trayscripter_items(
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
+    actions: &mut HashMap<String, ClickAction>,
+) -> Vec<Box<dyn tray_icon::menu::IsMenuItem>> {
+    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+
+    let refresh_id = "app:refresh".to_string();
+    actions.insert(refresh_id.clone(), ClickAction::RefreshAll);
+    items.push(Box::new(MenuItem::with_id(
+        refresh_id,
+        "Refresh all",
+        true,
+        None,
+    )));
+
+    if control_available {
+        let manage_id = "app:manage".to_string();
+        actions.insert(manage_id.clone(), ClickAction::Manage);
+        items.push(Box::new(MenuItem::with_id(
+            manage_id, "Settings", true, None,
+        )));
+    }
+
+    let mut plugin_items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+    for (index, state) in states.iter().enumerate() {
+        let mut entries: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+
+        let refresh_id = format!("app:refresh:{index}");
+        actions.insert(refresh_id.clone(), ClickAction::Refresh { plugin: index });
+        entries.push(Box::new(MenuItem::with_id(
+            refresh_id, "Refresh", true, None,
+        )));
+
+        if !state.plugin.metadata.hide_disable_plugin {
+            let disable_id = format!("app:disable:{index}");
+            actions.insert(
+                disable_id.clone(),
+                ClickAction::DisablePlugin { plugin: index },
+            );
+            entries.push(Box::new(MenuItem::with_id(
+                disable_id,
+                escape_text(&format!("Disable {}", state.plugin.name), false),
+                true,
+                None,
+            )));
+        }
+
+        let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+            entries.iter().map(|item| item.as_ref()).collect();
+        match Submenu::with_items(escape_text(&state.plugin.name, false), true, &refs) {
+            Ok(submenu) => plugin_items.push(Box::new(submenu)),
+            Err(e) => log::warn!("cannot build plugin submenu: {e}"),
+        }
+    }
+    if !disabled.is_empty() {
+        if !plugin_items.is_empty() {
+            plugin_items.push(Box::new(PredefinedMenuItem::separator()));
+        }
+        for plugin in disabled {
+            let id = format!("app:enable:{}", plugin.path.to_string_lossy());
+            actions.insert(
+                id.clone(),
+                ClickAction::EnablePlugin {
+                    path: plugin.path.clone(),
+                },
+            );
+            plugin_items.push(Box::new(MenuItem::with_id(
+                id,
+                escape_text(&format!("Enable {}", plugin.name), false),
+                true,
+                None,
+            )));
+        }
+    }
+    if plugin_items.is_empty() {
+        plugin_items.push(Box::new(MenuItem::new("No plugins found", false, None)));
+    }
+    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+        plugin_items.iter().map(|item| item.as_ref()).collect();
+    match Submenu::with_items("Plugins", true, &refs) {
+        Ok(submenu) => items.push(Box::new(submenu)),
+        Err(e) => log::warn!("cannot build Plugins submenu: {e}"),
+    }
+
+    items.push(Box::new(PredefinedMenuItem::separator()));
+
+    let quit_id = "app:quit".to_string();
+    actions.insert(quit_id.clone(), ClickAction::Quit);
+    items.push(Box::new(MenuItem::with_id(
+        quit_id,
+        "Quit trayscripter",
+        true,
+        None,
+    )));
+
+    items
+}
+
+/// Menu of the app-level tray: a title row plus the `trayscripter` items.
+pub fn build_app_menu(
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
+) -> Result<BuiltMenu, String> {
+    let mut actions = HashMap::new();
+    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+    items.push(Box::new(MenuItem::new("trayscripter", false, None)));
+    items.push(Box::new(PredefinedMenuItem::separator()));
+    items.extend(trayscripter_items(
+        states,
+        disabled,
+        control_available,
+        &mut actions,
+    ));
+    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+        items.iter().map(|item| item.as_ref()).collect();
+    let menu = Menu::new();
+    menu.append_items(&refs)
+        .map_err(|e| format!("app menu: {e}"))?;
+    Ok(BuiltMenu { menu, actions })
+}
+
 pub fn build(
     plugin_index: usize,
-    state: &PluginState,
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
     theme: Theme,
     scale: f32,
-    now: Instant,
 ) -> Result<BuiltMenu, String> {
+    let state = states
+        .get(plugin_index)
+        .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
     let mut builder = Builder {
         plugin_index,
         theme,
@@ -62,7 +201,9 @@ pub fn build(
     let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
 
     if let Some(output) = &state.output {
-        for (index, line) in output.header.iter().enumerate() {
+        // The first line is the tray icon (SwiftBar keeps it out of the menu);
+        // later lines are the cycling states and stay selectable.
+        for (index, line) in output.header.iter().enumerate().skip(1) {
             if !line.params.bool("dropdown", true) {
                 continue;
             }
@@ -79,8 +220,6 @@ pub fn build(
             items.push(item);
         }
     }
-
-    items.push(Box::new(PredefinedMenuItem::separator()));
 
     if let Some(output) = &state.output {
         for (index, item) in output.body.iter().enumerate() {
@@ -194,15 +333,11 @@ pub fn build(
         let id = format!("{}:toggle", builder.prefix);
         builder.actions.insert(
             id.clone(),
-            ClickAction::Toggle {
+            ClickAction::DisablePlugin {
                 plugin: plugin_index,
             },
         );
-        let label = if state.enabled {
-            format!("Disable {}", state.plugin.name)
-        } else {
-            format!("Enable {}", state.plugin.name)
-        };
+        let label = format!("Disable {}", state.plugin.name);
         items.push(Box::new(MenuItem::with_id(
             id,
             escape_text(&label, false),
@@ -212,26 +347,20 @@ pub fn build(
     }
 
     if !metadata.hide_last_updated {
-        let age = state
-            .last_updated
-            .map(|updated| now.saturating_duration_since(updated))
-            .map(format_age)
-            .unwrap_or_else(|| "never".to_string());
         items.push(Box::new(MenuItem::new(
-            format!("Last updated {age}"),
+            format!("Last updated {}", last_updated_text(state)),
             false,
             None,
         )));
     }
 
-    let quit_id = format!("{}:quit", builder.prefix);
-    builder.actions.insert(quit_id.clone(), ClickAction::Quit);
-    items.push(Box::new(MenuItem::with_id(
-        quit_id,
-        "Quit trayscripter",
-        true,
-        None,
-    )));
+    let app_items = trayscripter_items(states, disabled, control_available, &mut builder.actions);
+    let app_refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+        app_items.iter().map(|item| item.as_ref()).collect();
+    match Submenu::with_items("trayscripter", true, &app_refs) {
+        Ok(submenu) => items.push(Box::new(submenu)),
+        Err(e) => log::warn!("cannot build trayscripter submenu: {e}"),
+    }
 
     let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
         items.iter().map(|item| item.as_ref()).collect();
@@ -243,16 +372,117 @@ pub fn build(
     })
 }
 
-fn format_age(duration: std::time::Duration) -> String {
-    let secs = duration.as_secs();
-    if secs < 60 {
-        format!("{secs}s ago")
-    } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h ago", secs / 3600)
-    } else {
-        format!("{}d ago", secs / 86_400)
+fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
+    line.title.hash(hasher);
+    line.icon.hash(hasher);
+    line.icon_filled.hash(hasher);
+    for (key, value) in line.params.iter() {
+        key.hash(hasher);
+        value.hash(hasher);
+    }
+    for symbol in &line.inline {
+        symbol.index.hash(hasher);
+        symbol.icon.hash(hasher);
+        symbol.filled.hash(hasher);
+    }
+}
+
+fn hash_item(item: &Item, hasher: &mut DefaultHasher) {
+    item.separator.hash(hasher);
+    hash_line(&item.line, hasher);
+    item.children.len().hash(hasher);
+    for child in &item.children {
+        hash_item(child, hasher);
+    }
+}
+
+/// Everything a plugin menu renders, so an identical rebuild can be skipped
+/// instead of replacing (and closing) a menu that is currently open.
+pub fn plugin_menu_signature(
+    index: usize,
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
+    theme: Theme,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    theme.is_dark().hash(&mut hasher);
+    index.hash(&mut hasher);
+    if let Some(state) = states.get(index) {
+        state.plugin.name.hash(&mut hasher);
+        state.plugin.metadata.title.hash(&mut hasher);
+        state.plugin.metadata.has_about().hash(&mut hasher);
+        state.plugin.metadata.hide_about.hash(&mut hasher);
+        state.plugin.metadata.hide_disable_plugin.hash(&mut hasher);
+        state.plugin.metadata.hide_last_updated.hash(&mut hasher);
+        for (key, value) in crate::plugin::effective_variables(&state.plugin) {
+            key.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        match &state.output {
+            Some(output) => {
+                output.header.len().hash(&mut hasher);
+                for line in &output.header {
+                    hash_line(line, &mut hasher);
+                }
+                output.body.len().hash(&mut hasher);
+                for item in &output.body {
+                    hash_item(item, &mut hasher);
+                }
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+        match &state.error {
+            Some(error) => {
+                error.message.hash(&mut hasher);
+                error.detail.hash(&mut hasher);
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+        last_updated_text(state).hash(&mut hasher);
+    }
+    states.len().hash(&mut hasher);
+    for state in states {
+        state.plugin.name.hash(&mut hasher);
+    }
+    for plugin in disabled {
+        plugin.name.hash(&mut hasher);
+        plugin.path.hash(&mut hasher);
+    }
+    control_available.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Wall-clock time of the last finished run, in the user's timezone. An
+/// absolute stamp stays true without a rebuild, unlike an age; the window shows
+/// relative ages live.
+fn last_updated_text(state: &PluginState) -> String {
+    let Some(run) = &state.last_run else {
+        return "never".to_string();
+    };
+    format_local(run.finished_ms)
+}
+
+fn format_local(epoch_ms: i64) -> String {
+    let Ok(moment) = time::OffsetDateTime::from_unix_timestamp_nanos(epoch_ms as i128 * 1_000_000)
+    else {
+        return "unknown".to_string();
+    };
+    format_stamp(moment.to_offset(local_offset()))
+}
+
+/// The user's current UTC offset, or UTC when the system cannot report one.
+fn local_offset() -> time::UtcOffset {
+    time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)
+}
+
+fn format_stamp(moment: time::OffsetDateTime) -> String {
+    let Ok(format) = time::format_description::parse("[hour]:[minute]:[second]") else {
+        return "unknown".to_string();
+    };
+    match moment.format(&format) {
+        Ok(text) => text,
+        Err(_) => "unknown".to_string(),
     }
 }
 
@@ -447,11 +677,45 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_human_readable() {
-        use std::time::Duration;
-        assert_eq!(format_age(Duration::from_secs(5)), "5s ago");
-        assert_eq!(format_age(Duration::from_secs(65)), "1m ago");
-        assert_eq!(format_age(Duration::from_secs(7200)), "2h ago");
-        assert_eq!(format_age(Duration::from_secs(172_800)), "2d ago");
+    fn last_updated_is_an_absolute_stamp() {
+        let mut state = PluginState::new(
+            crate::plugin::Plugin {
+                id: "/tmp/p.1m.sh".into(),
+                name: "p".into(),
+                entry: std::path::PathBuf::from("/tmp/p.1m.sh"),
+                display_path: std::path::PathBuf::from("/tmp/p.1m.sh"),
+                bundle: None,
+                root: std::path::PathBuf::from("/tmp"),
+                interval: None,
+                metadata: crate::metadata::Metadata::default(),
+            },
+            true,
+        );
+        assert_eq!(last_updated_text(&state), "never");
+        state.last_run = Some(crate::scheduler::LastRun {
+            reason: crate::scheduler::RefreshReason::Manual,
+            status: Some(0),
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            finished_ms: 1_700_000_000_000,
+        });
+        // 1_700_000_000 is 2023-11-14T22:13:20Z. The stamp is rendered in the
+        // system timezone, so it is derived from the same offset instead of
+        // being hardcoded.
+        let utc = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let local = format_stamp(utc.to_offset(local_offset()));
+        assert_eq!(local.len(), 8, "{local}");
+        assert!(local.ends_with(|c: char| c.is_ascii_digit()));
+        assert_eq!(
+            local,
+            format_stamp(utc.to_offset(time::UtcOffset::from_hms(0, 0, 0).unwrap()))
+        );
+        // Two hours east of UTC the stamp differs from the UTC one by exactly
+        // that offset.
+        let east = format_stamp(utc.to_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap()));
+        assert_eq!(east, "00:13:20");
+        assert_eq!(last_updated_text(&state), local);
     }
 }

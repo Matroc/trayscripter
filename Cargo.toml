@@ -2,7 +2,7 @@
 name = "trayscripter"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "MIT"
 description = "SwiftBar/xbar/BitBar-compatible system tray app"
 repository = "https://github.com/trayscripter/trayscripter"
@@ -16,7 +16,7 @@ tray-icon = { version = "=0.26.1", default-features = false, features = ["ksni"]
 tao = "=0.37.2"
 fontdue = "=0.9.5"
 fontdb = "=0.24.0"
-image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
 base64 = "=0.23.0"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
@@ -26,13 +26,15 @@ emojis = "=0.9.1"
 globset = "=0.4.21"
 dirs = "=7.0.0"
 dark-light = "=3.0.0"
-log = "=0.4.28"
-env_logger = "=0.11.8"
+log = "=0.4.35"
 anyhow = "=1.0.100"
-time = { version = "=0.3.44", features = ["formatting"] }
+time = { version = "=0.3.44", features = ["formatting", "local-offset"] }
+eframe = "=0.37.0"
+rfd = "=0.17.2"
+getrandom = "=0.4.3"
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.177"
+libc = "=0.2.191"
 
 [profile.release]
 lto = "thin"

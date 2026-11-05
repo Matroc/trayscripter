@@ -159,7 +159,9 @@ pub fn update(tray: &mut Tray, state: &PluginState, theme: Theme, scale: f32) {
 }
 
 pub fn create_app(theme: Theme, scale: f32, menu: tray_icon::menu::Menu) -> Option<Tray> {
-    let mut line = MenuLine::plain("trayscripter");
+    // The app tray is identified by the gear alone; text would widen it next
+    // to the plugin icons it sits beside.
+    let mut line = MenuLine::plain("");
     line.icon = Some("gear".into());
     let mut builder = TrayIconBuilder::new()
         .with_id("trayscripter:app")
@@ -176,7 +178,6 @@ pub fn create_app(theme: Theme, scale: f32, menu: tray_icon::menu::Menu) -> Opti
                 builder.with_icon(icon)
             };
         }
-        builder = builder.with_title("trayscripter");
     }
     #[cfg(not(target_os = "macos"))]
     {

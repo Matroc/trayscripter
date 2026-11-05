@@ -1,6 +1,14 @@
 use anstyle_parse::{Parser, Perform};
 
-use crate::model::{InlineSymbol, Item, MenuLine, Output, Params};
+use crate::model::{Diagnostic, DiagnosticSeverity, InlineSymbol, Item, MenuLine, Output, Params};
+
+fn warning(line: usize, message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        line,
+        severity: DiagnosticSeverity::Warning,
+        message: message.into(),
+    }
+}
 
 /// Parse a plugin's stdout into header lines and a body tree.
 pub fn parse_output(raw: &str) -> Output {
@@ -16,9 +24,11 @@ pub fn parse_output(raw: &str) -> Output {
         None => (&lines[..], &[][..]),
     };
 
+    let mut diagnostics = Vec::new();
     let mut header = Vec::new();
-    for line in header_lines {
-        let parsed = parse_line(line);
+    for (offset, line) in header_lines.iter().enumerate() {
+        let (parsed, line_diagnostics) = parse_line_with_diagnostics(line, offset + 1);
+        diagnostics.extend(line_diagnostics);
         if parsed.is_empty() {
             continue;
         }
@@ -28,12 +38,23 @@ pub fn parse_output(raw: &str) -> Output {
     let mut body = Vec::new();
     let mut stack: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut suppressed: Option<usize> = None;
+    let mut previous_level = 0usize;
 
-    for line in body_lines {
+    for (offset, line) in body_lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let (level, mut menu_line, separator) = parse_body_line(line);
+        let line_number = split.map_or(offset + 1, |index| index + 2 + offset);
+        let (level, mut menu_line, separator, mut line_diagnostics) =
+            parse_body_line_with_diagnostics(line, line_number);
+        if level > previous_level + 1 {
+            line_diagnostics.push(warning(
+                line_number,
+                format!("body indentation jumps from level {previous_level} to {level}"),
+            ));
+        }
+        previous_level = level;
+        diagnostics.extend(line_diagnostics);
         if let Some(suppressed_level) = suppressed {
             if level > suppressed_level {
                 continue;
@@ -71,7 +92,11 @@ pub fn parse_output(raw: &str) -> Output {
         }
     }
 
-    Output { header, body }
+    Output {
+        header,
+        body,
+        diagnostics,
+    }
 }
 
 fn node_at_mut<'a>(nodes: &'a mut [Item], path: &[usize]) -> Option<&'a mut Item> {
@@ -84,9 +109,12 @@ fn node_at_mut<'a>(nodes: &'a mut [Item], path: &[usize]) -> Option<&'a mut Item
     }
 }
 
-fn parse_body_line(line: &str) -> (usize, MenuLine, bool) {
+fn parse_body_line_with_diagnostics(
+    line: &str,
+    line_number: usize,
+) -> (usize, MenuLine, bool, Vec<Diagnostic>) {
     if line.trim() == "---" {
-        return (0, MenuLine::plain(""), true);
+        return (0, MenuLine::plain(""), true, Vec::new());
     }
     let mut rest = line;
     let mut level = 0;
@@ -95,26 +123,51 @@ fn parse_body_line(line: &str) -> (usize, MenuLine, bool) {
         rest = stripped;
     }
     let separator = rest.trim() == "---";
-    let parsed = if separator {
-        MenuLine::plain("")
+    let (parsed, diagnostics) = if separator {
+        (MenuLine::plain(""), Vec::new())
     } else {
-        parse_line(rest)
+        parse_line_with_diagnostics(rest, line_number)
     };
-    (level, parsed, separator)
+    (level, parsed, separator, diagnostics)
 }
 
 /// Parse one line (header or body, after `--` stripping).
 pub fn parse_line(line: &str) -> MenuLine {
-    let (title, params) = match line.split_once('|') {
-        Some((title, rest)) => (title, parse_params(rest)),
-        None => (line, Params::new()),
+    parse_line_with_diagnostics(line, 1).0
+}
+
+fn parse_line_with_diagnostics(line: &str, line_number: usize) -> (MenuLine, Vec<Diagnostic>) {
+    let (title, params, mut diagnostics) = match line.split_once('|') {
+        Some((title, rest)) => {
+            let (params, diagnostics) = parse_params_with_diagnostics(rest, line_number);
+            (title, params, diagnostics)
+        }
+        None => (line, Params::new(), Vec::new()),
     };
-    render_line(title, params)
+    if let Some(value) = params.get("length") {
+        match value.trim().parse::<i64>() {
+            Ok(length) if length < 0 => diagnostics.push(warning(
+                line_number,
+                format!("length must not be negative: {value}"),
+            )),
+            Ok(_) => {}
+            Err(_) => diagnostics.push(warning(
+                line_number,
+                format!("length is not an integer: {value}"),
+            )),
+        }
+    }
+    (render_line(title, params), diagnostics)
 }
 
 pub fn parse_params(input: &str) -> Params {
+    parse_params_with_diagnostics(input, 1).0
+}
+
+fn parse_params_with_diagnostics(input: &str, line_number: usize) -> (Params, Vec<Diagnostic>) {
     let chars: Vec<char> = input.chars().collect();
     let mut params = Params::new();
+    let mut diagnostics = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
@@ -124,30 +177,46 @@ pub fn parse_params(input: &str) -> Params {
             break;
         }
         let key_start = i;
+        let mut key_end = chars.len();
+        let mut equals = None;
         while i < chars.len() {
-            if chars[i] == '=' {
-                break;
-            }
-            if chars[i] == ' ' || chars[i] == '\t' {
-                let mut j = i;
-                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                    j += 1;
-                }
-                if j < chars.len() && chars[j] == '=' {
-                    i = j;
+            match chars[i] {
+                '=' => {
+                    key_end = i;
+                    equals = Some(i);
                     break;
                 }
-                i = chars.len();
-                break;
+                ' ' | '\t' => {
+                    let mut j = i;
+                    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                        j += 1;
+                    }
+                    key_end = i;
+                    if j < chars.len() && chars[j] == '=' {
+                        equals = Some(j);
+                    }
+                    break;
+                }
+                _ => i += 1,
             }
-            i += 1;
         }
-        if i >= chars.len() || chars[i] != '=' {
+        let key: String = chars[key_start..key_end.min(chars.len())].iter().collect();
+        let key = key.trim().to_string();
+        let Some(equals) = equals else {
+            if !key.is_empty() {
+                diagnostics.push(warning(
+                    line_number,
+                    format!("parameter {key:?} has no '='"),
+                ));
+            }
+            break;
+        };
+        if key.is_empty() {
+            diagnostics.push(warning(line_number, "empty parameter key"));
             break;
         }
-        let key: String = chars[key_start..i].iter().collect();
-        let key = key.trim().to_ascii_lowercase();
-        i += 1;
+        let key = key.to_ascii_lowercase();
+        i = equals + 1;
         while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
             i += 1;
         }
@@ -155,6 +224,7 @@ pub fn parse_params(input: &str) -> Params {
         if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
             let quote = chars[i];
             i += 1;
+            let mut terminated = false;
             while i < chars.len() {
                 let c = chars[i];
                 if c == '\\' && i + 1 < chars.len() {
@@ -165,10 +235,17 @@ pub fn parse_params(input: &str) -> Params {
                 }
                 if c == quote {
                     i += 1;
+                    terminated = true;
                     break;
                 }
                 value.push(c);
                 i += 1;
+            }
+            if !terminated {
+                diagnostics.push(warning(
+                    line_number,
+                    format!("unterminated quoted value for {key:?}"),
+                ));
             }
         } else {
             while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
@@ -176,13 +253,9 @@ pub fn parse_params(input: &str) -> Params {
                 i += 1;
             }
         }
-        if !key.is_empty() {
-            params.insert(key, value);
-        } else {
-            break;
-        }
+        params.insert(key, value);
     }
-    params
+    (params, diagnostics)
 }
 
 fn render_line(title: &str, mut params: Params) -> MenuLine {

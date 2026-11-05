@@ -2,7 +2,7 @@
 
 A native system-tray application that runs SwiftBar, xbar and BitBar plugins unchanged on Linux, macOS and Windows. One tray icon per plugin, a native dropdown menu, timers from the plugin filename, metadata and variables, and the usual action pipeline.
 
-M1 implements native menus, native per-plugin tray icons and an app-level sentinel tray. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu: `refreshOnOpen` and `key=` accelerators are unavailable there. Rich formatting, webview dropdowns, a configuration UI and the other items in `ARCHITECTURE.md` are planned but unscheduled.
+Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window and terminal launching are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu: `refreshOnOpen` and `key=` accelerators are unavailable there. Rich formatting, webview dropdowns, cron schedules, streamable plugins and the other items in `ARCHITECTURE.md` are planned but unscheduled.
 
 ## Install
 
@@ -45,7 +45,9 @@ Tagged builds are produced by `.github/workflows/release.yml` for Linux x86_64, 
 | macOS | `~/Library/Application Support/trayscripter/Plugins` |
 | Windows | `%LOCALAPPDATA%\trayscripter\Plugins` |
 
-Point the app elsewhere with `plugin_dirs` in the config file or `--plugin-dir` on the command line. The macOS SwiftBar folder can be selected the same way.
+The default folder is created on first start. Point the app elsewhere with `plugin_dirs` in the config file, `--plugin-dir` on the command line, or the configuration window; missing configured directories are created at startup. The macOS SwiftBar folder can be selected the same way.
+
+The first configured directory is the managed directory: plugins added from the window are copied into it under the name you picked, so the refresh interval in the file name survives (this also holds when the plugin is a symlink into a dotfiles repository). A plugin is disabled by renaming it to `<name>.disabled`, which removes it from the tray and lists it under `Disabled` in the window; enabling restores the name. Removing a plugin deletes the file or bundle after confirmation.
 
 ## Configuration
 
@@ -60,12 +62,48 @@ tray_scale = 1.0
 always_show_app_tray = false
 shell = ""
 windows_bash = ""
+terminal = "x-terminal-emulator -e {script}"
 overrides = [
   { path = "**/disabled.*", enabled = false },
 ]
 ```
 
-`always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, plugin Enable/Disable and Quit. `shell` overrides the login shell used on Unix. `windows_bash` must point at Bash (for example Git Bash) for plugins whose shebang names an interpreter that is not available on Windows; without it those plugins fail with `plugin has no runnable interpreter: set windows_bash`. No interpreter shims are added.
+`always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
+
+Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh`, `Disable {name}` and `Last updated <age>`, and lists `Enable {name}` for each disabled plugin.
+
+Plugins can also tune how their menu is refreshed, with a metadata tag using any of the `xbar.`, `swiftbar.` or `trayscripter.` prefixes:
+
+```bash
+# <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>
+# <trayscripter.refreshDelay>30</trayscripter.refreshDelay>
+```
+
+`refreshOnOpen` runs the plugin before the menu is presented (macOS and Windows), so the dropdown shows fresh output and the full interval starts again. `refreshDelay` postpones a scheduled refresh that would land within that many seconds of the menu opening, so a refresh does not close the menu right after opening it; the wait never exceeds one interval. The dropdown's `Last updated` row shows the user's local time.
+
+`terminal` is the command template used for menu items with `terminal=true` (the default for `bash` actions). It must contain `{script}`, which is replaced with the generated action script; `{cwd}` is optional. The defaults are `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` (or `x-terminal-emulator -e {script}`) on Linux and `wt -d {cwd} cmd /c {script}` (or `cmd /c start "" /k {script}`) on Windows. Any other terminal works, for example `alacritty -e {script}` or `open -a iTerm {script}`. If the terminal cannot be started, the action falls back to headless execution and logs why. `shell` overrides the login shell used on Unix. `windows_bash` must point at Bash (for example Git Bash) for plugins whose shebang names an interpreter that is not available on Windows; without it those plugins fail with `plugin has no runnable interpreter: set windows_bash`. No interpreter shims are added.
+
+## Configuration window
+
+Choose `Settings` in any tray menu; a window that is already open is brought to the front instead of opening a second one, and `Quit trayscripter` closes it. The window is a separate process (`trayscripter --ui --endpoint <file>`) that talks to the running tray app over a loopback connection with a random token; nothing listens beyond `127.0.0.1`.
+
+- `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status`, `Output & logs` (raw stdout and stderr, the parsed menu tree and plugin-scoped log lines), `Diagnostics` (parser warnings with line numbers) and `Info`. Actions: `Restart`, `Disable`/`Enable`, `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`.
+- `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, shell, `windows_bash`, the `terminal` template and the override list. `Save and reload` validates, writes the TOML file atomically and reloads the plugins.
+- `Logs` — one chronological log view: the earlier runs read from the log file first, then this run's records appended below. A filter, `Reload earlier runs`, and buttons to open the file or its folder.
+
+`<swiftbar.schedule>` is still inactive: the window shows a warning and the filename interval drives the runs.
+
+## Log file
+
+One append-only log file per user, written by the tray app and by the configuration window:
+
+| OS | Path |
+|---|---|
+| Linux | `$XDG_STATE_HOME/trayscripter/trayscripter.log` |
+| macOS | `~/Library/Logs/trayscripter/trayscripter.log` |
+| Windows | `%LOCALAPPDATA%\trayscripter\logs\trayscripter.log` |
+
+`log_level` (or `--log-level`) is the only level control. The file is never rotated or deleted by the app.
 
 ## Command line
 
@@ -74,17 +112,20 @@ trayscripter --help
 trayscripter --dump path/to/plugin.1m.sh
 trayscripter --render-tray path/to/plugin.1m.sh --out /tmp/tray.png
 trayscripter --plugin-dir testdata/plugins --log-level debug
+trayscripter --ui --endpoint /path/to/ui-endpoint.json [--ui-tab plugins|settings|logs]
 ```
 
-`--dump` prints the parsed header and menu as JSON. `--render-tray` renders the first header line as a PNG at the 2× preview scale.
+`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at the 2× preview scale. `--ui` runs the configuration window against the endpoint file written by a running tray app; it is normally started by the `Settings` menu entry, which also selects the initial tab.
 
 ## Development
 
+Requires Rust 1.95 or newer; CI pins 1.99.1.
+
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run -- --plugin-dir testdata/plugins --log-level debug
+cargo +1.99.1 fmt --check
+cargo +1.99.1 clippy --all-targets -- -D warnings
+cargo +1.99.1 test
+cargo +1.99.1 run -- --plugin-dir testdata/plugins --log-level debug
 ```
 
 `ARCHITECTURE.md` is the ground truth for the design, feature status and milestones. `AGENTS.md` is the working agreement. `docs/` contains deeper developer material. `PROBLEMS.md` contains only current-milestone problems and is empty once the milestone closes.

@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub plugin_dirs: Vec<PathBuf>,
@@ -14,6 +14,13 @@ pub struct Config {
     pub always_show_app_tray: bool,
     pub shell: String,
     pub windows_bash: String,
+    /// Command template used for `terminal=true` actions. Must contain
+    /// `{script}`; `{cwd}` is optional.
+    pub terminal: String,
+    /// True when `terminal` came from the platform default rather than the
+    /// configuration file.
+    #[serde(skip)]
+    pub terminal_defaulted: bool,
     pub overrides: Vec<Override>,
 }
 
@@ -28,12 +35,14 @@ impl Default for Config {
             always_show_app_tray: false,
             shell: String::new(),
             windows_bash: String::new(),
+            terminal: crate::platform::default_terminal_command(),
+            terminal_defaulted: true,
             overrides: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Override {
     pub path: String,
@@ -75,9 +84,30 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let config: Config = toml::from_str(&text)
+        let document: toml::Value = toml::from_str(&text)
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
+        let terminal_absent = document.get("terminal").is_none();
+        let mut config: Config = document
+            .try_into()
+            .with_context(|| format!("invalid configuration file {}", path.display()))?;
+        config.terminal_defaulted = terminal_absent || config.terminal.trim().is_empty();
+        if config.terminal_defaulted {
+            config.terminal = crate::platform::default_terminal_command();
+        }
         Ok(config)
+    }
+
+    /// Write the configuration as TOML, replacing the file atomically.
+    pub fn write_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            crate::fsutil::create_private_dir(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = path.with_file_name(".config.toml.tmp");
+        crate::fsutil::write_private(&tmp, text.as_bytes())
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
     }
 
     pub fn normalize(&mut self) {
@@ -93,6 +123,10 @@ impl Config {
                 self.tray_scale
             );
             self.tray_scale = 1.0;
+        }
+        if self.terminal.trim().is_empty() {
+            self.terminal = crate::platform::default_terminal_command();
+            self.terminal_defaulted = true;
         }
         if self.timeout_secs == 0 {
             log::warn!("timeout_secs must be positive; using 120");

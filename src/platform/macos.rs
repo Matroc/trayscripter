@@ -9,6 +9,11 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
+/// Terminal command template that runs a generated script.
+pub fn default_terminal_command() -> String {
+    "open -a Terminal {script}".to_string()
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     let mut child = std::process::Command::new("open")
         .arg(url)

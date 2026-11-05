@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,12 +116,44 @@ pub fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn Fn
     }
 }
 
+/// Environment for an action: the plugin environment, then the variable
+/// values for keys the environment does not already define.
+fn action_environment(context: &ActionContext) -> BTreeMap<String, String> {
+    let mut environment = crate::runner::build_env(
+        context.plugin,
+        crate::scheduler::RefreshReason::Manual,
+        context.theme,
+    );
+    for (key, value) in crate::runner::build_variables(context.plugin) {
+        environment.entry(key).or_insert(value);
+    }
+    environment
+}
+
 fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionContext) {
+    let environment = action_environment(context);
     if terminal {
-        log::warn!(
-            "{}: terminal=true is unsupported, running the action headless",
-            context.plugin.name
-        );
+        match crate::terminal::launch(
+            &context.config.terminal,
+            command,
+            args,
+            context.plugin.working_dir(),
+            &environment,
+        ) {
+            Ok(()) => {
+                crate::logging::plugin_log(
+                    &context.plugin.id,
+                    log::Level::Info,
+                    format_args!("action {command}: launched in terminal"),
+                );
+                return;
+            }
+            Err(e) => crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("action {command}: cannot open terminal: {e}; running headless"),
+            ),
+        }
     }
     let mut process = Command::new(command);
     process
@@ -136,24 +168,18 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         process.process_group(0);
     }
     crate::platform::hide_console(&mut process);
-    for (key, value) in crate::runner::build_env(
-        context.plugin,
-        crate::scheduler::RefreshReason::Manual,
-        context.theme,
-    ) {
-        process.env(key, value);
-    }
-    for (key, value) in crate::runner::build_variables(context.plugin) {
-        if process.get_envs().any(|(name, _)| name == key.as_str()) {
-            continue;
-        }
+    for (key, value) in &environment {
         process.env(key, value);
     }
 
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(e) => {
-            log::warn!("cannot run action {command}: {e}");
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("cannot run action {command}: {e}"),
+            );
             return;
         }
     };
@@ -174,7 +200,11 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() >= deadline => {
-                log::warn!("action {command} timed out");
+                crate::logging::plugin_log(
+                    &context.plugin.id,
+                    log::Level::Warn,
+                    format_args!("action {command} timed out"),
+                );
                 crate::runner::kill_tree(pid);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -182,7 +212,11 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                log::warn!("action {command}: {e}");
+                crate::logging::plugin_log(
+                    &context.plugin.id,
+                    log::Level::Warn,
+                    format_args!("action {command}: {e}"),
+                );
                 crate::runner::kill_tree(pid);
                 let _ = child.wait();
                 failed = true;
@@ -193,27 +227,53 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
     context.registry.remove(pid);
 
     let (stdout, stdout_truncated, stdout_detached) =
-        crate::runner::join_reader(stdout, 1_048_576, context.plugin.name.as_str());
+        crate::runner::join_reader(stdout, 1_048_576, context.plugin.id.as_str());
     if !stdout.trim().is_empty() {
-        log::info!("action {command} stdout: {stdout}");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Info,
+            format_args!("action {command} stdout: {stdout}"),
+        );
     }
     if stdout_truncated {
-        log::warn!("action {command} stdout was truncated");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} stdout was truncated"),
+        );
     }
     let (stderr, stderr_truncated, stderr_detached) =
-        crate::runner::join_reader(stderr, 65_536, context.plugin.name.as_str());
+        crate::runner::join_reader(stderr, 65_536, context.plugin.id.as_str());
     if !stderr.trim().is_empty() {
-        log::warn!("action {command} stderr: {stderr}");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} stderr: {stderr}"),
+        );
     }
     if stderr_truncated {
-        log::warn!("action {command} stderr was truncated");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} stderr was truncated"),
+        );
     }
     if stdout_detached || stderr_detached {
-        log::warn!("action {command}: descendant kept output open; killing the process group");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!(
+                "action {command}: descendant kept output open; killing the process group"
+            ),
+        );
         crate::runner::kill_tree(pid);
     }
     if failed {
-        log::warn!("action {command} did not complete cleanly");
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} did not complete cleanly"),
+        );
     }
 }
 
@@ -274,6 +334,7 @@ mod tests {
             id: "action-test".into(),
             name: "action-test".into(),
             entry: std::path::PathBuf::from("/tmp/action-test.sh"),
+            display_path: std::path::PathBuf::from("/tmp/action-test.sh"),
             bundle: None,
             root: std::path::PathBuf::from("/tmp"),
             interval: None,

@@ -10,6 +10,15 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
+/// Terminal command template that runs a generated script.
+pub fn default_terminal_command() -> String {
+    if find_executable("wt").is_some() {
+        "wt -d {cwd} cmd /c {script}".to_string()
+    } else {
+        "cmd /c start \"\" /k {script}".to_string()
+    }
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     let mut child = std::process::Command::new("rundll32")
         .arg("url.dll,FileProtocolHandler")

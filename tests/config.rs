@@ -2,7 +2,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use trayscripter::config::{self, Config};
+use trayscripter::config::{self, Config, Override};
 use trayscripter::plugin;
 
 #[test]
@@ -109,4 +109,92 @@ fn discover_uses_configured_root() {
     let plugins = plugin::discover(&config);
     assert_eq!(plugins.len(), 1);
     assert_eq!(plugins[0].name, "a");
+}
+
+#[test]
+fn terminal_defaults_to_the_platform_template() {
+    let dir = common::temp_dir("config-terminal-default");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "timeout_secs = 5\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(
+        config.terminal,
+        trayscripter::platform::default_terminal_command()
+    );
+    assert!(config.terminal.contains("{script}"));
+    assert!(config.terminal_defaulted);
+}
+
+#[test]
+fn an_explicit_terminal_is_kept() {
+    let dir = common::temp_dir("config-terminal-explicit");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "terminal = \"alacritty -e {script}\"\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.terminal, "alacritty -e {script}");
+    assert!(!config.terminal_defaulted);
+}
+
+#[test]
+fn an_empty_terminal_normalises_to_the_default() {
+    let mut config = Config {
+        terminal: "   ".into(),
+        ..Config::default()
+    };
+    config.normalize();
+    assert_eq!(
+        config.terminal,
+        trayscripter::platform::default_terminal_command()
+    );
+    assert!(config.terminal_defaulted);
+}
+
+#[test]
+fn an_empty_plugin_dir_list_restores_the_default() {
+    let mut config = Config {
+        plugin_dirs: Vec::new(),
+        ..Config::default()
+    };
+    config.normalize();
+    assert_eq!(
+        config.plugin_dirs,
+        vec![trayscripter::platform::default_plugin_dir()]
+    );
+}
+
+#[test]
+fn a_terminal_without_the_script_placeholder_is_rejected() {
+    assert!(!trayscripter::terminal::valid_template("open -a Terminal"));
+    assert!(trayscripter::terminal::valid_template(
+        "open -a Terminal {script}"
+    ));
+    assert!(trayscripter::platform::default_terminal_command().contains("{script}"));
+}
+
+#[test]
+fn writing_a_config_round_trips_and_hides_the_defaulted_flag() {
+    let dir = common::temp_dir("config-write");
+    let path = dir.join("config.toml");
+    let config = Config {
+        terminal: "my-terminal -e {script}".into(),
+        overrides: vec![Override {
+            path: "**/*.off.sh".into(),
+            enabled: Some(false),
+        }],
+        ..Config::default()
+    };
+    config.write_to(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("terminal = "), "{text}");
+    assert!(!text.contains("terminal_defaulted"), "{text}");
+    let reloaded = Config::load(Some(&path)).unwrap();
+    assert_eq!(reloaded.terminal, config.terminal);
+    assert_eq!(reloaded.overrides.len(), 1);
+    assert_eq!(reloaded.overrides[0].enabled, Some(false));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

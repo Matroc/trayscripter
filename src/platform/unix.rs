@@ -7,6 +7,14 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
+/// Terminal command template that runs a generated script.
+pub fn default_terminal_command() -> String {
+    match std::env::var("TERMINAL") {
+        Ok(terminal) if !terminal.trim().is_empty() => "$TERMINAL -e {script}".to_string(),
+        _ => "x-terminal-emulator -e {script}".to_string(),
+    }
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     let mut child = std::process::Command::new("xdg-open")
         .arg(url)

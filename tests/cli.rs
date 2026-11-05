@@ -67,3 +67,47 @@ fn render_tray_requires_out() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--out"));
 }
+
+#[test]
+fn ui_without_endpoint_exits_2() {
+    let output = command().arg("--ui").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--endpoint"), "{stderr}");
+}
+
+#[test]
+fn endpoint_without_ui_exits_2() {
+    let output = command().args(["--endpoint", "/tmp/x"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--ui"), "{stderr}");
+}
+
+#[test]
+fn ui_cannot_be_combined_with_dump() {
+    let output = command()
+        .args(["--ui", "--endpoint", "/tmp/x", "--dump", "/tmp/p.sh"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--ui"));
+}
+
+#[test]
+fn ui_tab_requires_ui_and_a_known_tab() {
+    let output = command().args(["--ui-tab", "settings"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--ui-tab requires --ui"));
+
+    let output = command()
+        .args(["--ui", "--endpoint", "/tmp/x", "--ui-tab", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--ui-tab must be plugins, settings or logs"),
+        "{stderr}"
+    );
+}

@@ -10,6 +10,7 @@ use crate::runner;
 use crate::scheduler::RefreshReason;
 use crate::theme;
 
+#[derive(Debug)]
 pub struct Args {
     pub config: Option<PathBuf>,
     pub plugin_dirs: Vec<PathBuf>,
@@ -17,6 +18,9 @@ pub struct Args {
     pub dump: Option<PathBuf>,
     pub render_tray: Option<PathBuf>,
     pub out: Option<PathBuf>,
+    pub ui: bool,
+    pub endpoint: Option<PathBuf>,
+    pub ui_tab: Option<String>,
     pub version: bool,
     pub help: bool,
 }
@@ -33,6 +37,9 @@ Options:
   --dump <plugin>          Print parsed plugin output as JSON and exit
   --render-tray <plugin>   Render the first tray icon line to PNG and exit
   --out <png>              Output path for --render-tray
+  --ui                     Run the configuration UI window
+  --endpoint <path>        Endpoint file written by the running tray app
+  --ui-tab <name>          Initial tab: plugins, settings or logs
   --version                Print version
   --help                   Print this help
 ";
@@ -45,6 +52,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         dump: None,
         render_tray: None,
         out: None,
+        ui: false,
+        endpoint: None,
+        ui_tab: None,
         version: false,
         help: false,
     };
@@ -61,6 +71,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 parsed.render_tray = Some(PathBuf::from(value(&mut args, "--render-tray")?))
             }
             "--out" => parsed.out = Some(PathBuf::from(value(&mut args, "--out")?)),
+            "--ui" => parsed.ui = true,
+            "--endpoint" => parsed.endpoint = Some(PathBuf::from(value(&mut args, "--endpoint")?)),
+            "--ui-tab" => parsed.ui_tab = Some(value(&mut args, "--ui-tab")?),
             "--version" => parsed.version = true,
             "--help" | "-h" => parsed.help = true,
             other => bail!("unknown argument: {other}"),
@@ -68,6 +81,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     }
     if parsed.render_tray.is_some() && parsed.out.is_none() {
         bail!("--render-tray requires --out <png>");
+    }
+    if parsed.endpoint.is_some() && !parsed.ui {
+        bail!("--endpoint requires --ui");
+    }
+    if parsed.ui {
+        if parsed.endpoint.is_none() {
+            bail!("--ui requires --endpoint <path>");
+        }
+        if parsed.dump.is_some() || parsed.render_tray.is_some() || parsed.out.is_some() {
+            bail!("--ui cannot be combined with --dump, --render-tray or --out");
+        }
+        if let Some(tab) = &parsed.ui_tab {
+            let tab = tab.trim().to_ascii_lowercase();
+            if !matches!(tab.as_str(), "plugins" | "settings" | "logs") {
+                bail!("--ui-tab must be plugins, settings or logs, not {tab:?}");
+            }
+        }
+    } else if parsed.ui_tab.is_some() {
+        bail!("--ui-tab requires --ui");
     }
     Ok(parsed)
 }
@@ -263,6 +295,7 @@ fn metadata_json(plugin: &Plugin) -> serde_json::Value {
         "environment": metadata.environment,
         "run_in_bash": metadata.run_in_bash,
         "refresh_on_open": metadata.refresh_on_open,
+        "refresh_delay_secs": metadata.refresh_delay_secs,
         "collapse_on_close": metadata.collapse_on_close,
         "persistent_web_view": metadata.persistent_web_view,
         "use_trailing_stream_separator": metadata.use_trailing_stream_separator,
@@ -311,6 +344,7 @@ fn dump_json(
         "header": header,
         "menu": menu,
         "error": error,
+        "diagnostics": output.map(|output| &output.diagnostics).cloned().unwrap_or_default(),
     })
 }
 
@@ -339,5 +373,31 @@ mod tests {
     #[test]
     fn unknown_flag_is_an_error() {
         assert!(parse(["--nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn ui_flags_require_each_other() {
+        let error = parse(["--ui".to_string()]).unwrap_err().to_string();
+        assert!(error.contains("--endpoint"), "{error}");
+        let error = parse(["--endpoint".to_string(), "/tmp/x".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--ui"), "{error}");
+        let args = parse([
+            "--ui".to_string(),
+            "--endpoint".to_string(),
+            "/tmp/x".to_string(),
+        ])
+        .unwrap();
+        assert!(args.ui);
+        assert_eq!(args.endpoint, Some(PathBuf::from("/tmp/x")));
+        assert!(parse([
+            "--ui".to_string(),
+            "--endpoint".to_string(),
+            "/tmp/x".to_string(),
+            "--dump".to_string(),
+            "/p".to_string()
+        ])
+        .is_err());
     }
 }

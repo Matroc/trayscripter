@@ -88,3 +88,80 @@ fn params_are_case_insensitive_keys() {
     assert_eq!(params.get("templateimage"), Some("abc"));
     assert_eq!(params.get("width"), Some("2"));
 }
+
+#[test]
+fn diagnostics_report_line_numbers_without_changing_the_result() {
+    let out = parse_output("H | x=\"unterminated\n---\nA | length=abc");
+    assert_eq!(out.header[0].title, "H");
+    assert_eq!(out.body[0].line.title, "A");
+    let messages: Vec<(usize, &str)> = out
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (1, "unterminated quoted value for \"x\""),
+            (3, "length is not an integer: abc"),
+        ]
+    );
+    assert!(out
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == trayscripter::model::DiagnosticSeverity::Warning));
+}
+
+#[test]
+fn diagnostics_flag_missing_equals_and_empty_keys() {
+    let out = parse_output("A | flag\n---\nB | =x");
+    let messages: Vec<(usize, &str)> = out
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (1, "parameter \"flag\" has no '='"),
+            (3, "empty parameter key"),
+        ]
+    );
+    assert_eq!(out.header[0].title, "A");
+    assert_eq!(out.body[0].line.title, "B");
+}
+
+#[test]
+fn valid_output_has_no_diagnostics() {
+    let out = parse_output("H | color=red\n---\nA | bash=/bin/true\n-- B");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+}
+
+#[test]
+fn negative_length_is_reported() {
+    let out = parse_output("H | length=-3");
+    assert_eq!(
+        out.diagnostics[0].message,
+        "length must not be negative: -3"
+    );
+    assert_eq!(out.header[0].title, "H");
+}
+
+#[test]
+fn body_indentation_jumps_are_reported() {
+    let out = parse_output("H\n---\nA\n---- B");
+    assert_eq!(out.diagnostics.len(), 1);
+    assert_eq!(out.diagnostics[0].line, 4);
+    assert_eq!(
+        out.diagnostics[0].message,
+        "body indentation jumps from level 0 to 2"
+    );
+    assert_eq!(out.body[0].children[0].line.title, "B");
+}
+
+#[test]
+fn header_only_output_is_valid() {
+    let out = parse_output("H\nSecond");
+    assert!(out.diagnostics.is_empty());
+    assert_eq!(out.header.len(), 2);
+}

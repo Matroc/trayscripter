@@ -11,9 +11,10 @@ trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their
 | Milestone | Scope | State |
 |---|---|---|
 | M1 — native tray app | Discovery, parser, metadata, variables, runner, scheduler, tray, native menus, actions, packaging, process documents | accepted |
+| M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | awaiting review |
 | Later milestones | Not defined or scheduled | — |
 
-M1 states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. M1 moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside M1 are `planned (unscheduled)` and carry no milestone.
+Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. M1 moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside M1 are `planned (unscheduled)` and carry no milestone.
 
 ## 3. Feature status
 
@@ -23,25 +24,32 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 |---|---|---|---|
 | Output parsing: header/body split, `---`, `--` nesting, parameter tokeniser, quoting | implemented | M1 | `cargo test --test parse --test params` |
 | Discovery: plugin dirs, `.swiftbarignore`, hidden files, `.off`/`.disabled`, bundles, symlink cycles | implemented | M1 | `cargo test --test discovery` |
+| Plugin lifecycle: add to the managed directory, disable/enable by `.disabled` suffix from menus and the window, permanent remove, disabled listing, legacy `state.json` migration | implemented | M2 | `cargo test --test lifecycle --test menu` |
+| Parser diagnostics: unterminated quotes, missing `=`, empty keys, invalid or negative `length`, indentation jumps, with 1-based line numbers | implemented | M2 | `cargo test --test parse --test dump` |
+| Central log file on every platform, session ring buffer, plugin-scoped log records | implemented | M2 | `cargo test --test logging` |
+| Configuration UI: native egui window, `Plugins`/`Settings`/`Logs` tabs, forms for every configuration field, raw output, diagnostics, logs, tray preview | implemented | M2 | `cargo test --test cli`; manual desktop run |
+| Loopback control protocol between the tray app and the UI process | implemented | M2 | `cargo test` (unit tests in `control`) |
+| `terminal=true` launching through the `terminal` command template | implemented | M2 | `cargo test` (unit tests in `terminal`); manual desktop run |
 | Interval parsing from file/bundle names (minimum across components) | implemented | M1 | `cargo test --test discovery` |
 | Metadata tags `<xbar.*>`, `<swiftbar.*>` | implemented | M1 | `cargo test --test metadata` |
 | `<xbar.var>`/`<swiftbar.var>` declarations, defaults, vars file, environment precedence | implemented | M1 | `cargo test --test metadata` |
+| Metadata prefixes `xbar.`, `swiftbar.` and `trayscripter.` are interchangeable; `refreshOnOpen` and `refreshDelay` menu-open behaviour | implemented | M2 | `cargo test --test metadata --lib` |
 | Runner: Unix login shell, Windows shebang/`windows_bash`, environment contract, timeout, output caps | implemented | M1 | `cargo test --test runner` |
 | Scheduler: intervals, cycle tick, refresh reasons, disable/enable, theme polling | implemented | M1 | `cargo test --test scheduler` |
 | Native menus: order, IDs, item mapping, checkmarks, icons, accelerators | implemented | M1 | `cargo test --test menu` |
 | Actions: `href`, `bash`/`shell`, `paramN`, `refresh`, `terminal=false`, `webview=true` external fallback | implemented | M1 | `cargo test --test menu` |
 | Tray: one icon per plugin, macOS native title, Linux/Windows pixmap title, tooltips, error state | implemented | M1 | `cargo test --test tray_render`; manual desktop run |
-| App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit and plugin Enable list | implemented | M1 | `cargo test --test menu`; manual desktop run |
+| App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, plugin Disable list and Manage window entry | implemented | M1 | `cargo test --test menu`; manual desktop run |
 | Phosphor symbol table, SF-name aliases, image/templateImage decoding | implemented | M1 | `cargo test --test icons` |
 | Packaging: Nix flake, home-manager module, GitHub release workflow | implemented | M1 | file inspection; user-run Nix checks |
 | `color`, `sfcolor*`, `font`, `size`, `md`, `tooltip`, `badge` | planned | unscheduled | parsed and preserved; not rendered by native menus |
 | Rich dropdown / webview | planned | unscheduled | — |
 | Embedded `webview=true` windows (`webvieww`, `webviewh`, `zoom`) | planned | unscheduled | M1 opens the external browser |
 | Variables editing form | planned | unscheduled | M1 edits the JSON file with the OS default editor |
-| Cron scheduling (`<swiftbar.schedule>`, `\|`) | planned | unscheduled | parsed and ignored |
-| Configuration UI | planned | unscheduled | TOML only in M1 |
+| Cron scheduling (`<swiftbar.schedule>`, `\|`) | planned | unscheduled | parsed and ignored; M2 shows an inactive-schedule warning |
+| Configuration UI | implemented | M2 | native egui window in a separate process |
 | Streamable plugins (`<swiftbar.type>streamable</swiftbar.type>`, `~~~`) | planned | unscheduled | recognised; run once as a standard plugin |
-| Terminal launching (`terminal=true`) | planned | unscheduled | runs headless in M1 |
+| Terminal launching (`terminal=true`) | implemented | M2 | command template with `{script}`/`{cwd}`; falls back to headless |
 | Global hotkeys (`shortcut=`) | planned | unscheduled | parsed, not registered |
 | URL scheme, ephemeral plugins, notifications API | planned | unscheduled | none in M1 |
 | Native-menu badge and ANSI colours | deferred | — | badge not rendered; ANSI is stripped and the original text is not exposed through native menus |
@@ -74,9 +82,11 @@ discovery ──► Plugin { file, metadata, vars, interval }
               action ids ──► menu::action
 ```
 
-Discovery reads the configured plugin roots once at startup. For each enabled plugin the scheduler starts a run on a worker thread. The runner executes the plugin, captures stdout/stderr and returns a `RunResult`. The parser turns stdout into header lines and a body tree. The tray presenter renders the current header line, and the menu builder converts the header and body into a native `muda` menu. Actions are dispatched by menu-item id back to the owning plugin.
+`App::new` and every reload first create any missing plugin directory with `plugin::ensure_plugin_dirs` (owner-only, logged at info), so the default directory exists instead of being reported as missing. Discovery then reads the configured plugin roots. For each enabled plugin the scheduler starts a run on a worker thread. The runner executes the plugin, captures stdout/stderr and returns a `RunResult`. The parser turns stdout into header lines and a body tree. The tray presenter renders the current header line, and the menu builder converts the header and body into a native `muda` menu. Actions are dispatched by menu-item id back to the owning plugin.
 
 All plugin runs happen on worker threads; results reach the UI thread through a `tao` `EventLoopProxy`. The UI thread owns every `TrayIcon` and `Menu`.
+
+The configuration window is a second process, because `eframe` cannot share the `tao` event loop. The tray process binds a loopback JSON control server and writes `ui-endpoint.json` with the address and a random token. `Settings` spawns the same executable with `--ui --endpoint <file> --ui-tab settings`; if a window is already registered it is raised instead, and `Quit` asks it to close, so at most one window exists and none outlives the tray app; the window polls snapshots over a fresh TCP connection and sends commands back, which the event loop executes as `UserEvent::Control`. No webview and no HTTP framework are involved.
 
 Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rendering are pure functions over plain data. The process spawner is behind the runner/action modules, and the OS URL opener is isolated in `platform`; automated tests need no display, network, privileges or multi-second sleeps.
 
@@ -90,7 +100,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `model.rs` | `Params`, `MenuLine`, `Item`, `Output` and action helpers. |
 | `parse.rs` | Output splitting, parameter tokeniser, body tree, text transforms. |
 | `metadata.rs` | `<xbar.*>`/`<swiftbar.*>` metadata, variable declarations, vars files. |
-| `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, state file. |
+| `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, legacy state migration. |
 | `fsutil.rs` | Private directory/file creation helpers. |
 | `runner.rs` | Process construction, environment, timeout, output capture. |
 | `scheduler.rs` | Per-plugin state machine and due-time arithmetic. |
@@ -100,11 +110,15 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `tray/render.rs` | Header line to RGBA tray icon. |
 | `menu/mod.rs` | Native menu construction and id mapping. |
 | `menu/action.rs` | Action pipeline. |
-| `app.rs` | `UserEvent`, event-loop wiring, dispatch. |
+| `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
+| `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
+| `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
+| `terminal.rs` | Action script generation and terminal command templates. |
+| `ui.rs` | Native egui configuration window. |
 | `platform/mod.rs` | `cfg` dispatch for OS-specific operations. |
-| `platform/unix.rs` | `xdg-open`, OS version. |
-| `platform/macos.rs` | URL opening, activation policy, OS version. |
-| `platform/windows.rs` | URL opening, OS version, interpreter lookup. |
+| `platform/unix.rs` | `xdg-open`, OS version, terminal default. |
+| `platform/macos.rs` | URL opening, activation policy, OS version, terminal default. |
+| `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
 | `build.rs` | Build-time Phosphor CSS to name/codepoint table. |
 | `testdata/plugins/` | Fixtures used by tests and manual verification. |
 | `tests/` | Integration tests. |
@@ -115,9 +129,23 @@ Plugin roots come from `plugin_dirs`, or `--plugin-dir` when supplied. Each root
 
 A `.swiftbarignore` file in a plugin root contains one `globset::Glob` per line; blank lines and lines starting with `#` are ignored. Patterns match the path relative to that plugin root using `/` separators; matching entries are skipped with their subtree.
 
+An entry whose file name ends in `.disabled` is skipped before the file/directory branch, so a disabled bundle is never traversed.
+
+A root that cannot be resolved because it does not exist holds no plugins and is skipped at debug level; other resolution errors are warnings. Discovery never creates directories.
+
 A file is a plugin when it is not a directory, does not end in `.vars.json`, and does not end in `.off` or `.disabled`. On Unix, when `auto_chmod` is true and a regular file has no execute bit, its mode is set to `0o755`; failure is logged and the plugin still loads. Symlinks are followed for discovery but their targets are never chmodded. A directory ending in `.swiftbar` is a bundled plugin; its entry is the first non-hidden file named `plugin.*` in sorted order, and its working directory is the bundle. A bundle without an entry is logged as `bundle has no plugin.* entry` and skipped.
 
 `Plugin::id` is the canonical absolute path of the entry file, or of the bundle for a bundle. `Plugin::name` is the first dot-separated component of the file or bundle name. The identity hash used for autosave names and data directories is FNV-1a 64 of `id`, formatted as 8 lowercase hexadecimal characters.
+
+`add_plugin` keeps the picked file name even when the selection is a symlink, because the refresh interval lives in that name and canonicalising first would copy the target's name. A file dialog that resolves the symlink before handing the path over yields the target's name; that is accepted rather than guessed at. `disable_plugin` and `enable_plugin` only ever add or strip the `.disabled` suffix, and `remove_plugin` deletes; none of them rename a plugin to anything else.
+
+### Plugin lifecycle
+
+`plugin_dirs` keeps its order, and the first entry is the managed plugin directory. `Config::normalize` inserts the platform default when the list is empty, so a managed directory always exists; `--plugin-dir` replaces the list and its first entry is managed.
+
+`add_plugin(path, dirs, auto_chmod)` canonicalises the selection and requires a regular file whose name does not end in `.vars.json`, `.off` or `.disabled`. A file already under a configured root is returned unchanged. Otherwise it is copied into the first configured directory (created owner-only) as `plugin already exists: <target>` when the name is taken, and made executable on Unix when `auto_chmod` is set. `remove_plugin` deletes a file or a bundle directory and refuses any path outside the configured roots. `disable_plugin` renames a file or bundle to `<name>.disabled` and `enable_plugin` strips exactly one `.disabled` suffix; both refuse paths outside the roots and existing targets. `discover_disabled` walks the same roots with the same hidden-file and `.swiftbarignore` rules, collecting `.disabled` entries without descending into them; the reported name is the file name without the suffix, up to the first dot.
+
+`state.json` is no longer maintained. At startup, `migrate_legacy_disabled` reads `<data>/trayscripter/state.json` once, renames each listed plugin that still exists to its `.disabled` name, logs failures, and removes the file.
 
 An interval is parsed from every dot-separated component after the first of the file or bundle name. Components matching `^(\d+)(ms|s|m|h|d)$` are parsed to a duration, and the minimum is kept. No matching component means no scheduled run: the plugin runs once at startup and afterwards only on manual refresh. Plugins are sorted by `(name.to_lowercase(), id)`.
 
@@ -135,6 +163,8 @@ The body uses a stack equivalent to SwiftBar's `MenuItemNode::buildMenuTree` and
 
 The tokeniser skips spaces and tabs, reads a key up to `=` (allowing spaces before the sign), lowercases and trims it, and stops parsing entirely when no `=` remains. After `=` it skips spaces. A value starting with `"` or `'` is read to the matching unescaped quote, preserving backslash and the following character verbatim; otherwise the value runs to the next space or tab. Every key is stored, including unknown keys.
 
+Metadata tags accept the `xbar.`, `swiftbar.` and `trayscripter.` prefixes interchangeably; the prefix only has to match its own closing tag, so a plugin can use whichever flavour it was written for. Tag names are matched case-insensitively, and the values use the reference names (`refreshOnOpen`, `hideLastUpdated`, …).
+
 `Params` provides `get`, `bool` (case-insensitive `true`/`false`, invalid falls back to the default), `int`, `f32`, `args()` (`paramN` sorted numerically for `N >= 1`), and `colors()` (split on `,`; one value applies to both themes).
 
 Parameter defaults: `dropdown=true`, `trim=true`, `emojize=true`, `symbolize=true`, `ansi=false`, `terminal=true`, `refresh=false`, `alternate=false`, `checked=false`, `disabled=false`.
@@ -149,6 +179,8 @@ The title text pipeline runs in this order:
 6. `length=N`: the text is truncated to N `char`s plus `U+2026`; the untruncated text becomes the tooltip when no `tooltip` parameter is present.
 
 A body item with no action and no children is rendered disabled. Callers use `model::has_action`.
+
+`Output.diagnostics` carries parser warnings with 1-based line numbers in the original stdout: header lines count from 1, body lines continue after the `---` line (`split_index + 2 + body_offset`). The parsed result is unchanged by a diagnostic. Reported cases are `parameter {key:?} has no '='`, `empty parameter key`, `unterminated quoted value for {key:?}`, `length is not an integer: {value}`, `length must not be negative: {value}`, and `body indentation jumps from level {previous} to {level}` (previous starts at 0). Output without `---` is valid and produces no diagnostics.
 
 ## 9. Plugin execution
 
@@ -194,23 +226,27 @@ A non-zero exit status or a timeout is an error. Exit zero with empty stdout hid
 
 `PluginState` holds the plugin, last `Output`, error, running flag, child handle slot, cancellation flag, next due time, current header index and enabled flag.
 
-At startup `state.json` is read from `<data>/trayscripter/state.json`, where `<data>` is `dirs::data_dir()` on Unix/macOS and `dirs::data_local_dir()` on Windows; its shape is `{ "disabled": [ids] }`. Discovery then starts a `FirstLaunch` run for every enabled plugin.
+At startup the legacy `state.json` is migrated to `.disabled` file names (section 7) and then removed; disabled plugins are absent from discovery, so every discovered plugin is enabled. Discovery then starts a `FirstLaunch` run for every plugin.
 
-After a run, `next_due` is `now + interval` when an interval exists, otherwise `None`. The event loop waits until the earliest of the next due time, the next cycle tick and the next theme poll.
+After a run, `next_due` is `now + interval` when an interval exists, otherwise `None`.
+
+`refreshOnOpen` (the SwiftBar tag, `true` on click) runs the plugin before the menu is presented, so the menu is built from fresh output and the full interval starts again. Opening a menu also applies `refreshDelay`: a plugin that declares `refreshDelay` seconds has its next due time moved to `now + delay` when the refresh would land sooner, so a refresh does not replace — and close — the menu right after it opens. The postponed wait is capped at one interval past the last run, so opening the menu repeatedly cannot starve a plugin. `refreshDelay` is skipped when `refreshOnOpen` triggered a run, because that run already reset the interval; it is accepted on every platform, while `refreshOnOpen` still needs a menu the app presents itself (macOS and Windows). The event loop waits until the earliest of the next due time, the next cycle tick and the next theme poll.
 
 Refresh reasons: `FirstLaunch` at startup, `Schedule` from the timer, `Manual` from the menu, `MenuOpen` when `refreshOnOpen` is set and the menu is opened.
 
 A manual refresh or a schedule tick while a plugin is running cancels and kills the current child through the child slot and starts the new run.
 
-After `RunDone` the output or error is stored, the output is parsed, and the tray and menu are updated.
+A plugin reload — after add, remove, enable, disable or a configuration save — kills every child, increments every run sequence so late `RunDone` events are ignored, drops all trays and action ids, rediscovers the configured roots, and rebuilds the trays. A plugin that still exists keeps its output, error, run history and header index; a new plugin starts empty. Every plugin then starts a `Manual` run.
 
-The event loop runs a 1-second tick thread for due plugins and uses `ControlFlow::WaitUntil` for the next deadline. Every 5 seconds the header index advances modulo the number of header lines when there is more than one; trays and the app-level sentinel visibility are refreshed. A theme change also rebuilds menus so theme-dependent icons update. Disabling sets `enabled=false`, kills the child, hides the tray icon and persists the id in `state.json`; enabling reverses this and runs immediately.
+After `RunDone` the output or error is stored, the output is parsed, and the tray and menu are updated. `PluginState.last_run` keeps the raw stdout and stderr, exit status, timeout and truncation flags, the refresh reason and the finish time in Unix epoch milliseconds; `last_updated` and `next_due` stay `Instant` values and are converted to wall-clock milliseconds only when a snapshot is taken.
+
+The event loop runs a 1-second tick thread for due plugins and uses `ControlFlow::WaitUntil` for the next deadline. Every 5 seconds the header index advances modulo the number of header lines when there is more than one; trays and the app-level sentinel visibility are refreshed. A theme change also rebuilds menus so theme-dependent icons update. Disabling from a menu renames the plugin file to `<name>.disabled` and reloads; enabling happens in the configuration window and reverses the rename.
 
 `theme::current()` wraps `dark_light::detect()`; `Unspecified` maps to `Light`. The theme is polled every 5 seconds; a change rebuilds menus and re-renders tray icons. `Theme::text_color()` supplies the monochrome colour.
 
 ## 11. Tray rendering
 
-There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes Refresh all, per-plugin Enable/Disable and Quit.
+There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes the same application items as the `trayscripter` submenu of a plugin menu. Its status icon is the gear glyph alone — no title text on macOS and no text in the Linux/Windows pixmap — with the tooltip `trayscripter`.
 
 The current header line is `header[header_index % header.len()]`. An empty header or empty output hides the tray icon.
 
@@ -237,11 +273,25 @@ A fresh `Menu` is built on every update and installed with `TrayIcon::set_menu`.
 
 Menu order:
 
-1. every header line as an item (unless `dropdown=false`);
-2. a separator;
-3. the body tree;
-4. a separator;
-5. built-in rows: `Refresh`; a `Variables` submenu when variables exist; error details when in the error state; an actionable `About {title}` item when metadata title/version/desc exist and `hideAbout` is false; `Disable {name}` unless `hideDisablePlugin`; a disabled `Last updated <age>` row unless `hideLastUpdated`; `Quit trayscripter`.
+1. every header line after the first as an item (unless `dropdown=false`); the first line is the tray icon and is not repeated in the menu, and no separator is inserted between the remaining header lines and the body;
+2. the body tree;
+3. a separator;
+4. built-in rows: `Refresh`; a `Variables` submenu when variables exist; error details when in the error state; an actionable `About {title}` item when metadata title/version/desc exist and `hideAbout` is false; `Disable {name}` unless `hideDisablePlugin`; a disabled `Last updated HH:MM:SS` row in the user's timezone unless `hideLastUpdated`;
+5. a `trayscripter` submenu carrying the application items described below.
+
+The application items are shared by every menu. `menu::trayscripter_items` builds `Refresh all`, `Settings` when the control server is running, a `Plugins` submenu, a separator and `Quit trayscripter`; `menu::build_app_menu` puts them under a disabled `trayscripter` title row for the app-level tray, and `menu::build` nests them as the `trayscripter` submenu of every plugin menu, replacing the former top-level quit item.
+
+The `Plugins` submenu lists one submenu per enabled plugin — `Refresh` and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations. `Settings` opens the configuration window on the `Settings` tab (`--ui-tab settings`).
+
+The disabled list is discovered once at startup, on every reload and on the five-second cycle tick, and cached in `App`, so building menus and answering snapshots never walks the plugin directories.
+
+Actions for the application items keep stable ids across menus (`app:refresh`, `app:manage`, `app:quit`, `app:refresh:{index}`, `app:disable:{index}`, `app:enable:{path}`), so a menu built for one plugin can drive every plugin.
+
+Menus are only replaced when what they render changes, because replacing an installed menu closes it while it is open. `App::app_menu_signature` covers the plugin set, their names and enabled flags, the disabled list, `always_show_app_tray` and whether the control server exists — no clock, so the app menu is rebuilt at startup and on management changes only. `menu::plugin_menu_signature` covers theme, the plugin's parsed output, error, metadata flags, effective variables, the rendered `Last updated` stamp and the shared application items; `rebuild_menu` skips the replacement when the signature is unchanged.
+
+`Last updated` shows a fixed wall-clock time (`HH:MM:SS UTC`) taken from `last_run.finished_ms` rather than a relative age. An age would change on every rebuild tick and force periodic menu replacement; a stamp stays true without one. The configuration window shows relative ages live in the plugin `Status` tab. No menu currently carries time-relative content, so nothing on a timer closes a menu.
+
+Deferring a replacement until an open menu closes is not possible with `tray-icon`/`muda`: neither exposes an open/closed notification on any platform, and replacing an installed menu dismisses it. The guard above therefore avoids replacements that would show the same thing, and a plugin whose output really changed replaces its own menu — the same behaviour as SwiftBar.
 
 The `Variables` submenu shows one disabled `NAME = value` row per declared variable (vars-file value, else default), an error row when the vars file cannot be parsed, and an `Edit variables file` row that creates the file when absent and opens it with the OS opener. All user-derived text is `&`-escaped.
 
@@ -257,7 +307,7 @@ Actions run in order:
 2. `bash`/`shell` with `args()`: spawned with the plugin directory or bundle as working directory and the plugin environment, in its own process group on Unix, then awaited on a worker thread up to `timeout_secs`; stdout/stderr are capped and logged. The app tracks action PIDs and kills them on Quit.
 3. `refresh=true`: after steps 1–2, waiting 500 ms if either ran, a `Manual` refresh is triggered.
 
-`terminal=true` runs step 2 headless, logs stdout/stderr and one warning per occurrence.
+When `terminal=true`, step 2 writes an action script into `dirs::cache_dir()/trayscripter/terminal/` and renders `config.terminal` with the quoted `{script}` and `{cwd}` paths. The script changes directory, exports the plugin environment and variables, and replaces itself with the command. The rendered template runs through `/bin/sh -c` on Unix and `cmd /C` on Windows, detached with null stdio; the terminal owns the process, so it is not tracked or killed on quit. A template without `{script}` is rejected. On any failure the action logs `action {command}: cannot open terminal: {error}; running headless` and continues headless. Scripts stay in the cache for inspection.
 
 A header line with an action sets `show_menu_on_left_click(false)` and `show_menu_on_right_click(true)`; the left click runs the actions and the right click opens the menu. Without an action both clicks open the menu.
 
@@ -281,23 +331,15 @@ M1 opens the URL in the system browser. A later implementation opens it in an em
 
 ### Variables editing form
 
-M1 edits `<plugin>.vars.json` with the OS default editor. A form must support string, number, boolean and select variables with validation. UI mechanism open.
+The plugin menu edits `<plugin>.vars.json` with the OS default editor, and the configuration window shows declared variables read-only. An editable form must support string, number, boolean and select variables with validation; it is not part of M2.
 
 ### Cron scheduling
 
-`<swiftbar.schedule>` is parsed and ignored; M1 schedules from filename intervals only. A future implementation needs a cron-expression parser and integration with the existing scheduler; multiple schedules are separated by `|`.
-
-### Configuration UI
-
-M1 is configured by TOML only. A settings surface is wanted; mechanism open (native menu items, a webview form, or a separate window).
+`<swiftbar.schedule>` is parsed but inactive; M2 schedules from filename intervals only and the configuration window shows a warning for plugins that declare a schedule. A future implementation needs a cron-expression parser and integration with the existing scheduler; multiple schedules are separated by `|`.
 
 ### Streamable plugins
 
 `<swiftbar.type>streamable</swiftbar.type>` and `~~~` framing are recognised, but M1 runs the plugin once as a standard plugin. A future implementation needs a long-lived child and frame reset.
-
-### Terminal launching
-
-`terminal=true` runs headless in M1. A future implementation needs per-OS terminal detection: macOS `open -a Terminal`, Linux `$TERMINAL`/`x-terminal-emulator`, Windows `wt`/`cmd /k`.
 
 ### Global hotkeys
 
@@ -313,11 +355,11 @@ Badge is not rendered in M1; ANSI is stripped and native menus cannot show the o
 
 ### Long tail
 
-`fold`, `alternate`, `stdin`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a preferences UI, a plugin repository and translations are likewise not committed.
+`fold`, `alternate`, `stdin`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
 
 ## 14. Configuration and data locations
 
-Config path: `--config`, else `dirs::config_dir()/trayscripter/config.toml` (`~/Library/Application Support/trayscripter/config.toml` on macOS, `%APPDATA%\trayscripter\config.toml` on Windows). A missing file means defaults and is not created. A leading `~/` or `$HOME/` in paths is expanded.
+Config path: `--config`, else `dirs::config_dir()/trayscripter/config.toml` (`~/Library/Application Support/trayscripter/config.toml` on macOS, `%APPDATA%\trayscripter\config.toml` on Windows). A missing file means defaults; the tray app writes the effective configuration on startup when it had to fall back to the platform `terminal` template, so first start creates the file and logs `wrote configuration <path>`. A configured plugin directory that does not exist is created at startup (`created plugin directory <path>`). A leading `~/` or `$HOME/` in paths is expanded.
 
 ```toml
 plugin_dirs = []
@@ -328,12 +370,19 @@ tray_scale = 1.0
 always_show_app_tray = false
 shell = ""
 windows_bash = ""
+terminal = "open -a Terminal {script}"
 overrides = []
 ```
 
 `always_show_app_tray` defaults to `false` (sentinel only when no plugin tray is visible); `true` keeps the app-level tray visible permanently. `plugin_dirs` defaults to the platform plugin directory: `~/Library/Application Support/trayscripter/Plugins` on macOS, `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows. An override is `{ path = "<glob>", enabled = <bool> }`; the glob is matched against the canonical plugin path and against the path relative to its plugin root.
 
-Data locations: state and per-plugin data under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and logs at `<data>/trayscripter/logs/trayscripter.log` on Windows release builds.
+`terminal` is a trusted command template for `terminal=true` actions and must contain `{script}`; `{cwd}` is optional. When it is absent or empty it takes the platform default: `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` when `TERMINAL` is set and `x-terminal-emulator -e {script}` otherwise on Linux, `wt -d {cwd} cmd /c {script}` when `wt` exists and `cmd /c start "" /k {script}` otherwise on Windows. A defaulted template is written to the configuration file on startup so the syntax is visible, and the settings form can reset it.
+
+The configuration window saves through the tray process, which normalises the submitted `Config`, rejects an empty or placeholder-less `terminal` and an invalid `log_level`, keeps the command-line plugin directories authoritative, and writes `.config.toml.tmp` before renaming. A failed validation or write leaves both the active configuration and the file unchanged.
+
+Data locations: per-plugin data and the UI endpoint under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and terminal action scripts under `dirs::cache_dir()/trayscripter/terminal/`.
+
+The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS, `$XDG_STATE_HOME/trayscripter/trayscripter.log` (falling back to the data root) on Linux, and `<data>/trayscripter/logs/trayscripter.log` on Windows. Both processes append to it with owner-only permissions; it is never rotated, truncated or deleted in M2. The configuration window reads it directly and shows the last 8 MiB when it is larger.
 
 ## 15. Platform matrix
 
@@ -350,16 +399,16 @@ No libappindicator or GTK tray dependency is used. Phosphor fonts are bundled on
 Test layers:
 
 - Unit tests inside modules for pure helpers (parameter tokeniser, interval parsing, due-time arithmetic, OS-version parsing, click policy, text truncation).
-- Integration tests in `tests/` for parsing, parameters, metadata, discovery, runner, scheduler, icons, tray rendering and menus.
+- Integration tests in `tests/` for parsing and diagnostics, parameters, metadata, discovery, plugin lifecycle, logging, configuration, runner, scheduler, icons, tray rendering, menus and the CLI.
 - Fixtures in `testdata/plugins/` for manual desktop verification and CLI checks.
 
-Commands: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo run -- --dump <plugin>`, `cargo run -- --render-tray <plugin> --out <png>`, and a manual desktop run.
+Commands, with the pinned toolchain: `cargo +1.99.1 fmt --check`, `cargo +1.99.1 clippy --all-targets -- -D warnings`, `cargo +1.99.1 test`, `cargo +1.99.1 build --release`, `cargo run -- --dump <plugin>`, `cargo run -- --render-tray <plugin> --out <png>`, and a manual desktop run of the tray and of `Settings`.
 
-Testing policy: there is no fixed coverage target. Non-trivial behaviour is tested with normal, error and edge cases where meaningful; trivial getters, setters and shorthands are exempt. Interfaces are designed testable with pure functions; the process spawner is isolated in `runner`/`menu::action`, and OS openers live in `platform`. Automated tests never require a display, network, elevated privileges or multi-second sleeps. Manual verification covers tray and menu surfaces that cannot be automated headlessly.
+Testing policy: there is no fixed coverage target. Non-trivial behaviour is tested with normal, error and edge cases where meaningful; trivial getters, setters and shorthands are exempt. Interfaces are designed testable with pure functions; the process spawner is isolated in `runner`/`menu::action`, and OS openers live in `platform`. Automated tests never require a display, network, elevated privileges or multi-second sleeps. Manual verification covers tray, menu, configuration-window and terminal surfaces that cannot be automated headlessly.
 
 ## 17. Known limitations and deferred features
 
-See the feature-status table in section 3. In summary: rich formatting, rich/webview dropdowns, embedded webview windows, variables forms, cron schedules, a configuration UI, streamable plugins, terminal launching, global hotkeys, URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported.
+See the feature-status table in section 3. In summary: rich formatting, rich/webview dropdowns, embedded webview windows, editable variable forms, cron schedules, streamable plugins, global hotkeys, URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported.
 
 ## 18. Decision log
 
@@ -375,3 +424,14 @@ See the feature-status table in section 3. In summary: rich formatting, rich/web
 | 2026-11-04 | Windows plugin data/state use `%LOCALAPPDATA%` | Matches the default plugin folder and plan | user approval (fix pass) |
 | 2026-11-04 | About is an actionable normal menu item; Linux accelerators documented as unsupported | Predefined About and accelerators were inert under the ksni snapshot; user selected actionable About and documentation | user approval (fix pass) |
 | 2026-11-04 | M1 accepted; feature rows moved to `implemented` | User accepted the milestone after implementation, tests, adversarial reviews and a headless Linux tray run | user acceptance |
+| 2026-11-05 | Configuration UI is a separate egui process driven by a loopback JSON control server | `eframe` cannot share the `tao` event loop; a separate process needs no webview or HTTP framework | plan approval |
+| 2026-11-05 | Plugin disable is a `.disabled` file-name suffix; `state.json` is migrated once and removed | Keeps disabled plugins visible in the file system and removes a second source of truth | plan approval |
+| 2026-11-05 | One append-only central log file on every platform, written by a small custom `log` backend | `env_logger` cannot write two targets; the custom sink is the only place a later rotation policy touches | plan approval |
+| 2026-11-05 | `terminal=true` uses a generic command template with `{script}`/`{cwd}` and falls back to headless | One mechanism covers every terminal without per-OS detection code | plan approval |
+| 2026-11-05 | Every plugin menu ends in an icon-only `trayscripter` submenu with the application items, and `Plugins` nests a submenu per plugin plus `Enable` rows for disabled plugins | Management actions were only reachable from the sentinel tray, which is hidden when plugins are present; re-enabling needed the window | user request |
+| 2026-11-05 | The window entry is named `Settings` and opens the `Settings` tab | Users looked for settings, not for plugin management | user request |
+| 2026-11-05 | The first header line and the header separator are not menu items; the app tray is a gear without text | Matches SwiftBar, where the first line is only the status item; menu icons are not rendered on every platform, so an icon-only entry would be unlabelled | user request |
+| 2026-11-05 | Menus are replaced only when their rendered content changes; `Last updated` is an absolute stamp and the shared submenus carry no time-dependent row | Replacing an installed menu closes it, and a relative age would force a replacement on a timer | user request |
+| 2026-11-05 | `refreshDelay` is a per-plugin metadata tag; `refreshOnOpen` is reused for forced refreshes; metadata prefixes are interchangeable | SwiftBar already defines `refreshOnOpen` and no delay tag, and plugin authors should not have to care which prefix a plugin was written for | user request |
+| 2026-11-05 | `Last updated` renders the user's local time | A UTC stamp differed from the wall clock by the timezone offset, which reads as wrong | user request |
+| 2026-11-05 | One configuration window: the tray raises a registered window instead of spawning another, and `Quit` closes it; the window title is `<Tab> | trayscripter <version>` with no in-window header | Several settings windows were possible and quitting left them behind; the tab already identifies the window | user request |

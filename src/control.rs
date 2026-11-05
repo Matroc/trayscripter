@@ -1,0 +1,672 @@
+//! Loopback JSON control protocol between the tray process and the
+//! configuration UI process.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::app::UserEvent;
+use crate::config::Config;
+use crate::logging::LogEntry;
+use crate::metadata::Metadata;
+use crate::model::Output;
+use crate::plugin::DisabledPlugin;
+use crate::scheduler::{LastRun, RunError};
+
+/// Largest accepted request line.
+pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+/// How long a connection waits for the event loop to answer.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiEndpoint {
+    pub addr: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Snapshot,
+    Restart { plugin: String },
+    RefreshAll,
+    ReloadPlugins,
+    AddPlugin { path: PathBuf },
+    RemovePlugin { path: PathBuf },
+    SetPluginEnabled { path: PathBuf, enabled: bool },
+    SaveConfig { config: Config },
+    Preview { plugin: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Snapshot { snapshot: Box<Snapshot> },
+    Preview { png: Vec<u8> },
+    Ok,
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: String,
+    pub config_path: PathBuf,
+    pub config: Config,
+    pub plugin_dir_override: Vec<PathBuf>,
+    pub log_path: PathBuf,
+    /// File length when the tray process started logging: earlier runs come
+    /// before it.
+    pub log_start: u64,
+    pub theme: String,
+    pub scale: f32,
+    pub logs: Vec<LogEntry>,
+    pub plugins: Vec<PluginSnapshot>,
+    pub disabled_plugins: Vec<DisabledPlugin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSnapshot {
+    pub id: String,
+    pub name: String,
+    pub entry: PathBuf,
+    pub display_path: PathBuf,
+    pub root: PathBuf,
+    pub enabled: bool,
+    pub running: bool,
+    pub interval_secs: Option<f64>,
+    pub schedule: String,
+    pub last_updated_ms: Option<i64>,
+    pub next_due_ms: Option<i64>,
+    pub error: Option<RunError>,
+    pub output: Option<Output>,
+    pub last_run: Option<LastRun>,
+    pub metadata: Metadata,
+    pub environment: BTreeMap<String, String>,
+    pub logs: Vec<LogEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireRequest {
+    token: String,
+    request: ControlRequest,
+}
+
+/// Location of the registration file of the running configuration window.
+pub fn window_path() -> PathBuf {
+    crate::platform::data_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("trayscripter")
+        .join("ui-window.json")
+}
+
+/// What the tray process asks a running configuration window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSignal {
+    Focus,
+    Close,
+}
+
+impl WindowSignal {
+    fn as_str(self) -> &'static str {
+        match self {
+            WindowSignal::Focus => "focus",
+            WindowSignal::Close => "close",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowRegistration {
+    addr: String,
+    token: String,
+    pid: u32,
+}
+
+/// Registration of the configuration window: it accepts focus and close
+/// requests here, so `Settings` raises the open window instead of opening a
+/// second one and `Quit` can close it.
+pub struct WindowServer {
+    path: PathBuf,
+    addr: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl WindowServer {
+    /// Bind the focus socket and advertise it. `focus` receives one message per
+    /// bring-to-front request.
+    pub fn serve(signals: mpsc::Sender<WindowSignal>) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let token = new_token()?;
+        let path = window_path();
+        if let Some(parent) = path.parent() {
+            crate::fsutil::create_private_dir(parent)?;
+        }
+        let body = serde_json::to_vec_pretty(&WindowRegistration {
+            addr: addr.clone(),
+            token: token.clone(),
+            pid: std::process::id(),
+        })?;
+        crate::fsutil::write_private(&path, &body)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Self {
+            path,
+            addr: addr.clone(),
+            stop: Arc::clone(&stop),
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let token = token.clone();
+                let signals = signals.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_window_request(stream, &token, signals) {
+                        log::debug!("window connection closed: {e}");
+                    }
+                });
+            }
+        });
+        Ok(server)
+    }
+}
+
+impl Drop for WindowServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(addr) = self.addr.parse::<std::net::SocketAddr>() {
+            let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn handle_window_request(
+    mut stream: TcpStream,
+    token: &str,
+    signals: mpsc::Sender<WindowSignal>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader
+        .take(1024)
+        .read_line(&mut line)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let request = serde_json::from_str::<serde_json::Value>(&line).ok();
+    let authorised = request
+        .as_ref()
+        .and_then(|value| value.get("token")?.as_str().map(str::to_string))
+        .is_some_and(|provided| tokens_match(token, &provided));
+    let signal = match request
+        .as_ref()
+        .and_then(|value| value.get("signal")?.as_str())
+    {
+        Some("close") => Some(WindowSignal::Close),
+        _ => Some(WindowSignal::Focus),
+    };
+    let reply = if authorised && signal.is_some_and(|signal| signals.send(signal).is_ok()) {
+        "{\"ok\":true}\n".to_string()
+    } else {
+        "{\"ok\":false}\n".to_string()
+    };
+    stream.write_all(reply.as_bytes())?;
+    stream.flush()
+}
+
+/// Bring the running configuration window to the front. Fails when no window
+/// answers, in which case the stale registration is removed.
+pub fn raise_window() -> Result<(), String> {
+    signal_window(WindowSignal::Focus)
+}
+
+/// Close the running configuration window, if there is one: the window also
+/// tears down its registration, so quitting the tray app leaves nothing behind.
+pub fn close_window() {
+    let Ok(raw) = std::fs::read_to_string(window_path()) else {
+        return;
+    };
+    let Ok(registration) = serde_json::from_str::<WindowRegistration>(&raw) else {
+        let _ = std::fs::remove_file(window_path());
+        return;
+    };
+    if let Err(e) = signal_window(WindowSignal::Close) {
+        log::debug!("no configuration window to close: {e}");
+        return;
+    }
+    // Wait for the window process to disappear, then report if it is stubborn.
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        if !process_alive(registration.pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    log::warn!(
+        "configuration window {} did not close in time",
+        registration.pid
+    );
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // Signal 0 probes for existence without affecting the process.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn process_alive(pid: u32) -> bool {
+    let _ = pid;
+    false
+}
+
+fn signal_window(signal: WindowSignal) -> Result<(), String> {
+    let path = window_path();
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let registration: WindowRegistration =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let addr = registration
+        .addr
+        .parse()
+        .map_err(|e| format!("invalid window address {:?}: {e}", registration.addr))?;
+    let attempt = (|| -> Result<(), String> {
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+            .map_err(|e| format!("cannot reach the window: {e}"))?;
+        let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+        let mut body = serde_json::to_vec(&serde_json::json!({
+            "token": registration.token,
+            "signal": signal.as_str(),
+        }))
+        .map_err(|e| format!("cannot encode request: {e}"))?;
+        body.push(b'\n');
+        stream
+            .write_all(&body)
+            .map_err(|e| format!("cannot send request: {e}"))?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .take(1024)
+            .read_line(&mut line)
+            .map_err(|e| format!("cannot read reply: {e}"))?;
+        if line.contains("true") {
+            Ok(())
+        } else {
+            Err("the window refused the request".to_string())
+        }
+    })();
+    if attempt.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    attempt
+}
+
+/// Location of the endpoint file handed to the UI process.
+pub fn endpoint_path() -> PathBuf {
+    crate::platform::data_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("trayscripter")
+        .join("ui-endpoint.json")
+}
+
+pub fn read_endpoint(path: &Path) -> Result<UiEndpoint, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+}
+
+/// Server handle. The endpoint file is removed on drop.
+pub struct ControlServer {
+    endpoint: PathBuf,
+    addr: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl ControlServer {
+    pub fn start(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        let token = new_token()?;
+        let endpoint = endpoint_path();
+        if let Some(parent) = endpoint.parent() {
+            crate::fsutil::create_private_dir(parent)?;
+        }
+        let body = serde_json::to_vec_pretty(&UiEndpoint {
+            addr: addr.clone(),
+            token: token.clone(),
+        })?;
+        crate::fsutil::write_private(&endpoint, &body)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Self {
+            endpoint,
+            addr: addr.clone(),
+            stop: Arc::clone(&stop),
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let proxy = proxy.clone();
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_connection(stream, &token, proxy) {
+                        log::debug!("control connection closed: {e}");
+                    }
+                });
+            }
+        });
+        Ok(server)
+    }
+
+    pub fn endpoint_path(&self) -> &Path {
+        &self.endpoint
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accept loop so the listener is released.
+        if let Ok(addr) = self.addr.parse::<std::net::SocketAddr>() {
+            let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
+        }
+        let _ = std::fs::remove_file(&self.endpoint);
+    }
+}
+
+fn new_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot read random bytes: {e}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn tokens_match(expected: &str, provided: &str) -> bool {
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in expected.bytes().zip(provided.bytes()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    token: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let read = reader.take(MAX_REQUEST_BYTES + 1).read_line(&mut line)?;
+    let response = if read as u64 > MAX_REQUEST_BYTES {
+        ControlResponse::Error {
+            message: format!("request larger than {MAX_REQUEST_BYTES} bytes"),
+        }
+    } else {
+        match serde_json::from_str::<WireRequest>(&line) {
+            Ok(wire) if tokens_match(token, &wire.token) => dispatch(&proxy, wire.request),
+            Ok(_) => ControlResponse::Error {
+                message: "invalid token".to_string(),
+            },
+            Err(e) => ControlResponse::Error {
+                message: format!("invalid request: {e}"),
+            },
+        }
+    };
+    let mut body = serde_json::to_vec(&response).unwrap_or_else(|e| {
+        format!("{{\"type\":\"error\",\"message\":\"cannot encode response: {e}\"}}").into_bytes()
+    });
+    body.push(b'\n');
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn dispatch(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    request: ControlRequest,
+) -> ControlResponse {
+    let (sender, receiver) = mpsc::channel();
+    if proxy
+        .send_event(UserEvent::Control {
+            request,
+            reply: sender,
+        })
+        .is_err()
+    {
+        return ControlResponse::Error {
+            message: "application event loop is gone".to_string(),
+        };
+    }
+    match receiver.recv_timeout(REPLY_TIMEOUT) {
+        Ok(response) => response,
+        Err(e) => ControlResponse::Error {
+            message: format!("no response from the application: {e}"),
+        },
+    }
+}
+
+/// Send one request to the running application over a fresh connection.
+pub fn send(endpoint: &UiEndpoint, request: &ControlRequest) -> Result<ControlResponse, String> {
+    let addr = endpoint
+        .addr
+        .parse()
+        .map_err(|e| format!("invalid endpoint address {:?}: {e}", endpoint.addr))?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("cannot connect to {}: {e}", endpoint.addr))?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let wire = WireRequest {
+        token: endpoint.token.clone(),
+        request: request.clone(),
+    };
+    let mut body = serde_json::to_vec(&wire).map_err(|e| format!("cannot encode request: {e}"))?;
+    body.push(b'\n');
+    stream
+        .write_all(&body)
+        .map_err(|e| format!("cannot send request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("cannot send request: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read response: {e}"))?;
+    serde_json::from_str(&line).map_err(|e| format!("invalid response: {e}"))
+}
+
+/// Start the UI process for `endpoint`, opening the given tab.
+pub fn launch_ui(endpoint: &Path, tab: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--ui")
+        .arg("--endpoint")
+        .arg(endpoint)
+        .arg("--ui-tab")
+        .arg(tab)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::platform::hide_console(&mut command);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start the configuration UI: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(request: &ControlRequest) -> serde_json::Value {
+        let json = serde_json::to_value(request).unwrap();
+        let wire = serde_json::json!({"token": "t", "request": json});
+        let parsed: WireRequest = serde_json::from_value(wire).unwrap();
+        serde_json::to_value(parsed.request).unwrap()
+    }
+
+    #[test]
+    fn requests_use_tagged_json() {
+        assert_eq!(
+            roundtrip(&ControlRequest::Snapshot),
+            serde_json::json!({"type": "snapshot"})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::RefreshAll),
+            serde_json::json!({"type": "refresh_all"})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::SetPluginEnabled {
+                path: PathBuf::from("/p/a.1m.sh"),
+                enabled: false,
+            }),
+            serde_json::json!({"type": "set_plugin_enabled", "path": "/p/a.1m.sh", "enabled": false})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::RemovePlugin {
+                path: PathBuf::from("/p/a.1m.sh"),
+            }),
+            serde_json::json!({"type": "remove_plugin", "path": "/p/a.1m.sh"})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::Preview {
+                plugin: "id".into()
+            }),
+            serde_json::json!({"type": "preview", "plugin": "id"})
+        );
+    }
+
+    #[test]
+    fn save_config_roundtrips_a_whole_config() {
+        let config = Config::default();
+        let json = roundtrip(&ControlRequest::SaveConfig {
+            config: config.clone(),
+        });
+        assert_eq!(json["type"], "save_config");
+        let parsed: ControlRequest = serde_json::from_value(json).unwrap();
+        let ControlRequest::SaveConfig { config: parsed } = parsed else {
+            panic!("expected SaveConfig");
+        };
+        assert_eq!(parsed.terminal, config.terminal);
+        assert_eq!(parsed.plugin_dirs, config.plugin_dirs);
+    }
+
+    #[test]
+    fn responses_are_tagged_and_errors_carry_a_message() {
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Ok).unwrap(),
+            serde_json::json!({"type": "ok"})
+        );
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Error {
+                message: "nope".into()
+            })
+            .unwrap(),
+            serde_json::json!({"type": "error", "message": "nope"})
+        );
+        let preview = serde_json::to_value(ControlResponse::Preview { png: vec![1, 2] }).unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({"type": "preview", "png": [1, 2]})
+        );
+    }
+
+    #[test]
+    fn snapshots_round_trip_with_plugin_logs() {
+        let snapshot = Snapshot {
+            version: "0.1.0".into(),
+            config_path: PathBuf::from("/c/config.toml"),
+            config: Config::default(),
+            plugin_dir_override: vec![PathBuf::from("/p")],
+            log_path: PathBuf::from("/l/trayscripter.log"),
+            log_start: 0,
+            theme: "dark".into(),
+            scale: 2.0,
+            logs: vec![LogEntry {
+                time: "t".into(),
+                level: "INFO".into(),
+                target: "trayscripter::app".into(),
+                message: "started".into(),
+                plugin: None,
+            }],
+            plugins: vec![PluginSnapshot {
+                id: "/p/a.1m.sh".into(),
+                name: "a".into(),
+                entry: PathBuf::from("/p/a.1m.sh"),
+                display_path: PathBuf::from("/p/a.1m.sh"),
+                root: PathBuf::from("/p"),
+                enabled: true,
+                running: false,
+                interval_secs: Some(60.0),
+                schedule: String::new(),
+                last_updated_ms: Some(1),
+                next_due_ms: Some(2),
+                error: None,
+                output: Some(crate::parse::parse_output("H | x=1\n---\nA")),
+                last_run: None,
+                metadata: Metadata::default(),
+                environment: BTreeMap::new(),
+                logs: vec![LogEntry {
+                    time: "t".into(),
+                    level: "DEBUG".into(),
+                    target: "plugin:/p/a.1m.sh".into(),
+                    message: "finished".into(),
+                    plugin: Some("/p/a.1m.sh".into()),
+                }],
+            }],
+            disabled_plugins: vec![DisabledPlugin {
+                name: "b".into(),
+                path: PathBuf::from("/p/b.1m.sh.disabled"),
+            }],
+        };
+        let json = serde_json::to_value(ControlResponse::Snapshot {
+            snapshot: Box::new(snapshot),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "snapshot");
+        let parsed: ControlResponse = serde_json::from_value(json).unwrap();
+        let ControlResponse::Snapshot { snapshot } = parsed else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(snapshot.plugins.len(), 1);
+        assert_eq!(snapshot.plugins[0].logs.len(), 1);
+        assert_eq!(
+            snapshot.plugins[0].logs[0].plugin.as_deref(),
+            Some("/p/a.1m.sh")
+        );
+        assert_eq!(snapshot.disabled_plugins[0].name, "b");
+        assert_eq!(
+            snapshot.plugins[0].output.as_ref().unwrap().header[0].title,
+            "H"
+        );
+    }
+
+    #[test]
+    fn tokens_must_match_exactly() {
+        assert!(tokens_match("abc", "abc"));
+        assert!(!tokens_match("abc", "abd"));
+        assert!(!tokens_match("abc", "ab"));
+    }
+}

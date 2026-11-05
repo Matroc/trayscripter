@@ -11,6 +11,7 @@ fn plugin(interval: Option<Duration>) -> Plugin {
         id: "/tmp/p.1m.sh".into(),
         name: "p".into(),
         entry: PathBuf::from("/tmp/p.1m.sh"),
+        display_path: PathBuf::from("/tmp/p.1m.sh"),
         bundle: None,
         root: PathBuf::from("/tmp"),
         interval,
@@ -111,22 +112,13 @@ fn disabled_plugins_are_never_due() {
 }
 
 #[test]
-fn state_file_roundtrip_is_json() {
+fn legacy_state_file_is_read() {
     let dir = std::env::temp_dir().join(format!("trayscripter-state-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let state = trayscripter::plugin::StateFile {
-        disabled: vec!["/a".into(), "/b".into()],
-    };
     let path = dir.join("state.json");
-    trayscripter::plugin::save_state_to(&state, &path).unwrap();
+    std::fs::write(&path, "{\"disabled\":[\"/a\",\"/b\"]}").unwrap();
     let parsed = trayscripter::plugin::load_state_from(&path);
     assert_eq!(parsed.disabled, ["/a", "/b"]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }

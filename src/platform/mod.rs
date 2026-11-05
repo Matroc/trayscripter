@@ -13,8 +13,38 @@ mod imp;
 mod imp;
 
 pub use imp::default_plugin_dir;
+pub use imp::default_terminal_command;
 pub use imp::open_url;
 pub use imp::os_version;
+
+/// Path of the central application log file.
+pub fn log_file_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library")
+            .join("Logs")
+            .join("trayscripter")
+            .join("trayscripter.log")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs::state_dir()
+            .or_else(dirs::data_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("trayscripter")
+            .join("trayscripter.log")
+    }
+    #[cfg(windows)]
+    {
+        data_root()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("trayscripter")
+            .join("logs")
+            .join("trayscripter.log")
+    }
+}
 
 /// Writable application-data root. Windows uses LocalAppData; other
 /// platforms use `dirs::data_dir`.

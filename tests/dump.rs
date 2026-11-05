@@ -16,6 +16,15 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Copy a fixture out of the repository: the app applies `auto_chmod` while
+/// loading, and the tracked fixtures must keep their modes.
+fn fixture_copy(name: &str) -> PathBuf {
+    let dir = common::temp_dir("dump-fixture");
+    let target = dir.join(name);
+    std::fs::copy(fixture(name), &target).unwrap();
+    target
+}
+
 fn command() -> Command {
     let dir = common::temp_dir("dump");
     let config = dir.join("config.toml");
@@ -34,8 +43,12 @@ fn command() -> Command {
 }
 
 fn dump(name: &str) -> serde_json::Value {
+    dump_path(&fixture_copy(name))
+}
+
+fn dump_path(path: &std::path::Path) -> serde_json::Value {
     let output = command()
-        .args(["--dump", fixture(name).to_str().unwrap()])
+        .args(["--dump", path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -44,6 +57,35 @@ fn dump(name: &str) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn valid_output_has_an_empty_diagnostics_array() {
+    let json = dump("full.1m.sh");
+    assert_eq!(json["diagnostics"], serde_json::json!([]));
+}
+
+#[test]
+fn malformed_output_reports_diagnostics() {
+    let dir = common::temp_dir("dump-diagnostics");
+    let path = dir.join("bad.1m.sh");
+    common::write(
+        &path,
+        "#!/bin/sh\nprintf 'Bad | x=\"oops\\n---\\nA | length=abc\\n'\n",
+    );
+    let json = dump_path(&path);
+    assert_eq!(json["header"][0]["title"], "Bad");
+    assert_eq!(json["diagnostics"][0]["line"], 1);
+    assert_eq!(json["diagnostics"][0]["severity"], "warning");
+    assert_eq!(
+        json["diagnostics"][0]["message"],
+        "unterminated quoted value for \"x\""
+    );
+    assert_eq!(json["diagnostics"][1]["line"], 3);
+    assert_eq!(
+        json["diagnostics"][1]["message"],
+        "length is not an integer: abc"
+    );
 }
 
 #[test]
@@ -114,7 +156,7 @@ fn render_tray_writes_an_rgba_png() {
     let output = command()
         .args([
             "--render-tray",
-            fixture("symbols.1h.sh").to_str().unwrap(),
+            fixture_copy("symbols.1h.sh").to_str().unwrap(),
             "--out",
             out.to_str().unwrap(),
         ])

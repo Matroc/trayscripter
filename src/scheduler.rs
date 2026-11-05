@@ -2,11 +2,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::Output;
 use crate::plugin::Plugin;
 use crate::runner::{ChildHandle, RunResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RefreshReason {
     FirstLaunch,
     Schedule,
@@ -25,10 +28,31 @@ impl RefreshReason {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunError {
     pub message: String,
     pub detail: String,
+}
+
+/// The raw outcome of the most recent run, kept for the configuration UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastRun {
+    pub reason: RefreshReason,
+    pub status: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    /// Unix epoch milliseconds.
+    pub finished_ms: i64,
+}
+
+/// Unix epoch milliseconds for the current instant.
+pub fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -44,6 +68,7 @@ pub struct PluginState {
     pub enabled: bool,
     pub last_updated: Option<Instant>,
     pub run_seq: u64,
+    pub last_run: Option<LastRun>,
 }
 
 impl PluginState {
@@ -60,6 +85,7 @@ impl PluginState {
             enabled,
             last_updated: None,
             run_seq: 0,
+            last_run: None,
         }
     }
 
@@ -89,6 +115,15 @@ impl PluginState {
             .plugin
             .interval
             .and_then(|interval| due(now, Some(interval)));
+        self.last_run = Some(LastRun {
+            reason,
+            status: result.status,
+            timed_out: result.timed_out,
+            stdout: result.stdout.clone(),
+            stderr: result.stderr.clone(),
+            stdout_truncated: result.stdout_truncated,
+            finished_ms: now_millis(),
+        });
 
         if result.timed_out {
             self.output = None;
@@ -122,10 +157,13 @@ impl PluginState {
                 self.error = Some(RunError { message, detail });
             }
         }
-        log::debug!(
-            "{} finished ({reason:?}), next due in {:?}",
-            self.plugin.name,
-            self.next_due.map(|due| due.saturating_duration_since(now))
+        crate::logging::plugin_log(
+            &self.plugin.id,
+            log::Level::Debug,
+            format_args!(
+                "finished ({reason:?}), next due in {:?}",
+                self.next_due.map(|due| due.saturating_duration_since(now))
+            ),
         );
     }
 }
@@ -140,6 +178,34 @@ fn non_empty(value: &str) -> String {
 
 pub fn due(now: Instant, interval: Option<Duration>) -> Option<Instant> {
     interval.map(|interval| now + interval)
+}
+
+/// Postpone a due refresh that would land too soon after the menu opened.
+///
+/// `refreshDelay` gives the menu time to be read: when the next refresh is
+/// closer than the delay, it is moved to `now + delay`. The wait never exceeds
+/// one interval past the last run, so opening the menu repeatedly cannot starve
+/// a plugin of refreshes.
+pub fn delay_for_menu(
+    next_due: Option<Instant>,
+    delay: Duration,
+    interval: Option<Duration>,
+    last_updated: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let due = next_due?;
+    let target = now + delay;
+    if due >= target {
+        return Some(due);
+    }
+    let cap = match (last_updated, interval) {
+        (Some(updated), Some(interval)) => Some(updated + interval),
+        _ => None,
+    };
+    Some(match cap {
+        Some(cap) if cap > now && cap < target => cap,
+        _ => target,
+    })
 }
 
 pub fn next_deadline(states: &[PluginState], now: Instant) -> Option<Instant> {
@@ -172,6 +238,52 @@ mod tests {
         assert_eq!(RefreshReason::Schedule.as_str(), "Schedule");
         assert_eq!(RefreshReason::MenuOpen.as_str(), "MenuOpen");
         assert_eq!(RefreshReason::Manual.as_str(), "Manual");
+    }
+
+    #[test]
+    fn a_menu_open_delays_imminent_refreshes_only() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(60);
+        let delay = Duration::from_secs(30);
+
+        // Due in 5s: pushed to the full delay.
+        let due = now + Duration::from_secs(5);
+        assert_eq!(
+            delay_for_menu(Some(due), delay, Some(interval), Some(now), now),
+            Some(now + delay)
+        );
+
+        // Due after the delay: untouched.
+        let later = now + Duration::from_secs(45);
+        assert_eq!(
+            delay_for_menu(Some(later), delay, Some(interval), Some(now), now),
+            Some(later)
+        );
+
+        // Nothing scheduled stays unscheduled.
+        assert_eq!(delay_for_menu(None, delay, None, None, now), None);
+
+        // The wait never exceeds one interval past the last run, so repeated
+        // openings cannot starve the plugin.
+        let updated = now - Duration::from_secs(40);
+        assert_eq!(
+            delay_for_menu(
+                Some(now + Duration::from_secs(1)),
+                Duration::from_secs(600),
+                Some(interval),
+                Some(updated),
+                now
+            ),
+            Some(updated + interval)
+        );
+
+        // A cap already in the past still refreshes immediately rather than
+        // holding the plugin back.
+        let updated = now - Duration::from_secs(120);
+        assert_eq!(
+            delay_for_menu(Some(now), delay, Some(interval), Some(updated), now),
+            Some(now + delay)
+        );
     }
 
     #[test]

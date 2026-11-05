@@ -70,10 +70,18 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
     let data = data_dir_with(req.plugin, req.data_root.as_deref());
     let cache = cache_dir_with(req.plugin, req.cache_root.as_deref());
     if let Err(e) = crate::fsutil::create_private_dir(&data) {
-        log::warn!("cannot create {}: {e}", data.display());
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!("cannot create {}: {e}", data.display()),
+        );
     }
     if let Err(e) = crate::fsutil::create_private_dir(&cache) {
-        log::warn!("cannot create {}: {e}", cache.display());
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!("cannot create {}: {e}", cache.display()),
+        );
     }
 
     command
@@ -148,7 +156,11 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                log::warn!("waiting for plugin {}: {e}", req.plugin.id);
+                crate::logging::plugin_log(
+                    &req.plugin.id,
+                    log::Level::Warn,
+                    format_args!("waiting for plugin: {e}"),
+                );
                 kill_tree(pid);
                 let _ = child.wait();
                 break None;
@@ -159,20 +171,21 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
     clear_slot(child_slot, req.seq, pid);
 
     let (stdout, stdout_truncated, stdout_detached) =
-        join_reader(stdout, STDOUT_CAP, req.plugin.name.as_str());
-    let (stderr, _, stderr_detached) = join_reader(stderr, STDERR_CAP, req.plugin.name.as_str());
+        join_reader(stdout, STDOUT_CAP, req.plugin.id.as_str());
+    let (stderr, _, stderr_detached) = join_reader(stderr, STDERR_CAP, req.plugin.id.as_str());
     if stdout_detached || stderr_detached {
-        log::warn!(
-            "{}: descendant kept output open; killing the process group",
-            req.plugin.name
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!("descendant kept output open; killing the process group"),
         );
         kill_tree(pid);
     }
     if stdout_truncated {
-        log::warn!(
-            "{}: stdout exceeded {} bytes; truncated",
-            req.plugin.name,
-            STDOUT_CAP
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!("stdout exceeded {STDOUT_CAP} bytes; truncated"),
         );
     }
     RunResult {
@@ -254,7 +267,7 @@ where
 pub(crate) fn join_reader(
     rx: Option<mpsc::Receiver<ReadEvent>>,
     cap: usize,
-    label: &str,
+    plugin_id: &str,
 ) -> (String, bool, bool) {
     let Some(rx) = rx else {
         return (String::new(), false, false);
@@ -275,7 +288,11 @@ pub(crate) fn join_reader(
             }
             Ok(ReadEvent::Truncated) => truncated = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                log::warn!("{label}: output reader did not finish; detached");
+                crate::logging::plugin_log(
+                    plugin_id,
+                    log::Level::Warn,
+                    format_args!("output reader did not finish; detached"),
+                );
                 detached = true;
                 break;
             }
@@ -568,6 +585,7 @@ mod tests {
             id: entry.to_string_lossy().into_owned(),
             name: "p".into(),
             entry: entry.clone(),
+            display_path: entry.clone(),
             bundle: None,
             root: dir.clone(),
             interval: None,

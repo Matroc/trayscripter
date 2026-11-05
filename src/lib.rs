@@ -3,8 +3,10 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod control;
 mod fsutil;
 pub mod icons;
+pub mod logging;
 pub mod menu;
 pub mod metadata;
 pub mod model;
@@ -13,5 +15,7 @@ pub mod platform;
 pub mod plugin;
 pub mod runner;
 pub mod scheduler;
+pub mod terminal;
 pub mod theme;
 pub mod tray;
+pub mod ui;

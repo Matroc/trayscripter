@@ -14,6 +14,8 @@ pub struct Plugin {
     pub id: String,
     pub name: String,
     pub entry: PathBuf,
+    /// The path discovery traversed: what the user sees in the UI.
+    pub display_path: PathBuf,
     pub bundle: Option<PathBuf>,
     pub root: PathBuf,
     pub interval: Option<Duration>,
@@ -36,16 +38,44 @@ impl Plugin {
     }
 }
 
+/// Resolve a configured plugin root for walking. A root that does not exist
+/// yet holds no plugins, which is not an error: the default directory is
+/// absent until the app creates it.
+fn canonical_root(root: &Path) -> Option<PathBuf> {
+    match root.canonicalize() {
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::debug!("plugin directory {} does not exist", root.display());
+            None
+        }
+        Err(e) => {
+            log::warn!("plugin directory {}: {e}", root.display());
+            None
+        }
+    }
+}
+
+/// Create every configured plugin directory. Called before discovery so the
+/// default directory exists instead of being reported as missing.
+pub fn ensure_plugin_dirs(config: &Config) {
+    for dir in &config.plugin_dirs {
+        if dir.is_dir() {
+            continue;
+        }
+        match crate::fsutil::create_private_dir(dir) {
+            Ok(()) => log::info!("created plugin directory {}", dir.display()),
+            Err(e) => log::warn!("cannot create plugin directory {}: {e}", dir.display()),
+        }
+    }
+}
+
 pub fn discover(config: &Config) -> Vec<Plugin> {
     let mut plugins = Vec::new();
     let mut seen = HashSet::new();
     for root in &config.plugin_dirs {
-        let root = match root.canonicalize() {
-            Ok(path) => path,
-            Err(e) => {
-                log::warn!("plugin directory {}: {e}", root.display());
-                continue;
-            }
+        let root = match canonical_root(root) {
+            Some(path) => path,
+            None => continue,
         };
         let ignore = load_ignore(&root);
         seen.insert(root.clone());
@@ -98,6 +128,9 @@ fn walk(
         if name_str.starts_with('.') {
             continue;
         }
+        if name_str.ends_with(".disabled") {
+            continue;
+        }
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         let relative_match = relative.to_string_lossy().replace('\\', "/");
@@ -127,10 +160,7 @@ fn walk(
             walk(root, &canonical, ignore, config, seen, plugins);
             continue;
         }
-        if name_str.ends_with(".vars.json")
-            || name_str.ends_with(".off")
-            || name_str.ends_with(".disabled")
-        {
+        if name_str.ends_with(".vars.json") || name_str.ends_with(".off") {
             continue;
         }
         if let Some(plugin) = load_file(&path, root, config) {
@@ -220,6 +250,7 @@ fn build_plugin(
         id: id_path.to_string_lossy().to_string(),
         name,
         entry,
+        display_path: display_path.to_path_buf(),
         bundle,
         root,
         interval,
@@ -345,20 +376,238 @@ pub fn load_state_from(path: &Path) -> StateFile {
     }
 }
 
-pub fn save_state(state: &StateFile) -> Result<()> {
-    save_state_to(state, &state_path())
+/// A plugin file or bundle renamed to `<name>.disabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisabledPlugin {
+    pub name: String,
+    pub path: PathBuf,
 }
 
-pub fn save_state_to(state: &StateFile, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        crate::fsutil::create_private_dir(parent)
-            .with_context(|| format!("{}", parent.display()))?;
+/// Add a plugin file to the managed plugin directory (the first configured
+/// root). A file already inside a configured root is returned unchanged.
+pub fn add_plugin(path: &Path, plugin_dirs: &[PathBuf], auto_chmod: bool) -> Result<PathBuf> {
+    // Keep the name the user picked: the interval lives in it. Canonicalising
+    // first would copy a symlink's target name and silently drop the timer.
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if file_name.is_empty() {
+        bail!("{}: not a plugin path", path.display());
     }
-    let text = serde_json::to_string_pretty(state)?;
-    let tmp = path.with_file_name(".state.json.tmp");
-    crate::fsutil::write_private(&tmp, text.as_bytes())
-        .with_context(|| format!("{}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("{}", path.display()))
+    let source = path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", path.display()))?;
+    if !source.is_file() {
+        bail!("{}: not a plugin file", path.display());
+    }
+    if file_name.ends_with(".vars.json")
+        || file_name.ends_with(".off")
+        || file_name.ends_with(".disabled")
+    {
+        bail!("{}: not a plugin file name", path.display());
+    }
+    if is_inside(&source, plugin_dirs) {
+        return Ok(source);
+    }
+    let target_dir = plugin_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(crate::platform::default_plugin_dir);
+    crate::fsutil::create_private_dir(&target_dir)
+        .with_context(|| format!("cannot create {}", target_dir.display()))?;
+    let target = target_dir.join(&file_name);
+    if target.exists() {
+        bail!("plugin already exists: {}", target.display());
+    }
+    fs::copy(&source, &target)
+        .with_context(|| format!("cannot copy {} to {}", source.display(), target.display()))?;
+    #[cfg(unix)]
+    prepare_executable(&target, auto_chmod);
+    #[cfg(not(unix))]
+    let _ = auto_chmod;
+    Ok(target)
+}
+
+/// Delete a plugin file or bundle. Refuses paths outside the configured roots.
+pub fn remove_plugin(path: &Path, plugin_dirs: &[PathBuf]) -> Result<()> {
+    ensure_inside(path, plugin_dirs, "delete")?;
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if metadata.is_dir() {
+        fs::remove_dir_all(path).with_context(|| format!("cannot delete {}", path.display()))?;
+    } else {
+        fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Rename a plugin file or bundle to `<name>.disabled`.
+pub fn disable_plugin(path: &Path, plugin_dirs: &[PathBuf]) -> Result<PathBuf> {
+    ensure_inside(path, plugin_dirs, "modify")?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if file_name.is_empty() {
+        bail!("{}: not a plugin path", path.display());
+    }
+    if file_name.ends_with(".disabled") {
+        bail!("{} is already disabled", path.display());
+    }
+    let target = path.with_file_name(format!("{file_name}.disabled"));
+    if target.exists() {
+        bail!("{} already exists", target.display());
+    }
+    fs::rename(path, &target)
+        .with_context(|| format!("cannot rename {} to {}", path.display(), target.display()))?;
+    Ok(target)
+}
+
+/// Strip exactly one `.disabled` suffix from a plugin path.
+pub fn enable_plugin(path: &Path, plugin_dirs: &[PathBuf]) -> Result<PathBuf> {
+    ensure_inside(path, plugin_dirs, "modify")?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let Some(stripped) = file_name.strip_suffix(".disabled") else {
+        bail!("{} is not disabled", path.display());
+    };
+    if stripped.is_empty() {
+        bail!("{}: not a plugin path", path.display());
+    }
+    let target = path.with_file_name(stripped);
+    if target.exists() {
+        bail!("{} already exists", target.display());
+    }
+    fs::rename(path, &target)
+        .with_context(|| format!("cannot rename {} to {}", path.display(), target.display()))?;
+    Ok(target)
+}
+
+/// True when `path` is inside one of the configured plugin roots.
+fn is_inside(path: &Path, plugin_dirs: &[PathBuf]) -> bool {
+    plugin_dirs.iter().any(|dir| {
+        dir.canonicalize()
+            .map(|root| path.starts_with(root))
+            .unwrap_or(false)
+    })
+}
+
+fn ensure_inside(path: &Path, plugin_dirs: &[PathBuf], action: &str) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical_parent = parent
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", parent.display()))?;
+    let candidate = canonical_parent.join(path.file_name().unwrap_or_default());
+    if is_inside(&candidate, plugin_dirs) {
+        return Ok(());
+    }
+    if action == "delete" {
+        bail!(
+            "refusing to delete outside the plugin directories: {}",
+            path.display()
+        );
+    }
+    bail!(
+        "refusing to modify a path outside the plugin directories: {}",
+        path.display()
+    );
+}
+
+/// Disabled plugins: files and bundles renamed with a `.disabled` suffix.
+pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
+    let mut disabled = Vec::new();
+    let mut seen = HashSet::new();
+    for root in &config.plugin_dirs {
+        let root = match canonical_root(root) {
+            Some(path) => path,
+            None => continue,
+        };
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        let ignore = load_ignore(&root);
+        walk_disabled(&root, &root, &ignore, &mut disabled);
+    }
+    disabled.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    disabled
+}
+
+fn walk_disabled(
+    root: &Path,
+    dir: &Path,
+    ignore: &[globset::GlobMatcher],
+    disabled: &mut Vec<DisabledPlugin>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        log::warn!("cannot read directory {}", dir.display());
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+        let relative_match = relative.to_string_lossy().replace('\\', "/");
+        if ignore.iter().any(|glob| glob.is_match(&relative_match)) {
+            continue;
+        }
+        if let Some(stripped) = name_str.strip_suffix(".disabled") {
+            let name = stripped.split('.').next().unwrap_or_default().to_string();
+            disabled.push(DisabledPlugin { name, path });
+            continue;
+        }
+        if path.is_dir() {
+            if let Ok(canonical) = path.canonicalize() {
+                walk_disabled(root, &canonical, ignore, disabled);
+            }
+        }
+    }
+}
+
+/// Rename plugins recorded as disabled in the legacy `state.json`, then remove
+/// the file. The app no longer maintains it.
+pub fn migrate_legacy_disabled(config: &Config) {
+    migrate_legacy_disabled_at(config, &state_path());
+}
+
+/// Migration with an explicit state-file path, for tests.
+pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let state = load_state_from(path);
+    for id in &state.disabled {
+        let candidate = PathBuf::from(id);
+        if !candidate.exists() {
+            log::warn!("disabled plugin {id} no longer exists; dropping the entry");
+            continue;
+        }
+        match disable_plugin(&candidate, &config.plugin_dirs) {
+            Ok(target) => log::info!(
+                "migrated disabled plugin {} to {}",
+                candidate.display(),
+                target.display()
+            ),
+            Err(e) => log::warn!("cannot migrate disabled plugin {id}: {e}"),
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => log::info!("removed legacy state file {}", path.display()),
+        Err(e) => log::warn!("cannot remove {}: {e}", path.display()),
+    }
 }
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
