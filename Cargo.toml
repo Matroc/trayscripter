@@ -30,7 +30,7 @@ log = "=0.4.35"
 anyhow = "=1.0.100"
 time = { version = "=0.3.44", features = ["formatting", "local-offset"] }
 eframe = "=0.37.0"
-rfd = "=0.17.2"
+rfd = { version = "=0.17.2", default-features = false, features = ["gtk3", "common-controls-v6"] }
 getrandom = "=0.4.3"
 
 [target.'cfg(unix)'.dependencies]

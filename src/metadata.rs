@@ -92,6 +92,10 @@ impl Metadata {
     }
 }
 
+/// Largest accepted `refreshDelay`. Beyond a day the value is certainly a
+/// mistake, and large durations must never reach `Instant + Duration`.
+const MAX_REFRESH_DELAY: u64 = 86_400;
+
 pub fn parse(script: &str) -> Metadata {
     let mut metadata = Metadata::default();
     for (tag, value) in tags(script) {
@@ -120,7 +124,9 @@ pub fn parse(script: &str) -> Metadata {
             "runinbash" => metadata.run_in_bash = bool_value(&value, true),
             "refreshonopen" => metadata.refresh_on_open = bool_value(&value, false),
             "refreshdelay" => match value.trim().parse::<u64>() {
-                Ok(0) => metadata.refresh_delay_secs = None,
+                Ok(secs) if secs == 0 || secs > MAX_REFRESH_DELAY => {
+                    log::warn!("refreshDelay {secs}s is outside 1..={MAX_REFRESH_DELAY}; ignored");
+                }
                 Ok(secs) => metadata.refresh_delay_secs = Some(secs),
                 Err(_) => log::warn!("refreshDelay is not a whole number of seconds: {value:?}"),
             },
@@ -317,7 +323,23 @@ pub fn variables_path(entry: &Path, bundle: Option<&Path>) -> PathBuf {
 
 pub type VarsMap = Map<String, Value>;
 
+/// Largest vars file parsed; a plugin (or anything else) can create a huge one.
+pub const MAX_VARS_BYTES: u64 = 1024 * 1024;
+
 pub fn read_vars(path: &Path) -> Result<VarsMap, String> {
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.len() > MAX_VARS_BYTES => {
+            // A FIFO would block the event loop in `open`, a device has no
+            // useful length. Both must be refused before reading.
+            return Err(format!(
+                "{}: not a regular file of at most {MAX_VARS_BYTES} bytes; not parsed",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
     match fs::read_to_string(path) {
         Ok(text) => {
             let value: Value =

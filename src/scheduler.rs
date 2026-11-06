@@ -194,16 +194,21 @@ pub fn delay_for_menu(
     now: Instant,
 ) -> Option<Instant> {
     let due = next_due?;
-    let target = now + delay;
+    let Some(target) = now.checked_add(delay) else {
+        return Some(due);
+    };
     if due >= target {
         return Some(due);
     }
     let cap = match (last_updated, interval) {
-        (Some(updated), Some(interval)) => Some(updated + interval),
+        (Some(updated), Some(interval)) => updated.checked_add(interval),
         _ => None,
     };
     Some(match cap {
-        Some(cap) if cap > now && cap < target => cap,
+        // Already at or past the one-interval mark: refresh immediately rather
+        // than postponing again, otherwise reopening the menu starves it.
+        Some(cap) if cap <= now => now,
+        Some(cap) if cap < target => cap,
         _ => target,
     })
 }
@@ -277,12 +282,36 @@ mod tests {
             Some(updated + interval)
         );
 
-        // A cap already in the past still refreshes immediately rather than
-        // holding the plugin back.
+        // A cap already in the past refreshes immediately rather than
+        // postponing again.
         let updated = now - Duration::from_secs(120);
         assert_eq!(
             delay_for_menu(Some(now), delay, Some(interval), Some(updated), now),
-            Some(now + delay)
+            Some(now)
+        );
+        // The cap (last run + interval) is still ahead: it wins when it is
+        // sooner than the delay window.
+        let updated = now - Duration::from_secs(5);
+        assert_eq!(
+            delay_for_menu(
+                Some(now + Duration::from_secs(3)),
+                Duration::from_secs(600),
+                Some(interval),
+                Some(updated),
+                now
+            ),
+            Some(now + Duration::from_secs(55))
+        );
+    }
+
+    #[test]
+    fn absurd_delays_do_not_overflow() {
+        let now = Instant::now();
+        let due = now + Duration::from_secs(5);
+        // checked_add fails here; the due time must survive unchanged.
+        assert_eq!(
+            delay_for_menu(Some(due), Duration::MAX, None, None, now),
+            Some(due)
         );
     }
 

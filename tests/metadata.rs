@@ -164,5 +164,19 @@ fn refresh_delay_accepts_seconds_and_ignores_junk() {
         parse("<swiftbar.refreshDelay>soon</swiftbar.refreshDelay>").refresh_delay_secs,
         None
     );
+    // The documented bound: a day is accepted, anything above is ignored.
+    assert_eq!(
+        parse("<swiftbar.refreshDelay>86400</swiftbar.refreshDelay>").refresh_delay_secs,
+        Some(86_400)
+    );
+    assert_eq!(
+        parse("<swiftbar.refreshDelay>86401</swiftbar.refreshDelay>").refresh_delay_secs,
+        None
+    );
+    assert_eq!(
+        parse("<swiftbar.refreshDelay>18446744073709551615</swiftbar.refreshDelay>")
+            .refresh_delay_secs,
+        None
+    );
     assert!(parse("<swiftbar.refreshOnOpen>yes</swiftbar.refreshOnOpen>").refresh_on_open);
 }

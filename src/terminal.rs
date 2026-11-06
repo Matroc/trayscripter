@@ -8,6 +8,10 @@ pub const SCRIPT_PLACEHOLDER: &str = "{script}";
 /// Optional placeholder that the working directory replaces.
 pub const CWD_PLACEHOLDER: &str = "{cwd}";
 
+/// How long a launcher may run before it is considered started rather than
+/// failed. Enough for `open`/`cmd /c start`/a missing binary to exit.
+const LAUNCH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// A template is usable only when it references the generated script.
 pub fn valid_template(template: &str) -> bool {
     template.contains(SCRIPT_PLACEHOLDER)
@@ -61,6 +65,9 @@ pub fn unix_script_contents(
         crate::runner::shell_quote(&cwd.to_string_lossy())
     ));
     for (key, value) in environment {
+        if !valid_env_name(key) {
+            continue;
+        }
         text.push_str(&format!(
             "export {}={}\n",
             key,
@@ -73,6 +80,33 @@ pub fn unix_script_contents(
     text
 }
 
+/// Environment names are written into shell and batch scripts, where only
+/// portable identifiers survive: a name with `-`, `;` or whitespace would not
+/// be exported, and on Unix an unquoted name could inject a command.
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `cmd.exe` disassembles batch files line by line: a quote, a percent sign or
+/// a newline in a value would end the `set` and start a new command.
+fn batch_value(value: &str) -> String {
+    value
+        .replace('%', "%%")
+        .replace('"', "")
+        .replace(['\r', '\n'], " ")
+}
+
+/// `cmd.exe` cannot `cd /d` into a `\\?\` verbatim path, which is what
+/// `fs::canonicalize` returns on Windows.
+fn plain_path(path: &str) -> String {
+    path.strip_prefix("\\\\?\\").unwrap_or(path).to_string()
+}
+
 /// `cmd.exe` batch script with the same behaviour.
 pub fn windows_script_contents(
     command: &str,
@@ -81,9 +115,15 @@ pub fn windows_script_contents(
     environment: &BTreeMap<String, String>,
 ) -> String {
     let mut text = String::from("@echo off\r\n");
-    text.push_str(&format!("cd /d {}\r\n", cmd_quote(&cwd.to_string_lossy())));
+    text.push_str(&format!(
+        "cd /d {}\r\nif errorlevel 1 exit /b 1\r\n",
+        cmd_quote(&plain_path(&cwd.to_string_lossy()))
+    ));
     for (key, value) in environment {
-        text.push_str(&format!("set \"{key}={value}\"\r\n"));
+        if !valid_env_name(key) {
+            continue;
+        }
+        text.push_str(&format!("set \"{key}={}\"\r\n", batch_value(value)));
     }
     let mut words = vec![cmd_quote(command)];
     words.extend(args.iter().map(|arg| cmd_quote(arg)));
@@ -178,8 +218,11 @@ pub fn launch(
     let rendered = render_template(template, &script, cwd)?;
     #[cfg(windows)]
     let mut process = {
+        use std::os::windows::process::CommandExt;
         let mut process = std::process::Command::new("cmd");
-        process.args(["/C", &rendered]);
+        // `raw_arg` hands cmd.exe the line verbatim; `arg` would escape the
+        // quotes it is meant to parse.
+        process.arg("/C").raw_arg(&rendered);
         process
     };
     #[cfg(unix)]
@@ -193,10 +236,29 @@ pub fn launch(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::hide_console(&mut process);
-    process
+    let mut child = process
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot start the terminal: {e}"))
+        .map_err(|e| format!("cannot start the terminal: {e}"))?;
+    // A launcher that fails at once (unknown program, bad template) exits
+    // nonzero immediately; report that so the caller can fall back headless.
+    let deadline = std::time::Instant::now() + LAUNCH_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                return Err(format!("terminal command exited with {status}"));
+            }
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if std::time::Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(e) => return Err(format!("cannot start the terminal: {e}")),
+        }
+    }
+    // The terminal owns the process from here; reap it so it cannot linger as
+    // a zombie in a long-lived tray process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -210,6 +272,7 @@ mod tests {
         env
     }
 
+    #[cfg(unix)]
     #[test]
     fn template_substitutes_script_and_cwd() {
         let rendered = render_template(
@@ -226,6 +289,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered, "wt -d '/w d' cmd /c '/s.sh'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn template_substitutes_script_and_cwd() {
+        let rendered = render_template(
+            "wt -d {cwd} cmd /c {script}",
+            Path::new("C:\\a b\\action.cmd"),
+            Path::new("C:\\w d"),
+        )
+        .unwrap();
+        assert_eq!(rendered, "wt -d \"C:\\w d\" cmd /c \"C:\\a b\\action.cmd\"");
+        assert_eq!(
+            render_template("cmd /c {script}", Path::new("C:\\s.cmd"), Path::new("C:\\")).unwrap(),
+            "cmd /c C:\\s.cmd"
+        );
     }
 
     #[test]
@@ -272,7 +351,18 @@ mod tests {
     fn written_scripts_are_private_and_executable() {
         let path = write_script("/bin/echo", &[], Path::new("/"), &env()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("exec '/bin/echo'"));
+        #[cfg(unix)]
+        {
+            assert!(text.contains("exec '/bin/echo'"));
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        #[cfg(windows)]
+        {
+            assert!(text.contains("set \"SWIFTBAR=1\""), "{text}");
+            assert!(text.starts_with("@echo off"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

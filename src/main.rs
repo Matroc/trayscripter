@@ -46,7 +46,6 @@ fn main() {
         std::process::exit(2);
     }
     logging::init(level);
-    config.set_plugin_dirs(args.plugin_dirs.clone());
     config.normalize();
 
     if let Err(e) = run(&args, &config) {
@@ -57,7 +56,13 @@ fn main() {
 }
 
 fn run(args: &cli::Args, config: &config::Config) -> Result<()> {
-    cli::run(args, config)?;
+    // One-shot commands use the effective configuration; the tray process keeps
+    // the file's value and receives the override separately, so a flag never
+    // ends up written back to the user's configuration.
+    let mut effective = config.clone();
+    effective.set_plugin_dirs(args.plugin_dirs.clone());
+    effective.normalize();
+    cli::run(args, &effective)?;
     if args.dump.is_some() || args.render_tray.is_some() {
         return Ok(());
     }

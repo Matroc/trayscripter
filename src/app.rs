@@ -25,13 +25,15 @@ pub enum UserEvent {
     Menu(tray_icon::menu::MenuEvent),
     Tray(tray_icon::TrayIconEvent),
     RunDone {
-        plugin: usize,
+        /// Plugin id: a `reload_plugins` between spawn and completion can
+        /// change every index in `states`.
+        plugin: String,
         result: runner::RunResult,
         reason: RefreshReason,
         seq: u64,
     },
     Refresh {
-        plugin: usize,
+        plugin: String,
         reason: RefreshReason,
     },
     Tick,
@@ -45,10 +47,19 @@ struct App {
     config: Config,
     config_path: PathBuf,
     plugin_dir_override: Vec<PathBuf>,
+    /// Plugin directories as stored in the configuration file, before the
+    /// command-line override. The window edits these; the override only
+    /// affects this run.
+    file_plugin_dirs: Vec<PathBuf>,
     states: Vec<PluginState>,
     trays: Vec<Option<Tray>>,
     /// Rendered content hash per plugin, so an unchanged menu is not replaced.
     menu_signatures: Vec<u64>,
+    /// Content a plugin menu waits to show; installed when the menu is about to
+    /// be presented.
+    pending_menus: Vec<Option<u64>>,
+    /// Same for the app tray menu.
+    pending_app_menu: Option<u64>,
     app_tray: Option<Tray>,
     actions: HashMap<String, ClickAction>,
     disabled_plugins: Vec<plugin::DisabledPlugin>,
@@ -78,6 +89,9 @@ impl App {
         scale: f32,
         control: Option<ControlServer>,
     ) -> Self {
+        let file_plugin_dirs = config.plugin_dirs.clone();
+        let mut config = config;
+        config.set_plugin_dirs(plugin_dir_override.clone());
         plugin::ensure_plugin_dirs(&config);
         plugin::migrate_legacy_disabled(&config);
         let states: Vec<PluginState> = plugin::discover(&config)
@@ -87,13 +101,17 @@ impl App {
         let disabled_plugins = plugin::discover_disabled(&config);
         let trays = (0..states.len()).map(|_| None).collect();
         let menu_signatures = vec![0; states.len()];
+        let pending_menus = vec![None; states.len()];
         Self {
             config,
             config_path,
             plugin_dir_override,
+            file_plugin_dirs,
             states,
             trays,
             menu_signatures,
+            pending_menus,
+            pending_app_menu: None,
             app_tray: None,
             actions: HashMap::new(),
             disabled_plugins,
@@ -137,6 +155,8 @@ impl App {
     fn build_trays(&mut self) {
         self.trays = (0..self.states.len()).map(|_| None).collect();
         self.menu_signatures = vec![0; self.states.len()];
+        self.pending_menus = vec![None; self.states.len()];
+        self.pending_app_menu = None;
         for index in 0..self.states.len() {
             match self.build_plugin_menu(index) {
                 Ok(built) => {
@@ -265,24 +285,40 @@ impl App {
             return;
         }
         let signature = self.app_menu_signature();
-        if self.app_tray.is_none() || self.app_menu_key != Some(signature) {
+        if self.app_tray.is_none() {
             let Some(menu) = self.build_app_menu() else {
                 return;
             };
-            log::debug!("app menu rebuilt");
-            if let Some(tray) = &self.app_tray {
-                tray.icon.set_menu(Some(Box::new(menu)));
-            } else {
-                self.app_tray = tray::create_app(self.theme, self.scale, menu);
-            }
+            self.app_tray = tray::create_app(self.theme, self.scale, menu);
             self.app_menu_key = Some(signature);
+        } else if self.app_menu_key != Some(signature) {
+            if tray::PRESENT_MENUS_OURSELVES {
+                self.pending_app_menu = Some(signature);
+            } else {
+                let Some(menu) = self.build_app_menu() else {
+                    return;
+                };
+                if let Some(tray) = &self.app_tray {
+                    tray.icon.set_menu(Some(Box::new(menu)));
+                }
+                self.app_menu_key = Some(signature);
+            }
         }
         if let Some(tray) = &self.app_tray {
             let _ = tray.icon.set_visible(true);
         }
     }
 
+    /// Notice that a plugin's menu content changed.
+    ///
+    /// Where the app presents menus itself the new content is kept pending and
+    /// installed from the click handler that is about to present it, so an open
+    /// menu is never replaced. Elsewhere (Linux) the host owns presentation and
+    /// the menu is installed immediately.
     fn rebuild_menu(&mut self, index: usize) {
+        if index >= self.states.len() {
+            return;
+        }
         let signature = menu::plugin_menu_signature(
             index,
             &self.states,
@@ -294,8 +330,26 @@ impl App {
         if has_tray && self.menu_signatures.get(index) == Some(&signature) {
             return;
         }
+        if tray::PRESENT_MENUS_OURSELVES {
+            self.pending_menus[index] = Some(signature);
+            return;
+        }
+        self.install_menu(index, signature);
+    }
+
+    /// Install a built menu for a plugin and record its signature.
+    fn install_menu(&mut self, index: usize, signature: u64) {
+        if index >= self.states.len() {
+            return;
+        }
         let Ok(built) = self.build_plugin_menu(index) else {
-            log::warn!("cannot build menu for {}", self.states[index].plugin.name);
+            if let Some(state) = self.states.get(index) {
+                logging::plugin_log(
+                    &state.plugin.id,
+                    log::Level::Warn,
+                    format_args!("cannot build menu"),
+                );
+            }
             return;
         };
         let prefix = self.states[index].plugin.fnv8();
@@ -304,8 +358,7 @@ impl App {
         if let Some(slot) = self.menu_signatures.get_mut(index) {
             *slot = signature;
         }
-        log::debug!("menu rebuilt for {}", self.states[index].plugin.name);
-        if let Some(Some(tray)) = self.trays.get(index) {
+        if let Some(tray) = self.trays.get(index).and_then(Option::as_ref) {
             tray.icon.set_menu(Some(Box::new(built.menu)));
             self.apply_click_policy(index, tray);
         } else {
@@ -315,9 +368,62 @@ impl App {
             }
             self.trays[index] = tray;
         }
+        log::debug!("menu rebuilt for {}", self.states[index].plugin.name);
+    }
+
+    /// Install a plugin's pending menu, if any. Only reached where the app
+    /// presents menus itself; Linux keeps its menus installed eagerly.
+    #[cfg(not(target_os = "linux"))]
+    fn apply_pending_menu(&mut self, index: usize) {
+        let Some(signature) = self.pending_menus.get(index).copied().flatten() else {
+            return;
+        };
+        self.pending_menus[index] = None;
+        self.install_menu(index, signature);
+    }
+
+    /// Install the app tray's pending menu, if any.
+    #[cfg(not(target_os = "linux"))]
+    fn apply_pending_app_menu(&mut self) {
+        let Some(signature) = self.pending_app_menu.take() else {
+            return;
+        };
+        let Some(menu) = self.build_app_menu() else {
+            return;
+        };
+        if let Some(tray) = &self.app_tray {
+            tray.icon.set_menu(Some(Box::new(menu)));
+        }
+        self.app_menu_key = Some(signature);
+        log::debug!("app menu applied on click");
+    }
+
+    /// Present a plugin's menu with current content.
+    #[cfg(not(target_os = "linux"))]
+    fn show_plugin_menu(&mut self, index: usize) {
+        self.apply_pending_menu(index);
+        if let Some(Some(tray)) = self.trays.get(index) {
+            tray.icon.show_menu();
+        }
+    }
+
+    /// Present the app tray menu with current content.
+    #[cfg(not(target_os = "linux"))]
+    fn show_app_menu(&mut self) {
+        self.apply_pending_app_menu();
+        if let Some(tray) = &self.app_tray {
+            tray.icon.show_menu();
+        }
     }
 
     fn apply_click_policy(&self, index: usize, tray: &Tray) {
+        if tray::PRESENT_MENUS_OURSELVES {
+            // The click handler presents the menu after installing pending
+            // content; an attached menu would be shown by the platform first.
+            tray.icon.set_show_menu_on_left_click(false);
+            tray.icon.set_show_menu_on_right_click(false);
+            return;
+        }
         let header_action = self.states[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
@@ -330,6 +436,9 @@ impl App {
     }
 
     fn update_tray(&mut self, index: usize) {
+        if index >= self.states.len() {
+            return;
+        }
         if !self.states[index].enabled {
             if let Some(Some(tray)) = self.trays.get_mut(index) {
                 tray.visible = false;
@@ -340,14 +449,16 @@ impl App {
         let header_action = self.states[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
-        let (left, right) = click_policy(
-            self.states[index].plugin.metadata.refresh_on_open,
-            header_action,
-        );
         if let Some(Some(tray)) = self.trays.get_mut(index) {
             tray::update(tray, &self.states[index], self.theme, self.scale);
-            tray.icon.set_show_menu_on_left_click(left);
-            tray.icon.set_show_menu_on_right_click(right);
+            if !tray::PRESENT_MENUS_OURSELVES {
+                let (left, right) = click_policy(
+                    self.states[index].plugin.metadata.refresh_on_open,
+                    header_action,
+                );
+                tray.icon.set_show_menu_on_left_click(left);
+                tray.icon.set_show_menu_on_right_click(right);
+            }
         }
     }
 
@@ -357,6 +468,10 @@ impl App {
             return;
         }
         if state.running {
+            // A new run supersedes the old one, including a pending
+            // refreshOnOpen presentation: only the run a click started may
+            // open a menu.
+            self.pending_menu_open.remove(&index);
             state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
@@ -388,7 +503,7 @@ impl App {
             };
             let result = runner::run(&request, &child);
             let _ = proxy.send_event(UserEvent::RunDone {
-                plugin: index,
+                plugin: plugin.id.clone(),
                 result,
                 reason,
                 seq,
@@ -440,6 +555,7 @@ impl App {
                 None => log::warn!("the control server is unavailable"),
             },
             ClickAction::EnablePlugin { path } => {
+                self.stop_plugins_at(&path);
                 match plugin::enable_plugin(&path, &self.config.plugin_dirs) {
                     Ok(target) => {
                         log::info!("enabled plugin {} to {}", path.display(), target.display());
@@ -493,9 +609,10 @@ impl App {
             );
         }
         let refresh_proxy = self.proxy.clone();
+        let refresh_id = plugin.id.clone();
         let callback = Arc::new(move || {
             let _ = refresh_proxy.send_event(UserEvent::Refresh {
-                plugin: index,
+                plugin: refresh_id.clone(),
                 reason: RefreshReason::Manual,
             });
         });
@@ -509,9 +626,37 @@ impl App {
         );
     }
 
+    /// Cancel and kill any run of the plugins at `path` before their files are
+    /// renamed or deleted: Windows refuses both while an interpreter holds the
+    /// file open, and a running plugin can rewrite what is being moved.
+    fn stop_plugins_at(&mut self, path: &std::path::Path) {
+        for index in 0..self.states.len() {
+            let state = &self.states[index];
+            let matches = state.plugin.display_path == path
+                || state.plugin.entry == path
+                || state.plugin.id == path.to_string_lossy();
+            if !matches {
+                continue;
+            }
+            let state = &mut self.states[index];
+            state.run_seq = state.run_seq.wrapping_add(1);
+            state
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(slot) = state.child.lock() {
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
+                }
+            }
+            state.running = false;
+            self.pending_menu_open.remove(&index);
+        }
+    }
+
     /// Rename the plugin file to `<name>.disabled` and reload the plugin set.
     fn disable_plugin(&mut self, index: usize) {
         let path = self.states[index].plugin.display_path.clone();
+        self.stop_plugins_at(&path);
         match plugin::disable_plugin(&path, &self.config.plugin_dirs) {
             Ok(target) => {
                 log::info!("disabled plugin {} to {}", path.display(), target.display());
@@ -556,10 +701,14 @@ impl App {
             return;
         }
         let Some(index) = self.states.iter().position(|state| state.plugin.id == id.0) else {
+            // The app tray icon.
+            #[cfg(not(target_os = "linux"))]
+            if tray::PRESENT_MENUS_OURSELVES {
+                self.show_app_menu();
+            }
             return;
         };
-        // The menu is about to open: give it time before the next refresh
-        // replaces it.
+        // Give the menu time before the next refresh changes it.
         self.delay_refresh_for_menu(index);
         let header_params = self.states[index]
             .current_header()
@@ -592,11 +741,23 @@ impl App {
                 return;
             }
         }
-        if button == tray_icon::MouseButton::Left {
+        let header_action = header_params.as_ref().is_some_and(has_action);
+        if button == tray_icon::MouseButton::Left && header_action {
             if let Some(params) = header_params {
-                if has_action(&params) {
-                    self.run_actions(index, &params);
-                }
+                self.run_actions(index, &params);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if tray::PRESENT_MENUS_OURSELVES {
+            // Nothing opened the menu: present it with current content.
+            let (left_opens, right_opens) = click_policy(false, header_action);
+            let opens = if button == tray_icon::MouseButton::Left {
+                left_opens
+            } else {
+                right_opens
+            };
+            if opens {
+                self.show_plugin_menu(index);
             }
         }
     }
@@ -608,7 +769,10 @@ impl App {
         let Some(state) = self.states.get(index) else {
             return;
         };
-        if state.plugin.metadata.refresh_on_open {
+        // A forced refresh on open already resets the timer - but only where
+        // it runs; on Linux `refreshOnOpen` cannot run, so the delay still
+        // applies.
+        if state.plugin.metadata.refresh_on_open && !cfg!(target_os = "linux") {
             return;
         }
         let Some(delay) = state
@@ -681,6 +845,7 @@ impl App {
     fn snapshot(&self) -> control::Snapshot {
         let now = Instant::now();
         let wall = scheduler::now_millis();
+        let mut inline_budget = SNAPSHOT_INLINE_LIMIT;
         let plugins = self
             .states
             .iter()
@@ -699,32 +864,53 @@ impl App {
                     enabled: state.enabled,
                     running: state.running,
                     interval_secs: state.plugin.interval.map(|d| d.as_secs_f64()),
-                    schedule: state.plugin.metadata.schedule.clone(),
+                    // The DTO is bounded: a chatty plugin must not blow the
+                    // response past the client's read limit.
+                    schedule: clipped(&state.plugin.metadata.schedule, SNAPSHOT_LINE_LIMIT),
                     last_updated_ms: state.last_updated.map(|updated| {
                         wall - now.saturating_duration_since(updated).as_millis() as i64
                     }),
                     next_due_ms: state
                         .next_due
                         .map(|due| wall + due.saturating_duration_since(now).as_millis() as i64),
-                    error: state.error.clone(),
-                    output: state.output.clone(),
-                    last_run: state.last_run.clone(),
-                    metadata: state.plugin.metadata.clone(),
-                    environment,
-                    logs: logging::plugin_recent(&state.plugin.id, 500),
+                    error: state.error.as_ref().map(|error| scheduler::RunError {
+                        message: clipped(&error.message, SNAPSHOT_LINE_LIMIT),
+                        detail: clipped(&error.detail, control::SNAPSHOT_TEXT_LIMIT),
+                    }),
+                    output: state
+                        .output
+                        .as_ref()
+                        .map(|output| bounded(output, &mut inline_budget)),
+                    last_run: state.last_run.as_ref().map(bounded_run),
+                    metadata: bounded_metadata(&state.plugin.metadata),
+                    environment: environment
+                        .into_iter()
+                        .map(|(key, value)| {
+                            (
+                                clipped(&key, SNAPSHOT_LINE_LIMIT),
+                                clipped(&value, control::SNAPSHOT_TEXT_LIMIT),
+                            )
+                        })
+                        .collect(),
+                    logs: logging::plugin_recent(&state.plugin.id, 500)
+                        .iter()
+                        .map(bounded_log)
+                        .collect(),
                 }
             })
             .collect();
+        let mut file_config = self.config.clone();
+        file_config.plugin_dirs = self.file_plugin_dirs.clone();
         control::Snapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             config_path: self.config_path.clone(),
-            config: self.config.clone(),
+            config: file_config,
             plugin_dir_override: self.plugin_dir_override.clone(),
             log_path: logging::log_path(),
             log_start: logging::file_start_offset(),
             theme: format!("{:?}", self.theme).to_ascii_lowercase(),
             scale: self.scale,
-            logs: logging::recent(500),
+            logs: logging::recent(500).iter().map(bounded_log).collect(),
             plugins,
             disabled_plugins: self.disabled_plugins.clone(),
         }
@@ -767,6 +953,7 @@ impl App {
                 }
             }
             ControlRequest::RemovePlugin { path } => {
+                self.stop_plugins_at(&path);
                 match plugin::remove_plugin(&path, &self.config.plugin_dirs) {
                     Ok(()) => {
                         log::info!("removed plugin {}", path.display());
@@ -779,6 +966,7 @@ impl App {
                 }
             }
             ControlRequest::SetPluginEnabled { path, enabled } => {
+                self.stop_plugins_at(&path);
                 let result = if enabled {
                     plugin::enable_plugin(&path, &self.config.plugin_dirs)
                 } else {
@@ -822,11 +1010,13 @@ impl App {
                 next.log_level
             ));
         }
-        next.set_plugin_dirs(self.plugin_dir_override.clone());
         next.write_to(&self.config_path)
             .map_err(|e| format!("{e:#}"))?;
         next.terminal_defaulted = false;
-        self.config = next;
+        self.file_plugin_dirs = next.plugin_dirs.clone();
+        let mut effective = next;
+        effective.set_plugin_dirs(self.plugin_dir_override.clone());
+        self.config = effective;
         logging::set_level(&self.config.log_level);
         self.scale =
             crate::tray::render::scale_for(Some(self.monitor_scale), self.config.tray_scale);
@@ -853,6 +1043,155 @@ impl App {
             .map_err(|e| format!("cannot encode preview: {e}"))?;
         Ok(bytes)
     }
+}
+
+/// Characters kept from one rendered string in a snapshot.
+const SNAPSHOT_LINE_LIMIT: usize = 1024;
+/// Menu rows carried per snapshot body level.
+const SNAPSHOT_ITEMS_LIMIT: usize = 2000;
+/// Inline symbols carried across the whole snapshot. A line cannot show
+/// hundreds, and one long stdout line can contain tens of thousands.
+const SNAPSHOT_INLINE_LIMIT: usize = 4096;
+
+fn clipped(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('\u{2026}');
+    out
+}
+
+fn bounded_params(params: &crate::model::Params) -> crate::model::Params {
+    let mut bounded = crate::model::Params::new();
+    for (key, value) in params.iter() {
+        bounded.insert(key, clipped(value, SNAPSHOT_LINE_LIMIT));
+    }
+    bounded
+}
+
+fn bounded_line(
+    line: &crate::model::MenuLine,
+    inline_budget: &mut usize,
+) -> crate::model::MenuLine {
+    let take = line.inline.len().min(*inline_budget);
+    *inline_budget -= take;
+    crate::model::MenuLine {
+        title: clipped(&line.title, SNAPSHOT_LINE_LIMIT),
+        params: bounded_params(&line.params),
+        icon: line.icon.clone(),
+        icon_filled: line.icon_filled,
+        inline: line
+            .inline
+            .iter()
+            .take(take)
+            .map(|symbol| crate::model::InlineSymbol {
+                index: symbol.index,
+                icon: clipped(&symbol.icon, SNAPSHOT_LINE_LIMIT),
+                filled: symbol.filled,
+            })
+            .collect(),
+    }
+}
+
+fn bounded_item(item: &crate::model::Item, inline_budget: &mut usize) -> crate::model::Item {
+    crate::model::Item {
+        line: bounded_line(&item.line, inline_budget),
+        children: item
+            .children
+            .iter()
+            .take(SNAPSHOT_ITEMS_LIMIT)
+            .map(|child| bounded_item(child, inline_budget))
+            .collect(),
+        separator: item.separator,
+    }
+}
+
+fn bounded(output: &crate::model::Output, inline_budget: &mut usize) -> crate::model::Output {
+    crate::model::Output {
+        header: output
+            .header
+            .iter()
+            .take(SNAPSHOT_ITEMS_LIMIT)
+            .map(|line| bounded_line(line, inline_budget))
+            .collect(),
+        body: output
+            .body
+            .iter()
+            .take(SNAPSHOT_ITEMS_LIMIT)
+            .map(|item| bounded_item(item, inline_budget))
+            .collect(),
+        diagnostics: output
+            .diagnostics
+            .iter()
+            .take(SNAPSHOT_ITEMS_LIMIT)
+            .map(|diagnostic| crate::model::Diagnostic {
+                line: diagnostic.line,
+                severity: diagnostic.severity,
+                message: clipped(&diagnostic.message, SNAPSHOT_LINE_LIMIT),
+            })
+            .collect(),
+    }
+}
+
+/// Bound a log record so a chatty plugin cannot inflate a snapshot.
+fn bounded_log(entry: &crate::logging::LogEntry) -> crate::logging::LogEntry {
+    let mut bounded = entry.clone();
+    bounded.message = clipped(&entry.message, SNAPSHOT_LINE_LIMIT);
+    bounded
+}
+
+/// Bound the metadata strings a plugin file can set to any length.
+fn bounded_metadata(metadata: &crate::metadata::Metadata) -> crate::metadata::Metadata {
+    let mut bounded = metadata.clone();
+    bounded.title = clipped(&metadata.title, SNAPSHOT_LINE_LIMIT);
+    bounded.version = clipped(&metadata.version, SNAPSHOT_LINE_LIMIT);
+    bounded.author = clipped(&metadata.author, SNAPSHOT_LINE_LIMIT);
+    bounded.author_github = clipped(&metadata.author_github, SNAPSHOT_LINE_LIMIT);
+    bounded.description = clipped(&metadata.description, SNAPSHOT_LINE_LIMIT);
+    bounded.image = clipped(&metadata.image, SNAPSHOT_LINE_LIMIT);
+    bounded.dependencies = clipped(&metadata.dependencies, SNAPSHOT_LINE_LIMIT);
+    bounded.about_url = clipped(&metadata.about_url, SNAPSHOT_LINE_LIMIT);
+    bounded.drop_types = clipped(&metadata.drop_types, SNAPSHOT_LINE_LIMIT);
+    bounded.schedule = clipped(&metadata.schedule, SNAPSHOT_LINE_LIMIT);
+    bounded.plugin_type = clipped(&metadata.plugin_type, SNAPSHOT_LINE_LIMIT);
+    bounded.environment = metadata
+        .environment
+        .iter()
+        .take(SNAPSHOT_ITEMS_LIMIT)
+        .map(|(key, value)| {
+            (
+                clipped(key, SNAPSHOT_LINE_LIMIT),
+                clipped(value, SNAPSHOT_LINE_LIMIT),
+            )
+        })
+        .collect();
+    bounded.variables = metadata
+        .variables
+        .iter()
+        .take(SNAPSHOT_ITEMS_LIMIT)
+        .map(|variable| {
+            let mut variable = variable.clone();
+            variable.name = clipped(&variable.name, SNAPSHOT_LINE_LIMIT);
+            variable.default = clipped(&variable.default, SNAPSHOT_LINE_LIMIT);
+            variable.description = clipped(&variable.description, SNAPSHOT_LINE_LIMIT);
+            variable.options = variable
+                .options
+                .iter()
+                .take(SNAPSHOT_ITEMS_LIMIT)
+                .map(|option| clipped(option, SNAPSHOT_LINE_LIMIT))
+                .collect();
+            variable
+        })
+        .collect();
+    bounded
+}
+
+fn bounded_run(run: &scheduler::LastRun) -> scheduler::LastRun {
+    let mut bounded = run.clone();
+    bounded.stdout = clipped(&run.stdout, control::SNAPSHOT_TEXT_LIMIT);
+    bounded.stderr = clipped(&run.stderr, control::SNAPSHOT_TEXT_LIMIT);
+    bounded
 }
 
 fn click_policy(refresh_on_open: bool, header_action: bool) -> (bool, bool) {
@@ -948,29 +1287,35 @@ pub fn run(
                 reason,
                 seq,
             }) => {
-                if let Some(state) = app.states.get_mut(plugin) {
+                let Some(index) = app.states.iter().position(|s| s.plugin.id == plugin) else {
+                    log::debug!("dropping result of removed plugin {plugin}");
+                    return;
+                };
+                if let Some(state) = app.states.get_mut(index) {
                     if state.run_seq != seq {
                         logging::plugin_log(
                             &state.plugin.id,
                             log::Level::Debug,
                             format_args!("ignoring stale run result"),
                         );
+                        app.pending_menu_open.remove(&index);
                         return;
                     }
                     state.apply_result(result, reason, Instant::now());
                 }
-                app.rebuild_menu(plugin);
-                app.update_tray(plugin);
+                app.rebuild_menu(index);
+                app.update_tray(index);
                 app.update_app_tray();
-                if app.pending_menu_open.remove(&plugin) {
+                if app.pending_menu_open.remove(&index) {
                     #[cfg(not(target_os = "linux"))]
-                    if let Some(Some(tray)) = app.trays.get(plugin) {
-                        tray.icon.show_menu();
-                    }
+                    app.show_plugin_menu(index);
                 }
             }
             Event::UserEvent(UserEvent::Refresh { plugin, reason }) => {
-                app.start_run(plugin, reason);
+                match app.states.iter().position(|s| s.plugin.id == plugin) {
+                    Some(index) => app.start_run(index, reason),
+                    None => log::debug!("ignoring refresh for removed plugin {plugin}"),
+                }
             }
             Event::UserEvent(UserEvent::Tick) => app.on_tick(),
             Event::UserEvent(UserEvent::Control { request, reply }) => {

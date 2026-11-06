@@ -165,3 +165,17 @@ fn header_only_output_is_valid() {
     assert!(out.diagnostics.is_empty());
     assert_eq!(out.header.len(), 2);
 }
+
+/// Regression: the snapshot's inline-symbol budget is global, so a plugin
+/// printing thousands of symbol tokens cannot inflate every poll.
+#[test]
+fn many_symbol_tokens_stay_parseable() {
+    let line = ":gear:".repeat(5_000);
+    let out = parse_output(&line);
+    assert_eq!(out.header.len(), 1);
+    assert!(
+        out.header[0].inline.len() > 1_000,
+        "the parser keeps every resolved token: {}",
+        out.header[0].inline.len()
+    );
+}

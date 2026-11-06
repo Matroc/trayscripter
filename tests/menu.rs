@@ -1,8 +1,12 @@
+//! Menu construction is asserted on the pure model (`menu::model` /
+//! `menu::app_model`), never on native widgets: `muda` may only create menus on
+//! the main thread on macOS, and the model is the seam that decision lives
+//! behind.
+
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tray_icon::menu::MenuItemKind;
-use trayscripter::menu::{self, ClickAction};
+use trayscripter::menu::{self, ClickAction, MenuEntry, MenuNode, MenuSubmenu};
 use trayscripter::metadata::Metadata;
 use trayscripter::plugin::Plugin;
 use trayscripter::scheduler::PluginState;
@@ -32,14 +36,82 @@ fn state(output: &str) -> PluginState {
     state
 }
 
-fn text(kind: &MenuItemKind) -> String {
-    match kind {
-        MenuItemKind::MenuItem(item) => item.text(),
-        MenuItemKind::Check(item) => item.text(),
-        MenuItemKind::Icon(item) => item.text(),
-        MenuItemKind::Submenu(item) => format!("[{}]", item.text()),
-        MenuItemKind::Predefined(_) => "<predefined>".into(),
+fn build(state: &PluginState) -> menu::MenuModel {
+    build_with(state, &[], false)
+}
+
+fn build_with(
+    state: &PluginState,
+    disabled: &[trayscripter::plugin::DisabledPlugin],
+    control: bool,
+) -> menu::MenuModel {
+    menu::model(
+        0,
+        std::slice::from_ref(state),
+        disabled,
+        control,
+        Theme::Light,
+        2.0,
+    )
+    .unwrap()
+}
+
+fn text(node: &MenuNode) -> String {
+    match node {
+        MenuNode::Separator => "<separator>".to_string(),
+        MenuNode::Entry(entry) => entry.text.clone(),
+        MenuNode::Submenu(submenu) => format!("[{}]", submenu.text),
     }
+}
+
+fn labels(nodes: &[MenuNode]) -> Vec<String> {
+    nodes.iter().map(text).collect()
+}
+
+fn entries(nodes: &[MenuNode]) -> Vec<&MenuEntry> {
+    nodes
+        .iter()
+        .filter_map(|node| match node {
+            MenuNode::Entry(entry) => Some(entry),
+            _ => None,
+        })
+        .collect()
+}
+
+fn entry<'a>(nodes: &'a [MenuNode], label: &str) -> &'a MenuEntry {
+    entries(nodes)
+        .into_iter()
+        .find(|entry| entry.text == label)
+        .unwrap_or_else(|| panic!("no entry {label:?} in {:?}", labels(nodes)))
+}
+
+/// The `Plugins` submenu lives inside `trayscripter` in a plugin menu.
+fn find_submenu<'a>(nodes: &'a [MenuNode], title: &str) -> &'a MenuSubmenu {
+    for node in nodes {
+        if let MenuNode::Submenu(submenu) = node {
+            if submenu.text == title {
+                return submenu;
+            }
+            if let Some(found) = find_submenu_optional(&submenu.children, title) {
+                return found;
+            }
+        }
+    }
+    panic!("no submenu {title:?} in {:?}", labels(nodes))
+}
+
+fn find_submenu_optional<'a>(nodes: &'a [MenuNode], title: &str) -> Option<&'a MenuSubmenu> {
+    for node in nodes {
+        if let MenuNode::Submenu(submenu) = node {
+            if submenu.text == title {
+                return Some(submenu);
+            }
+            if let Some(found) = find_submenu_optional(&submenu.children, title) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -48,65 +120,55 @@ fn menu_order_and_mapping() {
         "H | x=1\n---\nItem | bash=/bin/true param1=one refresh=true\n\
          Submenu\n-- Child | checked=true\n-- ---\n-- Disabled | disabled=true\nA & B",
     );
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
+    let model = build(&state);
     let prefix = state.plugin.fnv8();
-    let items = built.menu.items();
-    let labels: Vec<_> = items.iter().map(text).collect();
+    let labels = labels(&model.nodes);
     assert_eq!(
         labels[0], "Item",
         "the first header line is the tray icon and stays out of the menu"
     );
     assert_eq!(labels[1], "[Submenu]");
     assert_eq!(labels[2], "A && B");
-    assert_eq!(labels[3], "<predefined>");
+    assert_eq!(labels[3], "<separator>");
     assert!(labels.contains(&"Refresh".to_string()));
-    assert!(labels.iter().any(|l| l.contains("Disable p")));
-    assert!(labels.iter().any(|l| l.contains("Last updated")));
-    assert!(labels.iter().any(|l| l.contains("About Fixture")));
-    assert!(built.actions.contains_key(&format!("{prefix}:about")));
-    assert!(built.actions.contains_key("app:quit"));
-    assert_eq!(find_app_submenu(&built).text(), "trayscripter");
-    assert!(!built.actions.contains_key(&format!("{prefix}:quit")));
-
+    assert!(labels.iter().any(|label| label.contains("Disable p")));
+    assert!(labels
+        .iter()
+        .any(|label| label.starts_with("Last updated ")));
+    assert!(labels.iter().any(|label| label.contains("About Fixture")));
+    assert!(model.actions.contains_key(&format!("{prefix}:about")));
+    assert!(model.actions.contains_key("app:quit"));
+    assert_eq!(
+        find_submenu(&model.nodes, "trayscripter").text,
+        "trayscripter"
+    );
+    assert!(!model.actions.contains_key(&format!("{prefix}:quit")));
     assert!(
-        !built.actions.contains_key(&format!("{prefix}:h0")),
+        !model.actions.contains_key(&format!("{prefix}:h0")),
         "the tray-icon line has no menu action"
     );
-    match built.actions.get(&format!("{prefix}:0")) {
+
+    match model.actions.get(&format!("{prefix}:0")) {
         Some(ClickAction::Item { params, .. }) => {
             assert_eq!(params.get("bash"), Some("/bin/true"));
         }
         other => panic!("unexpected item action: {other:?}"),
     }
     assert!(matches!(
-        built.actions.get(&format!("{prefix}:refresh")),
+        model.actions.get(&format!("{prefix}:refresh")),
         Some(ClickAction::Refresh { .. })
     ));
 
-    let submenu = items
-        .iter()
-        .find_map(|item| match item {
-            MenuItemKind::Submenu(submenu) => Some(submenu),
-            _ => None,
-        })
-        .unwrap();
-    let children = submenu.items();
-    assert!(matches!(children[0], MenuItemKind::Check(_)));
-    match &children[0] {
-        MenuItemKind::Check(check) => assert!(check.is_checked()),
+    // Nested body menu: checkmark, separator and a disabled row.
+    let submenu = find_submenu(&model.nodes, "Submenu");
+    assert!(matches!(submenu.children[0], MenuNode::Entry(_)));
+    match &submenu.children[0] {
+        MenuNode::Entry(entry) => assert!(entry.checked),
         _ => unreachable!(),
     }
-    assert!(matches!(children[2], MenuItemKind::MenuItem(_)));
-    match &children[2] {
-        MenuItemKind::MenuItem(item) => assert!(!item.is_enabled()),
+    assert!(matches!(submenu.children[1], MenuNode::Separator));
+    match &submenu.children[2] {
+        MenuNode::Entry(entry) => assert!(!entry.enabled),
         _ => unreachable!(),
     }
 }
@@ -114,24 +176,8 @@ fn menu_order_and_mapping() {
 #[test]
 fn disabled_item_without_action_or_children_is_disabled() {
     let state = state("H\n---\nNothing here");
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let items = built.menu.items();
-    let item = items
-        .iter()
-        .find_map(|kind| match kind {
-            MenuItemKind::MenuItem(item) if item.text() == "Nothing here" => Some(item),
-            _ => None,
-        })
-        .unwrap();
-    assert!(!item.is_enabled());
+    let model = build(&state);
+    assert!(!entry(&model.nodes, "Nothing here").enabled);
 }
 
 #[test]
@@ -139,27 +185,11 @@ fn variables_submenu_lists_values_and_edit_action() {
     let mut state = state("H\n---\nA | bash=/bin/true");
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
+    let model = build(&state);
     let prefix = state.plugin.fnv8();
-    assert!(built.actions.contains_key(&format!("{prefix}:edit-vars")));
-    let submenu = built
-        .menu
-        .items()
-        .into_iter()
-        .find_map(|kind| match kind {
-            MenuItemKind::Submenu(submenu) if submenu.text() == "Variables" => Some(submenu),
-            _ => None,
-        })
-        .unwrap();
-    let texts: Vec<_> = submenu.items().iter().map(text).collect();
+    assert!(model.actions.contains_key(&format!("{prefix}:edit-vars")));
+    let variables = find_submenu(&model.nodes, "Variables");
+    let texts = labels(&variables.children);
     assert_eq!(texts[0], "NAME = World");
     assert_eq!(texts[1], "Edit variables file");
 }
@@ -172,201 +202,98 @@ fn error_rows_are_shown() {
         message: "Plugin exited with status 3".into(),
         detail: "boom".into(),
     });
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let labels: Vec<_> = built.menu.items().iter().map(text).collect();
+    let model = build(&state);
+    let labels = labels(&model.nodes);
     assert!(labels
         .iter()
-        .any(|l| l.contains("Error: Plugin exited with status 3")));
-    assert!(labels.iter().any(|l| l == "boom"));
+        .any(|label| label.contains("Error: Plugin exited with status 3")));
+    assert!(labels.iter().any(|label| label == "boom"));
 }
 
 /// Regression for N12: submenu parents keep their icon and non-empty label.
 #[test]
 fn symbol_only_submenu_keeps_a_label_and_icon() {
     let state = state("H\n---\n:gear: Parent\n-- Child");
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let submenu = built
-        .menu
-        .items()
-        .into_iter()
-        .find_map(|kind| match kind {
-            MenuItemKind::Submenu(submenu) if submenu.text() == "Parent" => Some(submenu),
-            _ => None,
-        })
-        .unwrap();
-    assert!(!submenu.text().is_empty());
+    let model = build(&state);
+    let submenu = find_submenu(&model.nodes, "Parent");
+    assert!(!submenu.text.is_empty());
+    assert!(submenu.icon.is_some());
 }
 
 #[test]
 fn icon_wins_over_checkmark() {
     let state = state("H\n---\nItem :gear: | checked=true bash=/bin/true");
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let item = built
-        .menu
-        .items()
-        .into_iter()
-        .find(|kind| text(kind).contains("Item"))
-        .unwrap();
-    assert!(matches!(item, MenuItemKind::Icon(_)));
+    let model = build(&state);
+    let entry = entry(&model.nodes, "Item");
+    assert!(
+        entry.icon.is_some(),
+        "the icon decides the native item kind"
+    );
+    assert!(entry.checked);
 }
 
 #[test]
 fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
     let mut state = state("H\n---\nA | bash=/bin/true");
     let stem = std::env::temp_dir().join(format!("trayscripter-menu-vars-{}", std::process::id()));
-    let entry = stem.with_extension("sh");
-    state.plugin.entry = entry.clone();
+    let entry_path = stem.with_extension("sh");
+    state.plugin.entry = entry_path.clone();
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
-    let vars = entry.with_file_name(format!(
+    let vars = entry_path.with_file_name(format!(
         "{}.vars.json",
-        entry.file_name().unwrap().to_string_lossy()
+        entry_path.file_name().unwrap().to_string_lossy()
     ));
     std::fs::write(&vars, "not json").unwrap();
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let variable_texts = |built: &trayscripter::menu::BuiltMenu| {
-        built
-            .menu
-            .items()
-            .into_iter()
-            .find_map(|kind| match kind {
-                MenuItemKind::Submenu(submenu) if submenu.text() == "Variables" => {
-                    Some(submenu.items().iter().map(text).collect::<Vec<_>>())
-                }
-                _ => None,
-            })
-            .unwrap()
-    };
-    assert!(variable_texts(&built)
-        .iter()
-        .any(|label| label.contains("Vars file error")));
+    let model = build(&state);
+    let texts = labels(&find_submenu(&model.nodes, "Variables").children);
+    assert!(texts.iter().any(|label| label.contains("Vars file error")));
     std::fs::write(&vars, r#"{"NAME":"a&b"}"#).unwrap();
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&state),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    assert!(variable_texts(&built)
-        .iter()
-        .any(|label| label.contains("NAME = a&&b")));
+    let model = build(&state);
+    let texts = labels(&find_submenu(&model.nodes, "Variables").children);
+    assert!(texts.iter().any(|label| label.contains("NAME = a&&b")));
     let _ = std::fs::remove_file(vars);
-    let _ = std::fs::remove_file(entry);
-}
-
-/// The icon-only `trayscripter` submenu is found by what it contains.
-fn find_app_submenu(built: &trayscripter::menu::BuiltMenu) -> tray_icon::menu::Submenu {
-    fn walk(items: Vec<MenuItemKind>) -> Option<tray_icon::menu::Submenu> {
-        for kind in items {
-            if let MenuItemKind::Submenu(submenu) = kind {
-                let labels: Vec<String> = submenu.items().iter().map(text).collect();
-                if labels.iter().any(|label| label == "Refresh all") {
-                    return Some(submenu);
-                }
-                if let Some(found) = walk(submenu.items()) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    walk(built.menu.items()).expect("no trayscripter submenu")
-}
-
-/// Depth-first lookup: the `Plugins` submenu lives inside `trayscripter`.
-fn find_submenu(built: &trayscripter::menu::BuiltMenu, title: &str) -> tray_icon::menu::Submenu {
-    fn walk(items: Vec<MenuItemKind>, title: &str) -> Option<tray_icon::menu::Submenu> {
-        for kind in items {
-            if let MenuItemKind::Submenu(submenu) = kind {
-                if submenu.text() == title {
-                    return Some(submenu);
-                }
-                if let Some(found) = walk(submenu.items(), title) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    walk(built.menu.items(), title).unwrap_or_else(|| panic!("no submenu {title:?}"))
+    let _ = std::fs::remove_file(entry_path);
 }
 
 #[test]
 fn plugin_menu_offers_the_management_submenu() {
     let state = state("H\n---\nA | bash=/bin/true");
-    let states = std::slice::from_ref(&state);
-    let built = menu::build(0, states, &[], true, Theme::Light, 2.0).unwrap();
-    let labels: Vec<_> = built.menu.items().iter().map(text).collect();
-    assert!(
-        labels.contains(&"[trayscripter]".to_string()),
-        "the quit item is replaced by the trayscripter submenu: {labels:?}"
-    );
+    let model = build_with(&state, &[], true);
+    assert!(labels(&model.nodes).contains(&"[trayscripter]".to_string()));
 
-    let app = find_app_submenu(&built);
-    let texts: Vec<_> = app.items().iter().map(text).collect();
+    let app = find_submenu(&model.nodes, "trayscripter");
     assert_eq!(
-        texts,
+        labels(&app.children),
         [
             "Refresh all",
             "Settings",
             "[Plugins]",
-            "<predefined>",
+            "<separator>",
             "Quit trayscripter"
         ]
     );
     for id in ["app:refresh", "app:manage", "app:quit"] {
-        assert!(built.actions.contains_key(id), "missing {id}");
+        assert!(model.actions.contains_key(id), "missing {id}");
     }
     assert!(matches!(
-        built.actions.get("app:quit"),
+        model.actions.get("app:quit"),
         Some(ClickAction::Quit)
     ));
     assert!(matches!(
-        built.actions.get("app:refresh"),
+        model.actions.get("app:refresh"),
         Some(ClickAction::RefreshAll)
+    ));
+    assert!(matches!(
+        model.actions.get("app:manage"),
+        Some(ClickAction::Manage)
     ));
 
     // Without a control server the window entry is omitted.
-    let built = menu::build(0, states, &[], false, Theme::Light, 2.0).unwrap();
-    let app = find_app_submenu(&built);
-    let texts: Vec<_> = app.items().iter().map(text).collect();
-    assert!(!texts.contains(&"Settings".to_string()));
-    assert!(!built.actions.contains_key("app:manage"));
+    let model = build(&state);
+    let app = find_submenu(&model.nodes, "trayscripter");
+    assert!(!labels(&app.children).contains(&"Settings".to_string()));
+    assert!(!model.actions.contains_key("app:manage"));
 }
 
 #[test]
@@ -375,51 +302,37 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     let mut second = state("H2\n---\nB | bash=/bin/true");
     second.plugin.name = "other".into();
     let states = [first, second];
-    let built = menu::build(0, &states, &[], false, Theme::Light, 2.0).unwrap();
-    let plugins = find_submenu(&built, "Plugins");
-    let titles: Vec<_> = plugins
-        .items()
-        .iter()
-        .map(|kind| match kind {
-            MenuItemKind::Submenu(submenu) => submenu.text(),
-            other => text(other),
-        })
-        .collect();
-    assert_eq!(titles, ["p", "other"]);
+    let model = menu::model(0, &states, &[], false, Theme::Light, 2.0).unwrap();
+    let plugins = find_submenu(&model.nodes, "Plugins");
+    let titles: Vec<String> = plugins.children.iter().map(text).collect();
+    assert_eq!(titles, ["[p]", "[other]"]);
 
-    let inner: Vec<_> = plugins
-        .items()
-        .into_iter()
-        .map(|kind| match kind {
-            MenuItemKind::Submenu(submenu) => Some(submenu),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap();
-    for (index, submenu) in inner.iter().enumerate() {
-        let texts: Vec<_> = submenu.items().iter().map(text).collect();
+    for (index, node) in plugins.children.iter().enumerate() {
+        let MenuNode::Submenu(submenu) = node else {
+            panic!("expected a submenu, got {:?}", text(node));
+        };
+        let texts = labels(&submenu.children);
         assert_eq!(texts[0], "Refresh");
         assert!(texts[1].starts_with("Disable "));
-        // No time-dependent rows: they would force periodic menu replacement,
-        // and a replaced menu closes while it is open.
-        assert_eq!(texts.len(), 2, "{texts:?}");
-        assert!(built.actions.contains_key(&format!("app:refresh:{index}")));
-        assert!(built.actions.contains_key(&format!("app:disable:{index}")));
-        // No recursion: the app items are not repeated inside their own list.
-        assert!(!texts.iter().any(|text| text == "Refresh all"), "{texts:?}");
+        assert_eq!(texts.len(), 2, "no time-dependent rows: {texts:?}");
+        assert!(model.actions.contains_key(&format!("app:refresh:{index}")));
+        assert!(model.actions.contains_key(&format!("app:disable:{index}")));
+        assert!(
+            !texts.iter().any(|text| text == "Refresh all"),
+            "no recursion into the application items"
+        );
     }
 
     // The app tray menu carries the same items at the top level.
-    let app = menu::build_app_menu(&states, &[], false).unwrap();
-    let texts: Vec<_> = app.menu.items().iter().map(text).collect();
+    let app = menu::app_model(&states, &[], false);
     assert_eq!(
-        texts,
+        labels(&app.nodes),
         [
             "trayscripter",
-            "<predefined>",
+            "<separator>",
             "Refresh all",
             "[Plugins]",
-            "<predefined>",
+            "<separator>",
             "Quit trayscripter",
         ]
     );
@@ -430,32 +343,26 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
 #[test]
 fn disabled_plugins_get_an_enable_entry() {
     let state = state("H\n---\nA | bash=/bin/true");
-    let states = std::slice::from_ref(&state);
     let disabled = vec![trayscripter::plugin::DisabledPlugin {
         name: "sleepy".into(),
         path: PathBuf::from("/tmp/sleepy.1m.sh.disabled"),
     }];
-    let built = menu::build(0, states, &disabled, false, Theme::Light, 2.0).unwrap();
-
-    let plugins = find_submenu(&built, "Plugins");
-    let texts: Vec<_> = plugins.items().iter().map(text).collect();
+    let model = build_with(&state, &disabled, false);
+    let plugins = find_submenu(&model.nodes, "Plugins");
     assert_eq!(
-        texts,
-        ["[p]", "<predefined>", "Enable sleepy"],
-        "enabled plugins keep their submenu and disabled ones get an enable row"
+        labels(&plugins.children),
+        ["[p]", "<separator>", "Enable sleepy"]
     );
     assert!(matches!(
-        built
-            .actions
-            .get("app:enable:/tmp/sleepy.1m.sh.disabled"),
-        Some(ClickAction::EnablePlugin { path }) if path == &PathBuf::from("/tmp/sleepy.1m.sh.disabled")
+        model.actions.get("app:enable:/tmp/sleepy.1m.sh.disabled"),
+        Some(ClickAction::EnablePlugin { path })
+            if path == &PathBuf::from("/tmp/sleepy.1m.sh.disabled")
     ));
 
     // A profile with only disabled plugins still exposes them.
-    let built = menu::build_app_menu(&[], &disabled, false).unwrap();
-    let plugins = find_submenu(&built, "Plugins");
-    let texts: Vec<_> = plugins.items().iter().map(text).collect();
-    assert_eq!(texts, ["Enable sleepy"]);
+    let app = menu::app_model(&[], &disabled, false);
+    let plugins = find_submenu(&app.nodes, "Plugins");
+    assert_eq!(labels(&plugins.children), ["Enable sleepy"]);
 }
 
 /// SwiftBar keeps the tray-icon line and the header separator out of the
@@ -463,35 +370,22 @@ fn disabled_plugins_get_an_enable_entry() {
 #[test]
 fn first_header_line_and_header_separator_are_not_menu_items() {
     let single = state("Icon only\n---\nFirst body");
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&single),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let labels: Vec<_> = built.menu.items().iter().map(text).collect();
-    assert_eq!(labels[0], "First body", "{labels:?}");
-    assert_eq!(labels[1], "<predefined>", "only the built-in separator");
-    assert!(!labels.iter().any(|label| label == "Icon only"));
+    let model = build(&single);
+    let single_labels = labels(&model.nodes);
+    assert_eq!(single_labels[0], "First body", "{single_labels:?}");
+    assert_eq!(
+        single_labels[1], "<separator>",
+        "only the built-in separator"
+    );
+    assert!(!single_labels.iter().any(|label| label == "Icon only"));
 
     // Additional header lines are the cycling states and stay selectable.
     let multi = state("State A\nState B\n---\nBody");
-    let built = menu::build(
-        0,
-        std::slice::from_ref(&multi),
-        &[],
-        false,
-        Theme::Light,
-        2.0,
-    )
-    .unwrap();
-    let labels: Vec<_> = built.menu.items().iter().map(text).collect();
-    assert_eq!(labels[0], "State B", "{labels:?}");
-    assert_eq!(labels[1], "Body");
-    assert!(!labels.iter().any(|label| label == "State A"));
+    let model = build(&multi);
+    let multi_labels = labels(&model.nodes);
+    assert_eq!(multi_labels[0], "State B", "{multi_labels:?}");
+    assert_eq!(multi_labels[1], "Body");
+    assert!(!multi_labels.iter().any(|label| label == "State A"));
 }
 
 #[test]

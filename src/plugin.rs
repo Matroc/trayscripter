@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -60,6 +61,7 @@ fn canonical_root(root: &Path) -> Option<PathBuf> {
 pub fn ensure_plugin_dirs(config: &Config) {
     for dir in &config.plugin_dirs {
         if dir.is_dir() {
+            crate::fsutil::warn_if_not_private(dir);
             continue;
         }
         match crate::fsutil::create_private_dir(dir) {
@@ -67,6 +69,24 @@ pub fn ensure_plugin_dirs(config: &Config) {
             Err(e) => log::warn!("cannot create plugin directory {}: {e}", dir.display()),
         }
     }
+}
+
+/// Deepest directory nesting followed during discovery.
+const MAX_WALK_DEPTH: usize = 64;
+/// Bytes read from a plugin file to parse its metadata tags. Tags live in the
+/// header comments; the rest of the file is never needed.
+const MAX_PLUGIN_READ: usize = 256 * 1024;
+/// Bound for the small JSON files the app parses (vars, legacy state).
+const MAX_JSON_READ: u64 = 1024 * 1024;
+
+/// Read at most `limit` bytes from a file, reporting whether it was cut.
+fn read_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut buffer = Vec::new();
+    file.take(limit as u64).read_to_end(&mut buffer).ok()?;
+    Some((buffer, length as usize > limit))
 }
 
 pub fn discover(config: &Config) -> Vec<Plugin> {
@@ -90,11 +110,30 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
     plugins
 }
 
+/// Largest `.swiftbarignore` parsed. It is re-read on every discovery pass, so
+/// an oversized file must not allocate every five seconds.
+const MAX_IGNORE_BYTES: usize = 64 * 1024;
+
 fn load_ignore(root: &Path) -> Vec<globset::GlobMatcher> {
     let path = root.join(".swiftbarignore");
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some((bytes, truncated)) = read_capped(&path, MAX_IGNORE_BYTES) else {
         return Vec::new();
     };
+    if truncated {
+        log::warn!(
+            "{}: larger than {MAX_IGNORE_BYTES} bytes; the rest is ignored",
+            path.display()
+        );
+    }
+    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    if truncated {
+        // A cut pattern is not a pattern: `*.` or `*` would hide files the
+        // author never excluded.
+        text = match text.rfind('\n') {
+            Some(end) => text[..end].to_string(),
+            None => String::new(),
+        };
+    }
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -233,9 +272,18 @@ fn build_plugin(
     entry: PathBuf,
     display_path: &Path,
 ) -> Option<Plugin> {
-    let script = fs::read(&entry)
-        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-        .unwrap_or_default();
+    let script = match read_capped(&entry, MAX_PLUGIN_READ) {
+        Some((bytes, truncated)) => {
+            if truncated {
+                log::warn!(
+                    "{}: only the first {MAX_PLUGIN_READ} bytes are read for metadata",
+                    entry.display()
+                );
+            }
+            String::from_utf8_lossy(&bytes).to_string()
+        }
+        None => String::new(),
+    };
     let metadata = metadata::parse(&script);
     let name = display_path
         .file_name()
@@ -364,9 +412,17 @@ pub fn load_state() -> StateFile {
 }
 
 pub fn load_state_from(path: &Path) -> StateFile {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some((bytes, truncated)) = read_capped(path, MAX_JSON_READ as usize) else {
         return StateFile::default();
     };
+    if truncated {
+        log::warn!(
+            "{}: larger than {MAX_JSON_READ} bytes; ignoring the legacy state file",
+            path.display()
+        );
+        return StateFile::default();
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
     match serde_json::from_str(&text) {
         Ok(state) => state,
         Err(e) => {
@@ -496,12 +552,30 @@ fn is_inside(path: &Path, plugin_dirs: &[PathBuf]) -> bool {
 }
 
 fn ensure_inside(path: &Path, plugin_dirs: &[PathBuf], action: &str) -> Result<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!(
+            "refusing to {action} a path containing '..': {}",
+            path.display()
+        );
+    }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let canonical_parent = parent
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", parent.display()))?;
-    let candidate = canonical_parent.join(path.file_name().unwrap_or_default());
-    if is_inside(&candidate, plugin_dirs) {
+    let Some(name) = path.file_name() else {
+        bail!("refusing to {action} a directory root: {}", path.display());
+    };
+    let candidate = canonical_parent.join(name);
+    // A configured root itself is not a plugin.
+    if is_inside(&candidate, plugin_dirs)
+        && !plugin_dirs
+            .iter()
+            .filter_map(|dir| dir.canonicalize().ok())
+            .any(|root| root == candidate)
+    {
         return Ok(());
     }
     if action == "delete" {
@@ -529,7 +603,9 @@ pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
             continue;
         }
         let ignore = load_ignore(&root);
-        walk_disabled(&root, &root, &ignore, &mut disabled);
+        let mut visited = HashSet::new();
+        visited.insert(root.clone());
+        walk_disabled(&root, &root, &ignore, 0, &mut visited, &mut disabled);
     }
     disabled.sort_by(|a, b| {
         a.name
@@ -540,12 +616,23 @@ pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
     disabled
 }
 
+/// Walking follows symlinks, so visited canonical directories and a depth cap
+/// stop a directory loop from recursing until the stack overflows.
 fn walk_disabled(
     root: &Path,
     dir: &Path,
     ignore: &[globset::GlobMatcher],
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
     disabled: &mut Vec<DisabledPlugin>,
 ) {
+    if depth >= MAX_WALK_DEPTH {
+        log::warn!(
+            "{}: directory nesting too deep; not descending",
+            dir.display()
+        );
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         log::warn!("cannot read directory {}", dir.display());
         return;
@@ -571,7 +658,9 @@ fn walk_disabled(
         }
         if path.is_dir() {
             if let Ok(canonical) = path.canonicalize() {
-                walk_disabled(root, &canonical, ignore, disabled);
+                if visited.insert(canonical.clone()) {
+                    walk_disabled(root, &canonical, ignore, depth + 1, visited, disabled);
+                }
             }
         }
     }
@@ -579,13 +668,28 @@ fn walk_disabled(
 
 /// Rename plugins recorded as disabled in the legacy `state.json`, then remove
 /// the file. The app no longer maintains it.
+/// Marker written once the legacy state file has been consumed, so a file
+/// re-created later cannot drive renames again.
+pub fn migration_marker_path() -> PathBuf {
+    state_path().with_file_name("state-migrated")
+}
+
 pub fn migrate_legacy_disabled(config: &Config) {
     migrate_legacy_disabled_at(config, &state_path());
 }
 
-/// Migration with an explicit state-file path, for tests.
+/// Migration with an explicit state-file path, for tests. Runs once: the marker
+/// beside the state file records that the legacy list has been consumed, so a
+/// re-created file cannot rename plugins again.
 pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
+    let marker = path.with_file_name("state-migrated");
+    if marker.exists() {
+        return;
+    }
     if !path.exists() {
+        // Nothing to migrate, but the list is consumed from here on: a file
+        // re-created later must not rename plugins.
+        let _ = crate::fsutil::write_private(&marker, b"migrated\n");
         return;
     }
     let state = load_state_from(path);
@@ -608,6 +712,9 @@ pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
         Ok(()) => log::info!("removed legacy state file {}", path.display()),
         Err(e) => log::warn!("cannot remove {}: {e}", path.display()),
     }
+    if let Err(e) = crate::fsutil::write_private(&marker, b"migrated\n") {
+        log::warn!("cannot write {}: {e}", marker.display());
+    }
 }
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -617,6 +724,22 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+/// Errors already reported, so a malformed vars file is not re-logged on every
+/// snapshot and menu build.
+static VARS_ERRORS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Log an unrecoverable vars-file error once per plugin and message.
+fn warn_vars_error_once(plugin: &Plugin, message: &str) {
+    let key = format!("{}\u{0}{message}", plugin.id);
+    let first = VARS_ERRORS
+        .lock()
+        .map(|mut seen| seen.insert(key))
+        .unwrap_or(true);
+    if first {
+        log::warn!("{message}");
+    }
 }
 
 /// Effective variables: metadata/environment defaults, then vars-file values.
@@ -632,7 +755,7 @@ pub fn effective_variables(plugin: &Plugin) -> BTreeMap<String, String> {
     }
     match metadata::read_vars(&plugin.vars_path()) {
         Ok(map) => values.extend(metadata::vars_as_strings(&map)),
-        Err(e) => log::warn!("{e}"),
+        Err(e) => warn_vars_error_once(plugin, &e),
     }
     values
 }

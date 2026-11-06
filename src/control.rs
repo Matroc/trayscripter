@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +22,22 @@ use crate::scheduler::{LastRun, RunError};
 
 /// Largest accepted request line.
 pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Concurrent handled connections per server. Each handler can hold a 4 MiB
+/// buffer, so an unauthenticated peer must not be able to spawn threads
+/// without limit.
+const MAX_CONNECTIONS: usize = 32;
+/// Largest accepted response line. Snapshots are far bigger than requests and
+/// must not be truncated: a cut JSON object cannot be parsed at all.
+pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+/// Raw stdout/stderr text carried per plugin in a snapshot. The full text can
+/// be a megabyte per stream, which no window can show.
+pub const SNAPSHOT_TEXT_LIMIT: usize = 32 * 1024;
 /// How long a connection waits for the event loop to answer.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wall-clock budget for the whole request line, before authentication.
+const REQUEST_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiEndpoint {
@@ -128,7 +140,23 @@ impl WindowSignal {
 struct WindowRegistration {
     addr: String,
     token: String,
-    pid: u32,
+}
+
+/// Why the window could not register itself.
+#[derive(Debug)]
+pub enum ServeError {
+    /// Another window already owns the registration.
+    AlreadyRunning,
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServeError::AlreadyRunning => write!(f, "another configuration window is running"),
+            ServeError::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
 }
 
 /// Registration of the configuration window: it accepts focus and close
@@ -143,41 +171,67 @@ pub struct WindowServer {
 impl WindowServer {
     /// Bind the focus socket and advertise it. `focus` receives one message per
     /// bring-to-front request.
-    pub fn serve(signals: mpsc::Sender<WindowSignal>) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
-        let token = new_token()?;
+    pub fn serve(signals: mpsc::Sender<WindowSignal>) -> Result<Self, ServeError> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| ServeError::Failed(e.into()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| ServeError::Failed(e.into()))?
+            .to_string();
+        let token = new_token().map_err(ServeError::Failed)?;
         let path = window_path();
         if let Some(parent) = path.parent() {
-            crate::fsutil::create_private_dir(parent)?;
+            crate::fsutil::create_private_dir(parent).map_err(|e| ServeError::Failed(e.into()))?;
         }
         let body = serde_json::to_vec_pretty(&WindowRegistration {
             addr: addr.clone(),
             token: token.clone(),
-            pid: std::process::id(),
-        })?;
-        crate::fsutil::write_private(&path, &body)?;
+        })
+        .map_err(|e| ServeError::Failed(e.into()))?;
+        match crate::fsutil::create_private(&path, &body) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ServeError::AlreadyRunning)
+            }
+            Err(e) => return Err(ServeError::Failed(e.into())),
+        }
         let stop = Arc::new(AtomicBool::new(false));
+        let window_addr = addr.clone();
         let server = Self {
             path,
-            addr: addr.clone(),
+            addr,
             stop: Arc::clone(&stop),
         };
+        let slots = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
+                if slots.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    slots.fetch_sub(1, Ordering::SeqCst);
+                    log::debug!("window connection refused: {MAX_CONNECTIONS} already open");
+                    continue;
+                }
                 let token = token.clone();
                 let signals = signals.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_window_request(stream, &token, signals) {
-                        log::debug!("window connection closed: {e}");
-                    }
-                });
+                let handler_slots = Arc::clone(&slots);
+                if let Err(e) = std::thread::Builder::new()
+                    .name("trayscripter-window".to_string())
+                    .spawn(move || {
+                        if let Err(e) = handle_window_request(stream, &token, signals) {
+                            log::debug!("window connection closed: {e}");
+                        }
+                        handler_slots.fetch_sub(1, Ordering::SeqCst);
+                    })
+                {
+                    log::warn!("cannot handle window connection: {e}");
+                    slots.fetch_sub(1, Ordering::SeqCst);
+                }
             }
         });
+        let _ = window_addr;
         Ok(server)
     }
 }
@@ -188,7 +242,15 @@ impl Drop for WindowServer {
         if let Ok(addr) = self.addr.parse::<std::net::SocketAddr>() {
             let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
         }
-        let _ = std::fs::remove_file(&self.path);
+        // Remove the registration only if it is still ours: a later window may
+        // have taken it over.
+        let ours = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<WindowRegistration>(&raw).ok())
+            .is_some_and(|registration| registration.addr == self.addr);
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -199,12 +261,7 @@ fn handle_window_request(
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-    let reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader
-        .take(1024)
-        .read_line(&mut line)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let line = read_line_within(&stream, 1024, CONNECT_TIMEOUT).map_err(std::io::Error::other)?;
     let request = serde_json::from_str::<serde_json::Value>(&line).ok();
     let authorised = request
         .as_ref()
@@ -235,41 +292,20 @@ pub fn raise_window() -> Result<(), String> {
 /// Close the running configuration window, if there is one: the window also
 /// tears down its registration, so quitting the tray app leaves nothing behind.
 pub fn close_window() {
-    let Ok(raw) = std::fs::read_to_string(window_path()) else {
-        return;
-    };
-    let Ok(registration) = serde_json::from_str::<WindowRegistration>(&raw) else {
-        let _ = std::fs::remove_file(window_path());
-        return;
-    };
     if let Err(e) = signal_window(WindowSignal::Close) {
         log::debug!("no configuration window to close: {e}");
         return;
     }
-    // Wait for the window process to disappear, then report if it is stubborn.
+    // The window removes its registration as it exits, so its disappearance is
+    // the portable "it is gone" signal.
     let started = std::time::Instant::now();
     while started.elapsed() < std::time::Duration::from_secs(2) {
-        if !process_alive(registration.pid) {
+        if !window_path().exists() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    log::warn!(
-        "configuration window {} did not close in time",
-        registration.pid
-    );
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    // Signal 0 probes for existence without affecting the process.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(not(unix))]
-fn process_alive(pid: u32) -> bool {
-    let _ = pid;
-    false
+    log::warn!("the configuration window did not close in time");
 }
 
 fn signal_window(signal: WindowSignal) -> Result<(), String> {
@@ -331,6 +367,7 @@ pub fn read_endpoint(path: &Path) -> Result<UiEndpoint, String> {
 pub struct ControlServer {
     endpoint: PathBuf,
     addr: String,
+    token: String,
     stop: Arc<AtomicBool>,
 }
 
@@ -351,22 +388,38 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let server = Self {
             endpoint,
-            addr: addr.clone(),
+            addr,
+            token: token.clone(),
             stop: Arc::clone(&stop),
         };
+        let slots = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
+                if slots.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    slots.fetch_sub(1, Ordering::SeqCst);
+                    log::debug!("control connection refused: {MAX_CONNECTIONS} already open");
+                    continue;
+                }
                 let proxy = proxy.clone();
                 let token = token.clone();
-                std::thread::spawn(move || {
+                let handler_slots = Arc::clone(&slots);
+                let handler = move || {
                     if let Err(e) = handle_connection(stream, &token, proxy) {
                         log::debug!("control connection closed: {e}");
                     }
-                });
+                    handler_slots.fetch_sub(1, Ordering::SeqCst);
+                };
+                if let Err(e) = std::thread::Builder::new()
+                    .name("trayscripter-control".to_string())
+                    .spawn(handler)
+                {
+                    log::warn!("cannot handle control connection: {e}");
+                    slots.fetch_sub(1, Ordering::SeqCst);
+                }
             }
         });
         Ok(server)
@@ -388,7 +441,15 @@ impl Drop for ControlServer {
         if let Ok(addr) = self.addr.parse::<std::net::SocketAddr>() {
             let _ = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT);
         }
-        let _ = std::fs::remove_file(&self.endpoint);
+        // Only remove the endpoint if it still describes this instance: a
+        // second tray process may have taken it over.
+        let ours = std::fs::read_to_string(&self.endpoint)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<UiEndpoint>(&raw).ok())
+            .is_some_and(|endpoint| endpoint.addr == self.addr && endpoint.token == self.token);
+        if ours {
+            let _ = std::fs::remove_file(&self.endpoint);
+        }
     }
 }
 
@@ -409,6 +470,39 @@ fn tokens_match(expected: &str, provided: &str) -> bool {
     difference == 0
 }
 
+/// Read one newline-terminated line, giving up after `budget` of wall clock.
+///
+/// A per-read socket timeout does not bound a peer that drips one byte at a
+/// time; a separate reader thread with a receive timeout does, and the request
+/// size stays capped by `max`.
+fn read_line_within(stream: &TcpStream, max: u64, budget: Duration) -> Result<String, String> {
+    use std::io::Read as _;
+    let reader = stream
+        .try_clone()
+        .map_err(|e| format!("cannot read request: {e}"))?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(reader)
+            .take(max)
+            .read_line(&mut line)
+            .map(|_| line);
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(budget) {
+        Ok(Ok(line)) => Ok(line),
+        Ok(Err(e)) => Err(format!("cannot read request: {e}")),
+        Err(_) => {
+            // Shut the read half down so the detached reader cannot stay
+            // blocked (holding its clone and its stack) after this handler has
+            // given up. Without this a peer can exceed the connection cap by
+            // dripping slowly.
+            let _ = stream.shutdown(std::net::Shutdown::Read);
+            Err(format!("request not received within {budget:?}"))
+        }
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     token: &str,
@@ -416,10 +510,19 @@ fn handle_connection(
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    let read = reader.take(MAX_REQUEST_BYTES + 1).read_line(&mut line)?;
-    let response = if read as u64 > MAX_REQUEST_BYTES {
+    let line = match read_line_within(&stream, MAX_REQUEST_BYTES + 1, REQUEST_BUDGET) {
+        Ok(line) => line,
+        Err(message) => {
+            let mut body = serde_json::to_vec(&ControlResponse::Error { message })
+                .unwrap_or_else(|_| b"{\"type\":\"error\",\"message\":\"bad request\"}".to_vec());
+            body.push(b'\n');
+            stream.write_all(&body)?;
+            stream.flush()?;
+            return Ok(());
+        }
+    };
+    let read = line.len() as u64;
+    let response = if read > MAX_REQUEST_BYTES {
         ControlResponse::Error {
             message: format!("request larger than {MAX_REQUEST_BYTES} bytes"),
         }
@@ -434,12 +537,33 @@ fn handle_connection(
             },
         }
     };
+    let response = bounded_response(response);
     let mut body = serde_json::to_vec(&response).unwrap_or_else(|e| {
         format!("{{\"type\":\"error\",\"message\":\"cannot encode response: {e}\"}}").into_bytes()
     });
     body.push(b'\n');
     stream.write_all(&body)?;
     stream.flush()
+}
+
+/// Last line of defence: a response that would not fit the client's read limit
+/// becomes a plain error instead of unparseable, truncated JSON.
+fn bounded_response(response: ControlResponse) -> ControlResponse {
+    if !matches!(response, ControlResponse::Snapshot { .. }) {
+        return response;
+    }
+    let Ok(encoded) = serde_json::to_vec(&response) else {
+        return response;
+    };
+    if encoded.len() as u64 + 1024 < MAX_RESPONSE_BYTES {
+        return response;
+    }
+    ControlResponse::Error {
+        message: format!(
+            "snapshot is {} bytes, more than the {MAX_RESPONSE_BYTES}-byte limit; reduce plugin output",
+            encoded.len()
+        ),
+    }
 }
 
 fn dispatch(
@@ -490,7 +614,7 @@ pub fn send(endpoint: &UiEndpoint, request: &ControlRequest) -> Result<ControlRe
         .map_err(|e| format!("cannot send request: {e}"))?;
     let mut line = String::new();
     BufReader::new(stream)
-        .take(MAX_REQUEST_BYTES + 1)
+        .take(MAX_RESPONSE_BYTES + 1)
         .read_line(&mut line)
         .map_err(|e| format!("cannot read response: {e}"))?;
     serde_json::from_str(&line).map_err(|e| format!("invalid response: {e}"))
@@ -510,10 +634,15 @@ pub fn launch_ui(endpoint: &Path, tab: &str) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::hide_console(&mut command);
-    command
+    let mut child = command
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot start the configuration UI: {e}"))
+        .map_err(|e| format!("cannot start the configuration UI: {e}"))?;
+    // The window outlives this call; reap it so a closed window cannot stay a
+    // zombie in the tray process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]

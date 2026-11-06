@@ -7,12 +7,41 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
-/// Terminal command template that runs a generated script.
+/// Terminal command template that runs a generated script. `x-terminal-emulator`
+/// only exists on Debian-style systems, so the first installed candidate is
+/// used instead of handing the user a template that cannot work.
 pub fn default_terminal_command() -> String {
-    match std::env::var("TERMINAL") {
-        Ok(terminal) if !terminal.trim().is_empty() => "$TERMINAL -e {script}".to_string(),
-        _ => "x-terminal-emulator -e {script}".to_string(),
+    if let Ok(terminal) = std::env::var("TERMINAL") {
+        if !terminal.trim().is_empty() {
+            return "$TERMINAL -e {script}".to_string();
+        }
     }
+    // `-e` is not universal: kitty and foot take the program positionally and
+    // wezterm needs `start`. Each entry carries the form its program accepts.
+    const CANDIDATES: [(&str, &str); 8] = [
+        ("x-terminal-emulator", "{program} -e {script}"),
+        ("gnome-terminal", "{program} -- {script}"),
+        ("konsole", "{program} -e {script}"),
+        ("alacritty", "{program} -e {script}"),
+        ("kitty", "{program} {script}"),
+        ("wezterm", "{program} start -- {script}"),
+        ("foot", "{program} {script}"),
+        ("xterm", "{program} -e {script}"),
+    ];
+    match CANDIDATES
+        .iter()
+        .find(|(program, _)| on_path(program))
+        .map(|(program, form)| form.replace("{program}", program))
+    {
+        Some(form) => form,
+        None => "x-terminal-emulator -e {script}".to_string(),
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        .unwrap_or(false)
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

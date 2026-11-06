@@ -39,6 +39,15 @@ stylesheet licence is in `assets/phosphor/LICENSE`.
 
 ## Rust dependencies
 
-Direct dependencies and their licences are listed in `Cargo.toml`/`Cargo.lock`.
-The `emojis` crate is licensed under `(MIT OR Apache-2.0) AND Unicode-3.0`;
-its Unicode data terms are available from the crate distribution.
+The licence of each crate is declared in its own `Cargo.toml`; `Cargo.lock`
+pins versions but carries no licence field, so this file lists the direct
+dependencies that are linked into the shipped binary.
+
+| Crate | Licence |
+|---|---|
+| `tray-icon`, `tao`, `muda`, `eframe`, `egui`, `winit`, `wgpu`, `rfd`, `getrandom`, `dark-light`, `anyhow`, `log`, `dirs`, `globset`, `base64`, `fontdb`, `fontdue`, `time`, `serde`, `serde_json`, `toml`, `anstyle-parse` | MIT or Apache-2.0 (per crate metadata) |
+| `image` | MIT or Apache-2.0 |
+| `emojis` | `(MIT OR Apache-2.0) AND Unicode-3.0`; the Unicode data terms are available from the crate distribution |
+
+Run `cargo metadata` (or a licence bundler such as `cargo-about`) for the
+authoritative list with the exact versions in `Cargo.lock`.

@@ -239,6 +239,18 @@ fn a_second_migration_is_a_no_op() {
     plugin::migrate_legacy_disabled_at(&config, &state);
     plugin::migrate_legacy_disabled_at(&config, &state);
     assert!(managed.join("a.1m.sh").exists());
+    // A file appearing later is still ignored, because the first start
+    // consumed the migration.
+    common::write_raw(
+        &state,
+        &format!(
+            "{{\"disabled\":[\"{}\":}}",
+            managed.join("a.1m.sh").display()
+        )
+        .replace("\":}", "\"]}"),
+    );
+    plugin::migrate_legacy_disabled_at(&config, &state);
+    assert!(managed.join("a.1m.sh").exists());
 }
 
 #[test]
@@ -302,4 +314,137 @@ fn add_keeps_the_picked_name_of_a_symlink() {
         Some(std::time::Duration::from_secs(30)),
         "the interval must survive the copy"
     );
+}
+
+/// Regression: discovery followed directory symlinks without a cycle guard, so
+/// a self-referential link made every startup and every 5-second tick recurse
+/// until the stack overflowed.
+#[cfg(unix)]
+#[test]
+fn discover_disabled_stops_at_a_symlink_cycle() {
+    let root = common::temp_dir("lifecycle-cycle");
+    common::write(&root.join("live.1m.sh"), "#!/bin/sh\n");
+    common::write(&root.join("off.1m.sh.disabled"), "#!/bin/sh\n");
+    std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+    std::os::unix::fs::symlink(&root, root.join("loop2")).unwrap();
+
+    let config = config(&[&root]);
+    let disabled = plugin::discover_disabled(&config);
+    assert_eq!(names(&disabled), ["off"], "must return, not recurse");
+    assert_eq!(plugin::discover(&config).len(), 1);
+}
+
+/// Regression: `remove_plugin` accepted paths that escape the plugin root.
+/// `..` components and the root itself must be refused, otherwise a request
+/// with `<root>/x/..` recursively deleted the root.
+#[cfg(unix)]
+#[test]
+fn removal_refuses_traversal_and_the_root_itself() {
+    let root = common::temp_dir("lifecycle-traversal");
+    let inside = root.join("nested");
+    common::write(&inside.join("keep.1m.sh"), "#!/bin/sh\n");
+    let config = config(&[&root]);
+    let dirs = &config.plugin_dirs;
+
+    for path in [
+        root.join("nested").join(".."),
+        root.join("missing").join("..").join(".."),
+        root.clone(),
+    ] {
+        let error = plugin::remove_plugin(&path, dirs).unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to"),
+            "{path:?}: {error}"
+        );
+        assert!(root.is_dir(), "the root must survive {path:?}");
+        assert!(inside.join("keep.1m.sh").is_file());
+    }
+    assert!(plugin::disable_plugin(&root.join("nested").join(".."), dirs).is_err());
+}
+
+/// The marker the one-shot migration writes is derived from the legacy state
+/// path, so a re-created `state.json` cannot drive renames again.
+#[test]
+fn the_legacy_migration_marker_sits_beside_the_state_file() {
+    let state = plugin::state_path();
+    assert_eq!(
+        plugin::migration_marker_path(),
+        state.with_file_name("state-migrated")
+    );
+}
+
+/// Regression: a `state.json` re-created after the migration must not drive
+/// renames again, otherwise any plugin could disable its neighbours on the next
+/// start.
+#[test]
+fn the_legacy_migration_runs_once() {
+    let managed = common::temp_dir("lifecycle-migration-once");
+    let victim = managed.join("victim.1m.sh");
+    common::write(&victim, "#!/bin/sh\n");
+    let state = managed.join("state.json");
+    let contents = format!("{{\"disabled\":[\"{}\"]}}", victim.display());
+    common::write_raw(&state, &contents);
+    let config = config(&[&managed]);
+
+    // First run consumes the list and leaves the marker.
+    plugin::migrate_legacy_disabled_at(&config, &state);
+    assert!(!victim.exists());
+    assert!(managed.join("victim.1m.sh.disabled").exists());
+    assert!(managed.join("state-migrated").exists());
+
+    // A re-created file is ignored.
+    common::write(&victim, "#!/bin/sh\n");
+    common::write_raw(&state, &contents);
+    plugin::migrate_legacy_disabled_at(&config, &state);
+    assert!(victim.exists(), "the second run must not rename anything");
+    assert!(state.exists(), "the second run must not consume the file");
+}
+
+/// Regression: a FIFO or device at `<entry>.vars.json` must be refused before a
+/// read, which would block the event loop (FIFO) or read without bound.
+#[cfg(unix)]
+#[test]
+fn non_regular_vars_files_are_refused() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = common::temp_dir("lifecycle-fifo-vars");
+    let vars = dir.join("p.1m.sh.vars.json");
+    let c_path = std::ffi::CString::new(vars.to_string_lossy().as_bytes()).unwrap();
+    // A FIFO blocks in `open` without a writer, so it must never be opened.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert!(std::fs::symlink_metadata(&vars)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    let error = trayscripter::metadata::read_vars(&vars).unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+    let _ = std::fs::remove_file(&vars);
+}
+
+/// Regression: an oversized `.swiftbarignore` is read up to a cap, and the cut
+/// must not leave a partial glob that hides files the author never excluded.
+#[test]
+fn a_truncated_ignore_file_drops_its_partial_line() {
+    const MAX: usize = 64 * 1024;
+    let root = common::temp_dir("lifecycle-ignore-truncated");
+    common::write(&root.join("visible.1m.sh"), "#!/bin/sh\n");
+
+    // One long comment line, then the cap lands on the first byte of a pattern:
+    // the truncated text would parse as `*`.
+    let text = format!("{}*.1m.sh\n", "#".repeat(MAX - 1));
+    common::write_raw(&root.join(".swiftbarignore"), &text);
+    let config = config(&[&root]);
+    assert_eq!(
+        plugin::discover(&config).len(),
+        1,
+        "a truncated pattern must not be applied"
+    );
+
+    // Same with complete comment lines before the cut.
+    let mut text = "#\n".repeat((MAX - 4) / 2);
+    while text.len() < MAX - 1 {
+        text.push('#');
+    }
+    text.push_str("*.1m.sh\n");
+    common::write_raw(&root.join(".swiftbarignore"), &text);
+    assert_eq!(plugin::discover(&config).len(), 1);
 }

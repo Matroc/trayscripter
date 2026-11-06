@@ -15,6 +15,11 @@ use crate::model::{Item, MenuLine, Output, Params};
 
 /// Largest portion of the log file the viewer loads.
 const MAX_LOG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Lines of earlier runs the viewer lays out. egui builds one widget per line
+/// on every repaint, so the tail is shown rather than megabytes of history.
+const HISTORY_VIEW_LINES: usize = 2_000;
+/// Bytes of script output rendered in one text pane.
+const TEXT_VIEW_BYTES: usize = 64 * 1024;
 
 pub fn run(endpoint_path: &Path, tab: Option<&str>) -> anyhow::Result<()> {
     let options = |size: [f32; 2]| eframe::NativeOptions {
@@ -28,10 +33,25 @@ pub fn run(endpoint_path: &Path, tab: Option<&str>) -> anyhow::Result<()> {
                 return Ok(());
             }
             let (signals_tx, signals) = mpsc::channel();
-            let window = match control::WindowServer::serve(signals_tx) {
+            let window = match control::WindowServer::serve(signals_tx.clone()) {
                 Ok(window) => Some(window),
+                Err(control::ServeError::AlreadyRunning) => {
+                    // One window only: raise the registered one, or take over
+                    // after a window died without cleaning up.
+                    if control::raise_window().is_ok() {
+                        return Ok(());
+                    }
+                    let _ = std::fs::remove_file(control::window_path());
+                    match control::WindowServer::serve(signals_tx) {
+                        Ok(window) => Some(window),
+                        Err(e) => {
+                            log::warn!("cannot register the window: {e}");
+                            None
+                        }
+                    }
+                }
                 Err(e) => {
-                    log::warn!("cannot register the window: {e:#}");
+                    log::warn!("cannot register the window: {e}");
                     None
                 }
             };
@@ -39,8 +59,12 @@ pub fn run(endpoint_path: &Path, tab: Option<&str>) -> anyhow::Result<()> {
                 "trayscripter",
                 options([1000.0, 700.0]),
                 Box::new(move |_cc| {
-                    Ok(Box::new(ConfigUi::new(endpoint, Tab::parse(tab), signals))
-                        as Box<dyn eframe::App>)
+                    Ok(Box::new(ConfigUi::new(
+                        endpoint_path.to_path_buf(),
+                        endpoint,
+                        Tab::parse(tab),
+                        signals,
+                    )) as Box<dyn eframe::App>)
                 }),
             );
             drop(window);
@@ -79,7 +103,8 @@ enum WorkerResult {
 }
 
 fn worker(
-    endpoint: UiEndpoint,
+    endpoint_path: PathBuf,
+    mut endpoint: UiEndpoint,
     requests: Receiver<ControlRequest>,
     wake: Sender<ControlRequest>,
     results: Sender<WorkerResult>,
@@ -88,7 +113,19 @@ fn worker(
         match requests.recv_timeout(Duration::from_secs(1)) {
             Ok(request) => {
                 let is_snapshot = matches!(request, ControlRequest::Snapshot);
-                match control::send(&endpoint, &request) {
+                let mut response = control::send(&endpoint, &request);
+                // The tray process may have restarted with a new port and
+                // token; follow it instead of staying bound to a dead one.
+                if response.is_err() {
+                    if let Ok(fresh) = control::read_endpoint(&endpoint_path) {
+                        if fresh.addr != endpoint.addr || fresh.token != endpoint.token {
+                            log::info!("reconnecting to {}", fresh.addr);
+                            endpoint = fresh;
+                            response = control::send(&endpoint, &request);
+                        }
+                    }
+                }
+                match response {
                     Ok(ControlResponse::Snapshot { snapshot }) => {
                         if results.send(WorkerResult::Snapshot(Ok(snapshot))).is_err() {
                             break;
@@ -258,6 +295,17 @@ struct History {
     truncated: bool,
 }
 
+/// Keep the last `lines` lines of `text`, reporting whether anything was cut.
+fn tail_lines(text: &str, lines: usize) -> (String, bool) {
+    let total = text.lines().count();
+    if total <= lines {
+        return (text.to_string(), false);
+    }
+    let skip = total - lines;
+    let kept = text.lines().skip(skip).collect::<Vec<_>>().join("\n");
+    (format!("{kept}\n"), true)
+}
+
 struct ConfigUi {
     requests: Sender<ControlRequest>,
     results: Receiver<WorkerResult>,
@@ -274,18 +322,33 @@ struct ConfigUi {
     plugin_log_filter: String,
     global_log_filter: String,
     history: Option<Result<History, String>>,
+    /// Filtered earlier-run lines, rebuilt only when the filter or the loaded
+    /// history changes instead of on every repaint.
+    history_filtered: Vec<String>,
+    history_filter_key: (String, usize, usize),
+    /// Bumped whenever the earlier-run text is (re)read, so the cache key
+    /// changes even when the line count does not.
+    history_generation: usize,
     preview: Option<egui::TextureHandle>,
     preview_error: Option<String>,
     confirm_remove: Option<PathBuf>,
 }
 
 impl ConfigUi {
-    fn new(endpoint: UiEndpoint, tab: Tab, signals: Receiver<control::WindowSignal>) -> Self {
+    fn new(
+        endpoint_path: PathBuf,
+        endpoint: UiEndpoint,
+        tab: Tab,
+        signals: Receiver<control::WindowSignal>,
+    ) -> Self {
         let (requests, request_rx) = mpsc::channel();
         let (result_tx, results) = mpsc::channel();
         let wake = requests.clone();
         let worker_endpoint = endpoint.clone();
-        std::thread::spawn(move || worker(worker_endpoint, request_rx, wake, result_tx));
+        let worker_path = endpoint_path;
+        std::thread::spawn(move || {
+            worker(worker_path, worker_endpoint, request_rx, wake, result_tx)
+        });
         let _ = requests.send(ControlRequest::Snapshot);
         Self {
             requests,
@@ -303,10 +366,20 @@ impl ConfigUi {
             plugin_log_filter: String::new(),
             global_log_filter: String::new(),
             history: None,
+            history_filtered: Vec::new(),
+            history_filter_key: (String::new(), usize::MAX, usize::MAX),
+            history_generation: 0,
             preview: None,
             preview_error: None,
             confirm_remove: None,
         }
+    }
+
+    /// Send one request, clearing a status message from the previous action so
+    /// it cannot resurface out of context.
+    fn send(&mut self, request: ControlRequest) {
+        self.status.clear();
+        let _ = self.requests.send(request);
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
@@ -391,6 +464,10 @@ impl ConfigUi {
             ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
             ui.separator();
         }
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+            ui.separator();
+        }
         match self.tab {
             Tab::Plugins => self.plugins_tab(ui),
             Tab::Settings => self.settings_tab(ui),
@@ -402,18 +479,14 @@ impl ConfigUi {
         ui.horizontal(|ui| {
             if ui.button("Add plugin…").clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    let _ = self.requests.send(ControlRequest::AddPlugin { path });
+                    self.send(ControlRequest::AddPlugin { path });
                 }
             }
             if ui.button("Reload plugins").clicked() {
-                let _ = self.requests.send(ControlRequest::ReloadPlugins);
+                self.send(ControlRequest::ReloadPlugins);
             }
             if ui.button("Refresh all").clicked() {
-                let _ = self.requests.send(ControlRequest::RefreshAll);
-            }
-            if !self.status.is_empty() {
-                ui.separator();
-                ui.label(&self.status);
+                self.send(ControlRequest::RefreshAll);
             }
         });
         ui.separator();
@@ -462,7 +535,7 @@ impl ConfigUi {
                         " "
                     };
                     let interval = interval
-                        .map(|secs| format!(" ({})", format_duration(secs as i64)))
+                        .map(|secs| format!(" ({})", format_interval(secs)))
                         .unwrap_or_default();
                     let selected = matches!(&self.selection, Some(Selection::Enabled(sel)) if sel == id);
                     let label = format!("{marker} {name}{interval}");
@@ -503,17 +576,23 @@ impl ConfigUi {
                 ui.label("Select a plugin.");
             }
             Some(Selection::Disabled(path)) => {
-                let name = self
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| {
-                        snapshot
-                            .disabled_plugins
-                            .iter()
-                            .find(|plugin| plugin.path == path)
-                    })
-                    .map(|plugin| plugin.name.clone())
-                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let found = self.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .disabled_plugins
+                        .iter()
+                        .find(|plugin| plugin.path == path)
+                        .map(|plugin| plugin.name.clone())
+                });
+                let Some(name) = found else {
+                    // Enabled, removed, or replaced outside the app.
+                    ui.label("This plugin is no longer disabled. Select it in the list.");
+                    self.selection = None;
+                    ui.heading("");
+                    ui.label("");
+                    self.detail_tab = detail_tab;
+                    self.plugin_log_filter = log_filter;
+                    return;
+                };
                 ui.heading(&name);
                 ui.label(path.to_string_lossy().to_string());
                 ui.add_space(6.0);
@@ -534,6 +613,16 @@ impl ConfigUi {
                     .snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.plugins.iter().find(|plugin| plugin.id == id));
+                let mut gone = false;
+                if plugin.is_none() {
+                    gone = true;
+                }
+                if gone {
+                    ui.label(
+                        "This plugin moved to the disabled list. Select it there to enable it.",
+                    );
+                    self.selection = None;
+                }
                 if let Some(plugin) = plugin {
                     ui.heading(&plugin.name);
                     ui.label(plugin.display_path.to_string_lossy().to_string());
@@ -592,7 +681,7 @@ impl ConfigUi {
         self.detail_tab = detail_tab;
         self.plugin_log_filter = log_filter;
         if let Some(request) = request {
-            let _ = self.requests.send(request);
+            self.send(request);
         }
         if let Some(path) = remove {
             self.confirm_remove = Some(path);
@@ -830,7 +919,7 @@ impl ConfigUi {
             }
         }
         if let Some(config) = save {
-            let _ = self.requests.send(ControlRequest::SaveConfig { config });
+            self.send(ControlRequest::SaveConfig { config });
         }
         if let Some(path) = open {
             if let Err(e) = crate::platform::open_url(&path.to_string_lossy()) {
@@ -848,6 +937,7 @@ impl ConfigUi {
         if self.history.is_none() {
             if let Some((path, start)) = &snapshot_path {
                 self.history = Some(read_history(path, *start));
+                self.history_generation = self.history_generation.wrapping_add(1);
             }
         }
         let mut filter = std::mem::take(&mut self.global_log_filter);
@@ -891,21 +981,31 @@ impl ConfigUi {
             Some(Ok(view)) if view.truncated => {
                 ui.colored_label(
                     egui::Color32::from_rgb(200, 120, 0),
-                    "earlier runs truncated: showing the last 8 MiB",
+                    "earlier runs truncated: showing the most recent lines",
                 );
             }
             _ => {}
         }
         ui.separator();
 
-        let history_lines: Vec<&str> = match &history {
-            Some(Ok(view)) => view
-                .text
-                .lines()
-                .filter(|line| matches_filter(&filter, line))
-                .collect(),
-            _ => Vec::new(),
+        let history_line_count = match &history {
+            Some(Ok(view)) => view.lines,
+            _ => 0,
         };
+        let key = (filter.clone(), history_line_count, self.history_generation);
+        if key != self.history_filter_key {
+            self.history_filtered = match &history {
+                Some(Ok(view)) => view
+                    .text
+                    .lines()
+                    .filter(|line| matches_filter(&filter, line))
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.history_filter_key = key;
+        }
+        let history_lines = &self.history_filtered;
         let height = ui.available_height().max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("logs")
@@ -913,8 +1013,8 @@ impl ConfigUi {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for line in &history_lines {
-                    ui.monospace(*line);
+                for line in history_lines {
+                    ui.monospace(line);
                 }
                 // This run's records follow the earlier runs, oldest first.
                 let mut shown = 0usize;
@@ -941,6 +1041,7 @@ impl ConfigUi {
         if reload {
             if let Some((path, start)) = &snapshot_path {
                 self.history = Some(read_history(path, *start));
+                self.history_generation = self.history_generation.wrapping_add(1);
             }
         }
         if let Some(path) = open {
@@ -973,7 +1074,7 @@ impl ConfigUi {
                 });
             });
         if confirm {
-            let _ = self.requests.send(ControlRequest::RemovePlugin { path });
+            self.send(ControlRequest::RemovePlugin { path });
             self.confirm_remove = None;
             self.selection = None;
         } else if close {
@@ -1021,7 +1122,7 @@ fn status_view(ui: &mut egui::Ui, plugin: &PluginSnapshot) {
             ui.label(
                 plugin
                     .interval_secs
-                    .map(|secs| format_duration(secs as i64))
+                    .map(format_interval)
                     .unwrap_or_else(|| "none (filename has no interval)".to_string()),
             );
             ui.end_row();
@@ -1245,13 +1346,29 @@ fn metadata_title(plugin: &PluginSnapshot) -> String {
 }
 
 fn scrollable_text(ui: &mut egui::Ui, salt: &str, text: &str) {
+    let text = clipped_text(text, TEXT_VIEW_BYTES);
     egui::ScrollArea::vertical()
         .id_salt(salt)
         .max_height(160.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.monospace(text);
+            ui.monospace(text.as_ref());
         });
+}
+
+/// Cut `text` to `bytes` on a char boundary, marking the cut.
+fn clipped_text(text: &str, bytes: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= bytes {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut end = bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}\n\u{2026} (output truncated to {bytes} bytes)",
+        &text[..end]
+    ))
 }
 
 fn output_tree(output: &Output) -> String {
@@ -1306,6 +1423,16 @@ fn format_log_entry(entry: &LogEntry) -> String {
 fn matches_filter(filter: &str, line: &str) -> bool {
     let filter = filter.trim();
     filter.is_empty() || line.to_lowercase().contains(&filter.to_lowercase())
+}
+
+/// Interval text: the grammar accepts milliseconds, so a 500 ms plugin must not
+/// read as `0s`.
+fn format_interval(seconds: f64) -> String {
+    if seconds < 1.0 {
+        format!("{}ms", (seconds * 1000.0).round().max(1.0) as i64)
+    } else {
+        format_duration(seconds.round() as i64)
+    }
 }
 
 fn format_duration(seconds: i64) -> String {
@@ -1378,11 +1505,12 @@ fn read_history(path: &Path, start: u64) -> Result<History, String> {
             text.clear();
         }
     }
+    let (text, trimmed) = tail_lines(&text, HISTORY_VIEW_LINES);
     let lines = text.lines().count();
     Ok(History {
         text,
         lines,
-        truncated,
+        truncated: truncated || trimmed,
     })
 }
 
@@ -1438,6 +1566,14 @@ mod tests {
     }
 
     #[test]
+    fn sub_second_intervals_are_milliseconds() {
+        assert_eq!(format_interval(0.5), "500ms");
+        assert_eq!(format_interval(0.001), "1ms");
+        assert_eq!(format_interval(1.0), "1s");
+        assert_eq!(format_interval(90.0), "1m30s");
+    }
+
+    #[test]
     fn durations_are_human_readable() {
         assert_eq!(format_duration(5), "5s");
         assert_eq!(format_duration(60), "1m");
@@ -1457,13 +1593,51 @@ mod tests {
     }
 
     #[test]
-    fn forms_roundtrip_a_config() {
-        let config = Config::default();
-        let form = Form::from_config(&config);
-        let parsed = form.to_config().unwrap();
-        assert_eq!(parsed.terminal, config.terminal);
+    fn forms_roundtrip_every_field() {
+        let config = Config {
+            plugin_dirs: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            timeout_secs: 7,
+            auto_chmod: false,
+            log_level: "debug".into(),
+            tray_scale: 1.5,
+            always_show_app_tray: true,
+            shell: "/bin/zsh".into(),
+            windows_bash: "bash.exe".into(),
+            terminal: "kitty -e {script}".into(),
+            terminal_defaulted: false,
+            overrides: vec![
+                Override {
+                    path: "**/a.sh".into(),
+                    enabled: Some(false),
+                },
+                Override {
+                    path: "**/b.sh".into(),
+                    enabled: None,
+                },
+            ],
+        };
+        let parsed = Form::from_config(&config).to_config().unwrap();
         assert_eq!(parsed.plugin_dirs, config.plugin_dirs);
         assert_eq!(parsed.timeout_secs, config.timeout_secs);
+        assert_eq!(parsed.auto_chmod, config.auto_chmod);
+        assert_eq!(parsed.log_level, config.log_level);
+        assert_eq!(parsed.tray_scale, config.tray_scale);
+        assert_eq!(parsed.always_show_app_tray, config.always_show_app_tray);
+        assert_eq!(parsed.shell, config.shell);
+        assert_eq!(parsed.windows_bash, config.windows_bash);
+        assert_eq!(parsed.terminal, config.terminal);
+        let round_trip: Vec<_> = parsed
+            .overrides
+            .iter()
+            .map(|over| (over.path.clone(), over.enabled))
+            .collect();
+        assert_eq!(
+            round_trip,
+            vec![
+                ("**/a.sh".to_string(), Some(false)),
+                ("**/b.sh".to_string(), None),
+            ]
+        );
     }
 
     #[test]

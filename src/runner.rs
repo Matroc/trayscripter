@@ -103,6 +103,14 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         if command.get_envs().any(|(k, _)| k == key.as_str()) {
             continue;
         }
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            crate::logging::plugin_log(
+                &req.plugin.id,
+                log::Level::Warn,
+                format_args!("ignoring unusable variable name {key:?}"),
+            );
+            continue;
+        }
         command.env(key, value);
     }
 
@@ -507,7 +515,11 @@ fn windows_command(req: &RunRequest) -> Result<Command, String> {
 
 #[cfg(windows)]
 fn first_line(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    let mut buffer = [0u8; 4096];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = file.read(&mut buffer).ok()?;
+    let text = String::from_utf8_lossy(&buffer[..read]);
     text.lines().next().map(str::to_string)
 }
 

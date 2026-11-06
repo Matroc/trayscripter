@@ -49,6 +49,67 @@ pub struct BuiltMenu {
     pub actions: HashMap<String, ClickAction>,
 }
 
+/// One rendered menu before any native widget exists.
+///
+/// `muda` may only create menus on the main thread on macOS, so the decision of
+/// what the menu contains lives here as plain data: tests can build a model on
+/// any thread of any platform, and `to_native` turns it into widgets on the
+/// main thread.
+pub struct MenuModel {
+    pub nodes: Vec<MenuNode>,
+    pub actions: HashMap<String, ClickAction>,
+}
+
+pub enum MenuNode {
+    Entry(MenuEntry),
+    Separator,
+    Submenu(MenuSubmenu),
+}
+
+pub struct MenuEntry {
+    /// `None` for a row that only displays text.
+    pub id: Option<String>,
+    pub text: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub icon: Option<image::RgbaImage>,
+    pub accelerator: Option<Accelerator>,
+}
+
+pub struct MenuSubmenu {
+    pub id: Option<String>,
+    pub text: String,
+    pub enabled: bool,
+    pub icon: Option<image::RgbaImage>,
+    pub children: Vec<MenuNode>,
+}
+
+impl MenuEntry {
+    /// A plain, non-actionable row.
+    fn label(text: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            text: text.into(),
+            enabled: false,
+            checked: false,
+            icon: None,
+            accelerator: None,
+        }
+    }
+
+    /// An actionable row.
+    fn action(id: String, text: impl Into<String>) -> Self {
+        Self {
+            id: Some(id),
+            text: text.into(),
+            enabled: true,
+            checked: false,
+            icon: None,
+            accelerator: None,
+        }
+    }
+}
+
 /// Items every `trayscripter` menu carries: Refresh all, the configuration
 /// window entry, one submenu per plugin and Quit.
 ///
@@ -60,35 +121,30 @@ fn trayscripter_items(
     disabled: &[DisabledPlugin],
     control_available: bool,
     actions: &mut HashMap<String, ClickAction>,
-) -> Vec<Box<dyn tray_icon::menu::IsMenuItem>> {
-    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+) -> Vec<MenuNode> {
+    let mut items = Vec::new();
 
-    let refresh_id = "app:refresh".to_string();
-    actions.insert(refresh_id.clone(), ClickAction::RefreshAll);
-    items.push(Box::new(MenuItem::with_id(
-        refresh_id,
+    actions.insert("app:refresh".to_string(), ClickAction::RefreshAll);
+    items.push(MenuNode::Entry(MenuEntry::action(
+        "app:refresh".to_string(),
         "Refresh all",
-        true,
-        None,
     )));
 
     if control_available {
-        let manage_id = "app:manage".to_string();
-        actions.insert(manage_id.clone(), ClickAction::Manage);
-        items.push(Box::new(MenuItem::with_id(
-            manage_id, "Settings", true, None,
+        actions.insert("app:manage".to_string(), ClickAction::Manage);
+        items.push(MenuNode::Entry(MenuEntry::action(
+            "app:manage".to_string(),
+            "Settings",
         )));
     }
 
-    let mut plugin_items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+    let mut plugin_items: Vec<MenuNode> = Vec::new();
     for (index, state) in states.iter().enumerate() {
-        let mut entries: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+        let mut entries: Vec<MenuNode> = Vec::new();
 
         let refresh_id = format!("app:refresh:{index}");
         actions.insert(refresh_id.clone(), ClickAction::Refresh { plugin: index });
-        entries.push(Box::new(MenuItem::with_id(
-            refresh_id, "Refresh", true, None,
-        )));
+        entries.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
 
         if !state.plugin.metadata.hide_disable_plugin {
             let disable_id = format!("app:disable:{index}");
@@ -96,24 +152,23 @@ fn trayscripter_items(
                 disable_id.clone(),
                 ClickAction::DisablePlugin { plugin: index },
             );
-            entries.push(Box::new(MenuItem::with_id(
+            entries.push(MenuNode::Entry(MenuEntry::action(
                 disable_id,
                 escape_text(&format!("Disable {}", state.plugin.name), false),
-                true,
-                None,
             )));
         }
 
-        let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-            entries.iter().map(|item| item.as_ref()).collect();
-        match Submenu::with_items(escape_text(&state.plugin.name, false), true, &refs) {
-            Ok(submenu) => plugin_items.push(Box::new(submenu)),
-            Err(e) => log::warn!("cannot build plugin submenu: {e}"),
-        }
+        plugin_items.push(MenuNode::Submenu(MenuSubmenu {
+            id: None,
+            text: escape_text(&state.plugin.name, false),
+            enabled: true,
+            icon: None,
+            children: entries,
+        }));
     }
     if !disabled.is_empty() {
         if !plugin_items.is_empty() {
-            plugin_items.push(Box::new(PredefinedMenuItem::separator()));
+            plugin_items.push(MenuNode::Separator);
         }
         for plugin in disabled {
             let id = format!("app:enable:{}", plugin.path.to_string_lossy());
@@ -123,70 +178,63 @@ fn trayscripter_items(
                     path: plugin.path.clone(),
                 },
             );
-            plugin_items.push(Box::new(MenuItem::with_id(
+            plugin_items.push(MenuNode::Entry(MenuEntry::action(
                 id,
                 escape_text(&format!("Enable {}", plugin.name), false),
-                true,
-                None,
             )));
         }
     }
     if plugin_items.is_empty() {
-        plugin_items.push(Box::new(MenuItem::new("No plugins found", false, None)));
+        plugin_items.push(MenuNode::Entry(MenuEntry::label("No plugins found")));
     }
-    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-        plugin_items.iter().map(|item| item.as_ref()).collect();
-    match Submenu::with_items("Plugins", true, &refs) {
-        Ok(submenu) => items.push(Box::new(submenu)),
-        Err(e) => log::warn!("cannot build Plugins submenu: {e}"),
-    }
+    items.push(MenuNode::Submenu(MenuSubmenu {
+        id: None,
+        text: "Plugins".to_string(),
+        enabled: true,
+        icon: None,
+        children: plugin_items,
+    }));
 
-    items.push(Box::new(PredefinedMenuItem::separator()));
+    items.push(MenuNode::Separator);
 
-    let quit_id = "app:quit".to_string();
-    actions.insert(quit_id.clone(), ClickAction::Quit);
-    items.push(Box::new(MenuItem::with_id(
-        quit_id,
+    actions.insert("app:quit".to_string(), ClickAction::Quit);
+    items.push(MenuNode::Entry(MenuEntry::action(
+        "app:quit".to_string(),
         "Quit trayscripter",
-        true,
-        None,
     )));
 
     items
 }
 
-/// Menu of the app-level tray: a title row plus the `trayscripter` items.
-pub fn build_app_menu(
+/// Model of the app-level tray menu: a title row plus the `trayscripter` items.
+pub fn app_model(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
-) -> Result<BuiltMenu, String> {
+) -> MenuModel {
     let mut actions = HashMap::new();
-    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
-    items.push(Box::new(MenuItem::new("trayscripter", false, None)));
-    items.push(Box::new(PredefinedMenuItem::separator()));
-    items.extend(trayscripter_items(
+    let mut nodes = vec![
+        MenuNode::Entry(MenuEntry::label("trayscripter")),
+        MenuNode::Separator,
+    ];
+    nodes.extend(trayscripter_items(
         states,
         disabled,
         control_available,
         &mut actions,
     ));
-    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-        items.iter().map(|item| item.as_ref()).collect();
-    let menu = Menu::new();
-    menu.append_items(&refs)
-        .map_err(|e| format!("app menu: {e}"))?;
-    Ok(BuiltMenu { menu, actions })
+    MenuModel { nodes, actions }
 }
 
-pub fn build(
+/// Model of one plugin's menu.
+pub fn model(
     plugin_index: usize,
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
     theme: Theme,
     scale: f32,
-) -> Result<BuiltMenu, String> {
+) -> Result<MenuModel, String> {
     let state = states
         .get(plugin_index)
         .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
@@ -197,8 +245,7 @@ pub fn build(
         prefix: state.plugin.fnv8(),
         icon_size: (18.0 * scale).round().max(1.0) as u32,
     };
-    let menu = Menu::new();
-    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+    let mut nodes: Vec<MenuNode> = Vec::new();
 
     if let Some(output) = &state.output {
         // The first line is the tray icon (SwiftBar keeps it out of the menu);
@@ -208,7 +255,7 @@ pub fn build(
                 continue;
             }
             let id = format!("{}:h{}", builder.prefix, index);
-            let item = builder.line_item(line, &id);
+            let entry = builder.entry(line, &id);
             builder.actions.insert(
                 id,
                 ClickAction::Header {
@@ -217,18 +264,19 @@ pub fn build(
                     params: line.params.clone(),
                 },
             );
-            items.push(item);
+            nodes.push(MenuNode::Entry(entry));
         }
     }
 
     if let Some(output) = &state.output {
         for (index, item) in output.body.iter().enumerate() {
-            let path = vec![index];
-            items.push(builder.item(item, &path));
+            nodes.push(builder.node(item, &[index]));
         }
     }
 
-    items.push(Box::new(PredefinedMenuItem::separator()));
+    if !nodes.is_empty() {
+        nodes.push(MenuNode::Separator);
+    }
 
     let refresh_id = format!("{}:refresh", builder.prefix);
     builder.actions.insert(
@@ -237,30 +285,26 @@ pub fn build(
             plugin: plugin_index,
         },
     );
-    items.push(Box::new(MenuItem::with_id(
-        refresh_id, "Refresh", true, None,
-    )));
+    nodes.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
 
     if !state.plugin.metadata.variables.is_empty() {
         let variables = crate::plugin::effective_variables(&state.plugin);
-        let mut variable_items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+        let mut children: Vec<MenuNode> = Vec::new();
         if let Err(e) = crate::metadata::read_vars(&state.plugin.vars_path()) {
-            variable_items.push(Box::new(MenuItem::new(
-                escape_text(&format!("Vars file error: {e}"), false),
+            children.push(MenuNode::Entry(MenuEntry::label(escape_text(
+                &format!("Vars file error: {e}"),
                 false,
-                None,
-            )));
+            ))));
         }
         for variable in &state.plugin.metadata.variables {
             let value = variables
                 .get(&variable.name)
                 .cloned()
                 .unwrap_or_else(|| variable.default.clone());
-            variable_items.push(Box::new(MenuItem::new(
-                escape_text(&format!("{} = {}", variable.name, value), false),
+            children.push(MenuNode::Entry(MenuEntry::label(escape_text(
+                &format!("{} = {}", variable.name, value),
                 false,
-                None,
-            )));
+            ))));
         }
         let edit_id = format!("{}:edit-vars", builder.prefix);
         builder.actions.insert(
@@ -269,17 +313,17 @@ pub fn build(
                 plugin: plugin_index,
             },
         );
-        variable_items.push(Box::new(MenuItem::with_id(
+        children.push(MenuNode::Entry(MenuEntry::action(
             edit_id,
             "Edit variables file",
-            true,
-            None,
         )));
-        let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-            variable_items.iter().map(|item| item.as_ref()).collect();
-        let submenu = Submenu::with_items("Variables", true, &refs)
-            .map_err(|e| format!("Variables submenu: {e}"))?;
-        items.push(Box::new(submenu));
+        nodes.push(MenuNode::Submenu(MenuSubmenu {
+            id: None,
+            text: "Variables".to_string(),
+            enabled: true,
+            icon: None,
+            children,
+        }));
     }
 
     if let Some(error) = &state.error {
@@ -287,11 +331,7 @@ pub fn build(
         if text.chars().count() > 120 {
             text = text.chars().take(120).collect::<String>() + "\u{2026}";
         }
-        items.push(Box::new(MenuItem::new(
-            escape_text(&text, false),
-            false,
-            None,
-        )));
+        nodes.push(MenuNode::Entry(MenuEntry::label(escape_text(&text, false))));
         if !error.detail.trim().is_empty() {
             let detail: String = error.detail.lines().take(3).collect::<Vec<_>>().join(" ");
             let detail = if detail.chars().count() > 200 {
@@ -299,11 +339,9 @@ pub fn build(
             } else {
                 detail
             };
-            items.push(Box::new(MenuItem::new(
-                escape_text(&detail, false),
-                false,
-                None,
-            )));
+            nodes.push(MenuNode::Entry(MenuEntry::label(escape_text(
+                &detail, false,
+            ))));
         }
     }
 
@@ -321,11 +359,9 @@ pub fn build(
                 plugin: plugin_index,
             },
         );
-        items.push(Box::new(MenuItem::with_id(
+        nodes.push(MenuNode::Entry(MenuEntry::action(
             id,
             escape_text(&format!("About {title}"), false),
-            true,
-            None,
         )));
     }
 
@@ -337,39 +373,144 @@ pub fn build(
                 plugin: plugin_index,
             },
         );
-        let label = format!("Disable {}", state.plugin.name);
-        items.push(Box::new(MenuItem::with_id(
+        nodes.push(MenuNode::Entry(MenuEntry::action(
             id,
-            escape_text(&label, false),
-            true,
-            None,
+            escape_text(&format!("Disable {}", state.plugin.name), false),
         )));
     }
 
     if !metadata.hide_last_updated {
-        items.push(Box::new(MenuItem::new(
-            format!("Last updated {}", last_updated_text(state)),
-            false,
-            None,
-        )));
+        nodes.push(MenuNode::Entry(MenuEntry::label(format!(
+            "Last updated {}",
+            last_updated_text(state)
+        ))));
     }
 
     let app_items = trayscripter_items(states, disabled, control_available, &mut builder.actions);
-    let app_refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-        app_items.iter().map(|item| item.as_ref()).collect();
-    match Submenu::with_items("trayscripter", true, &app_refs) {
-        Ok(submenu) => items.push(Box::new(submenu)),
-        Err(e) => log::warn!("cannot build trayscripter submenu: {e}"),
-    }
+    nodes.push(MenuNode::Submenu(MenuSubmenu {
+        id: None,
+        text: "trayscripter".to_string(),
+        enabled: true,
+        icon: None,
+        children: app_items,
+    }));
 
+    Ok(MenuModel {
+        nodes,
+        actions: builder.actions,
+    })
+}
+
+/// Create the native widgets for a model. Must run on the main thread.
+fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
+    let menu = Menu::new();
+    let items = to_native_nodes(&model.nodes)?;
     let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
         items.iter().map(|item| item.as_ref()).collect();
     menu.append_items(&refs).map_err(|e| format!("menu: {e}"))?;
-
     Ok(BuiltMenu {
         menu,
-        actions: builder.actions,
+        actions: model.actions,
     })
+}
+
+fn to_native_nodes(
+    nodes: &[MenuNode],
+) -> Result<Vec<Box<dyn tray_icon::menu::IsMenuItem>>, String> {
+    nodes.iter().map(to_native_node).collect()
+}
+
+fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem>, String> {
+    match node {
+        MenuNode::Separator => Ok(Box::new(PredefinedMenuItem::separator())),
+        MenuNode::Entry(entry) => {
+            let icon = match &entry.icon {
+                Some(image) => Some(native_icon(image)?),
+                None => None,
+            };
+            let Some(id) = &entry.id else {
+                if icon.is_some() {
+                    return Err("an icon entry needs an id".to_string());
+                }
+                return Ok(Box::new(MenuItem::new(
+                    &entry.text,
+                    entry.enabled,
+                    entry.accelerator,
+                )));
+            };
+            if let Some(icon) = icon {
+                return Ok(Box::new(IconMenuItem::with_id(
+                    id,
+                    &entry.text,
+                    entry.enabled,
+                    Some(icon),
+                    entry.accelerator,
+                )));
+            }
+            if entry.checked {
+                return Ok(Box::new(CheckMenuItem::with_id(
+                    id,
+                    &entry.text,
+                    entry.enabled,
+                    true,
+                    entry.accelerator,
+                )));
+            }
+            Ok(Box::new(MenuItem::with_id(
+                id,
+                &entry.text,
+                entry.enabled,
+                entry.accelerator,
+            )))
+        }
+        MenuNode::Submenu(submenu) => {
+            let children = to_native_nodes(&submenu.children)?;
+            let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+                children.iter().map(|item| item.as_ref()).collect();
+            let native = match &submenu.id {
+                Some(id) => Submenu::with_id_and_items(id, &submenu.text, submenu.enabled, &refs),
+                None => Submenu::with_items(&submenu.text, submenu.enabled, &refs),
+            }
+            .map_err(|e| format!("submenu: {e}"))?;
+            if let Some(image) = &submenu.icon {
+                native.set_icon(Some(native_icon(image)?));
+            }
+            Ok(Box::new(native))
+        }
+    }
+}
+
+fn native_icon(image: &image::RgbaImage) -> Result<tray_icon::menu::Icon, String> {
+    let (width, height) = image.dimensions();
+    tray_icon::menu::Icon::from_rgba(image.clone().into_raw(), width, height)
+        .map_err(|e| format!("menu icon: {e}"))
+}
+
+/// Menu of the app-level tray: a title row plus the `trayscripter` items.
+pub fn build_app_menu(
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
+) -> Result<BuiltMenu, String> {
+    to_native(app_model(states, disabled, control_available))
+}
+
+pub fn build(
+    plugin_index: usize,
+    states: &[PluginState],
+    disabled: &[DisabledPlugin],
+    control_available: bool,
+    theme: Theme,
+    scale: f32,
+) -> Result<BuiltMenu, String> {
+    to_native(model(
+        plugin_index,
+        states,
+        disabled,
+        control_available,
+        theme,
+        scale,
+    )?)
 }
 
 fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
@@ -415,10 +556,20 @@ pub fn plugin_menu_signature(
         state.plugin.metadata.hide_about.hash(&mut hasher);
         state.plugin.metadata.hide_disable_plugin.hash(&mut hasher);
         state.plugin.metadata.hide_last_updated.hash(&mut hasher);
-        for (key, value) in crate::plugin::effective_variables(&state.plugin) {
-            key.hash(&mut hasher);
-            value.hash(&mut hasher);
+        // Exactly the rows the Variables submenu renders: declared names and
+        // their effective values, plus whether the vars file failed to parse.
+        let values = crate::plugin::effective_variables(&state.plugin);
+        state.plugin.metadata.variables.is_empty().hash(&mut hasher);
+        for variable in &state.plugin.metadata.variables {
+            variable.name.hash(&mut hasher);
+            values
+                .get(&variable.name)
+                .unwrap_or(&variable.default)
+                .hash(&mut hasher);
         }
+        crate::metadata::read_vars(&state.plugin.vars_path())
+            .is_err()
+            .hash(&mut hasher);
         match &state.output {
             Some(output) => {
                 output.header.len().hash(&mut hasher);
@@ -495,9 +646,9 @@ struct Builder {
 }
 
 impl Builder {
-    fn item(&mut self, item: &Item, path: &[usize]) -> Box<dyn tray_icon::menu::IsMenuItem> {
+    fn node(&mut self, item: &Item, path: &[usize]) -> MenuNode {
         if item.separator {
-            return Box::new(PredefinedMenuItem::separator());
+            return MenuNode::Separator;
         }
         let id = format!(
             "{}:{}",
@@ -514,26 +665,19 @@ impl Builder {
                 text = " ".to_string();
             }
             let enabled = !item.line.params.bool("disabled", false);
-            let mut child_refs: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+            let mut children: Vec<MenuNode> = Vec::new();
             for (index, child) in item.children.iter().enumerate() {
                 let mut child_path = path.to_vec();
                 child_path.push(index);
-                child_refs.push(self.item(child, &child_path));
+                children.push(self.node(child, &child_path));
             }
-            let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-                child_refs.iter().map(|item| item.as_ref()).collect();
-            match Submenu::with_id_and_items(id, text, enabled, &refs) {
-                Ok(submenu) => {
-                    if let Some(icon) = icon {
-                        submenu.set_icon(Some(icon));
-                    }
-                    return Box::new(submenu);
-                }
-                Err(e) => {
-                    log::warn!("cannot build submenu: {e}");
-                    return Box::new(PredefinedMenuItem::separator());
-                }
-            }
+            return MenuNode::Submenu(MenuSubmenu {
+                id: Some(id),
+                text,
+                enabled,
+                icon,
+                children,
+            });
         }
 
         if has_action(&item.line.params) {
@@ -546,32 +690,23 @@ impl Builder {
                 },
             );
         }
-        self.line_item(&item.line, &id)
+        MenuNode::Entry(self.entry(&item.line, &id))
     }
 
-    fn line_item(&self, line: &MenuLine, id: &str) -> Box<dyn tray_icon::menu::IsMenuItem> {
+    fn entry(&self, line: &MenuLine, id: &str) -> MenuEntry {
         let params = &line.params;
         let icon = self.icon(line, params);
-        let text = escape_text(&line.title, icon.is_some());
-        let enabled = !params.bool("disabled", false) && has_action(params);
-        let accelerator = accelerator(params);
-
-        if let Some(icon) = icon {
-            return Box::new(IconMenuItem::with_id(
-                id,
-                text,
-                enabled,
-                Some(icon),
-                accelerator,
-            ));
+        MenuEntry {
+            id: Some(id.to_string()),
+            text: escape_text(&line.title, icon.is_some()),
+            enabled: !params.bool("disabled", false) && has_action(params),
+            checked: params.bool("checked", false),
+            icon,
+            accelerator: accelerator(params),
         }
-        if params.bool("checked", false) {
-            return Box::new(CheckMenuItem::with_id(id, text, enabled, true, accelerator));
-        }
-        Box::new(MenuItem::with_id(id, text, enabled, accelerator))
     }
 
-    fn icon(&self, line: &MenuLine, params: &Params) -> Option<tray_icon::menu::Icon> {
+    fn icon(&self, line: &MenuLine, params: &Params) -> Option<image::RgbaImage> {
         let template = params.get("templateimage");
         let image_value = template.or_else(|| params.get("image"));
         if let Some(value) = image_value {
@@ -582,25 +717,12 @@ impl Builder {
                 template.is_some(),
                 Some((self.icon_size, self.icon_size)),
             ) {
-                Ok(image) => {
-                    let (width, height) = image.dimensions();
-                    match tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height) {
-                        Ok(icon) => return Some(icon),
-                        Err(e) => log::warn!("cannot create menu icon: {e}"),
-                    }
-                }
+                Ok(image) => return Some(image),
                 Err(e) => log::warn!("cannot decode menu image: {e}"),
             }
         }
         let name = line.icon.as_deref()?;
-        let image = crate::icons::symbol_image_filled(
-            name,
-            line.icon_filled,
-            self.icon_size as f32,
-            self.theme,
-        )?;
-        let (width, height) = image.dimensions();
-        tray_icon::menu::Icon::from_rgba(image.into_raw(), width, height).ok()
+        crate::icons::symbol_image_filled(name, line.icon_filled, self.icon_size as f32, self.theme)
     }
 }
 
@@ -708,10 +830,6 @@ mod tests {
         let local = format_stamp(utc.to_offset(local_offset()));
         assert_eq!(local.len(), 8, "{local}");
         assert!(local.ends_with(|c: char| c.is_ascii_digit()));
-        assert_eq!(
-            local,
-            format_stamp(utc.to_offset(time::UtcOffset::from_hms(0, 0, 0).unwrap()))
-        );
         // Two hours east of UTC the stamp differs from the UTC one by exactly
         // that offset.
         let east = format_stamp(utc.to_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap()));

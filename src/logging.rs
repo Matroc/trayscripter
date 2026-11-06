@@ -48,12 +48,22 @@ impl LogFile {
         if let Some(parent) = path.parent() {
             crate::fsutil::create_private_dir(parent)?;
         }
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::other(format!(
+                    "{} is a symlink; refusing to append through it",
+                    path.display()
+                )));
+            }
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(path)?;
         #[cfg(unix)]
@@ -131,7 +141,7 @@ impl log::Log for AppLogger {
         let time = timestamp();
         let level = record.level().to_string();
         let target = record.target();
-        let message = record.args().to_string();
+        let message = sanitise(&record.args().to_string());
         let line = format!("{time} {level} {target} {message}\n");
         if let Ok(mut sink) = self.sink.lock() {
             let failure = match &mut sink.file {
@@ -202,6 +212,29 @@ fn spawn_stderr_writer() -> Option<SyncSender<String>> {
         .map(|_| sender)
 }
 
+/// Largest message kept per log line. Action output is logged verbatim and can
+/// be a megabyte; the ring and the file must not carry that.
+const MAX_LOG_MESSAGE: usize = 8 * 1024;
+
+/// Keep one record on one line and bounded. Plugin output reaches the log, so a
+/// newline or an escape sequence in it must not be able to forge log lines.
+fn sanitise(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().min(MAX_LOG_MESSAGE));
+    let mut chars = message.chars();
+    for _ in 0..MAX_LOG_MESSAGE {
+        let Some(c) = chars.next() else { return out };
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push('\t'),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out.push('\u{2026}');
+    out
+}
+
 fn timestamp() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -258,6 +291,11 @@ pub fn init(level: &str) {
     };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(parsed.to_level_filter());
+        // The directory was created before any logger existed, so its privacy
+        // is reported now.
+        if let Some(parent) = path.parent() {
+            crate::fsutil::warn_if_not_private(parent);
+        }
     }
 }
 
@@ -418,6 +456,17 @@ mod tests {
         assert!(sink.stderr_dropped, "overflow must be reported");
         drop(sink);
         log::set_max_level(previous);
+    }
+
+    #[test]
+    fn log_messages_stay_on_one_bounded_line() {
+        assert_eq!(sanitise("one\ntwo"), "one\\ntwo");
+        assert_eq!(sanitise("cr\rhere"), "cr\\rhere");
+        assert_eq!(sanitise("esc\u{1b}[31m"), "esc\u{FFFD}[31m");
+        let long = "x".repeat(MAX_LOG_MESSAGE + 100);
+        let bounded = sanitise(&long);
+        assert_eq!(bounded.chars().count(), MAX_LOG_MESSAGE + 1);
+        assert!(bounded.ends_with('\u{2026}'));
     }
 
     #[test]

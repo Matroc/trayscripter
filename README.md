@@ -45,7 +45,7 @@ Tagged builds are produced by `.github/workflows/release.yml` for Linux x86_64, 
 | macOS | `~/Library/Application Support/trayscripter/Plugins` |
 | Windows | `%LOCALAPPDATA%\trayscripter\Plugins` |
 
-The default folder is created on first start. Point the app elsewhere with `plugin_dirs` in the config file, `--plugin-dir` on the command line, or the configuration window; missing configured directories are created at startup. The macOS SwiftBar folder can be selected the same way.
+The default folder is created on first start. Point the app elsewhere with `plugin_dirs` in the config file, `--plugin-dir` on the command line, or the configuration window; missing configured directories are created at startup. A command-line directory applies to that run only and is never written back to the config file. The macOS SwiftBar folder can be selected the same way.
 
 The first configured directory is the managed directory: plugins added from the window are copied into it under the name you picked, so the refresh interval in the file name survives (this also holds when the plugin is a symlink into a dotfiles repository). A plugin is disabled by renaming it to `<name>.disabled`, which removes it from the tray and lists it under `Disabled` in the window; enabling restores the name. Removing a plugin deletes the file or bundle after confirmation.
 
@@ -70,7 +70,7 @@ overrides = [
 
 `always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
 
-Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh`, `Disable {name}` and `Last updated <age>`, and lists `Enable {name}` for each disabled plugin.
+Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh` and `Disable {name}`, and lists `Enable {name}` for each disabled plugin.
 
 Plugins can also tune how their menu is refreshed, with a metadata tag using any of the `xbar.`, `swiftbar.` or `trayscripter.` prefixes:
 

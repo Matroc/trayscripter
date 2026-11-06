@@ -25,16 +25,48 @@ fn log_path_is_under_a_platform_root() {
     );
 }
 
+/// Where the child process must put its log file, given the redirected HOME and
+/// XDG/LOCALAPPDATA directories, per the platform rules.
+fn expected_log(dir: &std::path::Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dir.join("Library")
+            .join("Logs")
+            .join("trayscripter")
+            .join("trayscripter.log")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dir.join("state")
+            .join("trayscripter")
+            .join("trayscripter.log")
+    }
+    #[cfg(windows)]
+    {
+        dir.join("data")
+            .join("trayscripter")
+            .join("logs")
+            .join("trayscripter.log")
+    }
+}
+
 #[test]
 fn startup_creates_a_private_log_file() {
     let dir = common::temp_dir("logging-startup");
     let state = dir.join("state");
     let config = dir.join("config.toml");
     common::write_raw(&config, "");
-    let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join("plugins")
-        .join("full.1m.sh");
+    // Copy the fixture: `--dump` applies `auto_chmod`, which would change a
+    // tracked file's mode.
+    let plugin = dir.join("full.1m.sh");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join("plugins")
+            .join("full.1m.sh"),
+        &plugin,
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_trayscripter"))
         .arg("--config")
         .arg(&config)
@@ -43,8 +75,10 @@ fn startup_creates_a_private_log_file() {
         .env("HOME", &dir)
         .env("XDG_CONFIG_HOME", &dir)
         .env("XDG_STATE_HOME", &state)
-        .env("XDG_DATA_HOME", &dir)
-        .env("XDG_CACHE_HOME", &dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("APPDATA", dir.join("data"))
+        .env("LOCALAPPDATA", dir.join("data"))
         .output()
         .unwrap();
     assert!(
@@ -52,7 +86,7 @@ fn startup_creates_a_private_log_file() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let log = state.join("trayscripter").join("trayscripter.log");
+    let log = expected_log(&dir);
     assert!(log.is_file(), "expected the log file at {}", log.display());
     #[cfg(unix)]
     {

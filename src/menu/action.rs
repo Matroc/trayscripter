@@ -117,7 +117,9 @@ pub fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn Fn
 }
 
 /// Environment for an action: the plugin environment, then the variable
-/// values for keys the environment does not already define.
+/// values for keys the environment does not already define. Names that are not
+/// portable identifiers are dropped, so a variable declaration cannot inject a
+/// command into the generated action script.
 fn action_environment(context: &ActionContext) -> BTreeMap<String, String> {
     let mut environment = crate::runner::build_env(
         context.plugin,
@@ -127,6 +129,17 @@ fn action_environment(context: &ActionContext) -> BTreeMap<String, String> {
     for (key, value) in crate::runner::build_variables(context.plugin) {
         environment.entry(key).or_insert(value);
     }
+    environment.retain(|key, _| {
+        let valid = crate::terminal::valid_env_name(key);
+        if !valid {
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("not exporting {key:?}: not a valid environment name"),
+            );
+        }
+        valid
+    });
     environment
 }
 

@@ -11,7 +11,7 @@ trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their
 | Milestone | Scope | State |
 |---|---|---|
 | M1 — native tray app | Discovery, parser, metadata, variables, runner, scheduler, tray, native menus, actions, packaging, process documents | accepted |
-| M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | awaiting review |
+| M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | awaiting acceptance |
 | Later milestones | Not defined or scheduled | — |
 
 Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. M1 moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside M1 are `planned (unscheduled)` and carry no milestone.
@@ -66,6 +66,8 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 - Problems are never ignored or suppressed. They are reproduced, explained, fixed at the root, guarded where practical, and recorded in `PROBLEMS.md`. Fixed entries are removed after the implementer and a second reviewer (adversarial reviewer or user) acknowledge them; `PROBLEMS.md` is empty at milestone completion.
 - The AI may write code, tests, documentation and reviews and run local builds/tests. It must not commit, push, publish, deploy or contact anyone; those actions go through the user.
 
+Snapshots are bounded: stdout/stderr to 32 KiB per stream, every rendered string and log message to 1 024 characters, every collection to 2 000 entries and inline symbols to 4 096 across the whole payload, so the size does not depend on what a plugin printed. Responses have their own 64 MiB read limit, separate from the 4 MiB request limit, and a response that would still exceed it is replaced by a plain error rather than sent truncated.
+
 ## 5. System overview and data flow
 
 ```
@@ -108,7 +110,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `icons.rs` | Phosphor map, alias table, glyph rasterisation, image decoding. |
 | `tray/mod.rs` | `TrayIcon` lifecycle, cycling, tooltip, visibility. |
 | `tray/render.rs` | Header line to RGBA tray icon. |
-| `menu/mod.rs` | Native menu construction and id mapping. |
+| `menu/mod.rs` | Menu model (pure data) and its native conversion, plus id mapping. |
 | `menu/action.rs` | Action pipeline. |
 | `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
 | `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
@@ -117,7 +119,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `ui.rs` | Native egui configuration window. |
 | `platform/mod.rs` | `cfg` dispatch for OS-specific operations. |
 | `platform/unix.rs` | `xdg-open`, OS version, terminal default. |
-| `platform/macos.rs` | URL opening, activation policy, OS version, terminal default. |
+| `platform/macos.rs` | URL opening, OS version, terminal default. |
 | `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
 | `build.rs` | Build-time Phosphor CSS to name/codepoint table. |
 | `testdata/plugins/` | Fixtures used by tests and manual verification. |
@@ -141,11 +143,13 @@ A file is a plugin when it is not a directory, does not end in `.vars.json`, and
 
 ### Plugin lifecycle
 
-`plugin_dirs` keeps its order, and the first entry is the managed plugin directory. `Config::normalize` inserts the platform default when the list is empty, so a managed directory always exists; `--plugin-dir` replaces the list and its first entry is managed.
+`plugin_dirs` keeps its order, and the first entry is the managed plugin directory. `Config::normalize` inserts the platform default when the list is empty, so a managed directory always exists; `--plugin-dir` replaces the list for the running process and its first entry is managed. A command-line override is never written back: the tray process keeps the file's value (command-line directories apply to one-shot CLI commands and to this run only), `App::file_plugin_dirs` is what the window edits and what `save_config` writes, and the override is re-applied to the running configuration afterwards.
 
 `add_plugin(path, dirs, auto_chmod)` canonicalises the selection and requires a regular file whose name does not end in `.vars.json`, `.off` or `.disabled`. A file already under a configured root is returned unchanged. Otherwise it is copied into the first configured directory (created owner-only) as `plugin already exists: <target>` when the name is taken, and made executable on Unix when `auto_chmod` is set. `remove_plugin` deletes a file or a bundle directory and refuses any path outside the configured roots. `disable_plugin` renames a file or bundle to `<name>.disabled` and `enable_plugin` strips exactly one `.disabled` suffix; both refuse paths outside the roots and existing targets. `discover_disabled` walks the same roots with the same hidden-file and `.swiftbarignore` rules, collecting `.disabled` entries without descending into them; the reported name is the file name without the suffix, up to the first dot.
 
-`state.json` is no longer maintained. At startup, `migrate_legacy_disabled` reads `<data>/trayscripter/state.json` once, renames each listed plugin that still exists to its `.disabled` name, logs failures, and removes the file.
+`state.json` is no longer maintained. On the first start, `migrate_legacy_disabled` reads `<data>/trayscripter/state.json`, renames each listed plugin that still exists to its `.disabled` name, logs failures, removes the file and writes a `state-migrated` marker beside it. The marker is what makes the migration one-shot: a file re-created later is ignored, so no process can drive renames after the first start.
+
+Inputs are bounded: a plugin file is read up to 256 KiB for its metadata tags (the rest is never needed), `vars.json` and the legacy state file up to 1 MiB, `.swiftbarignore` up to 64 KiB, and the Windows shebang reader up to 4 KiB. `vars.json` must be a regular file, so a FIFO or device cannot block or exhaust a read. A plugin directory is not a place to keep large assets.
 
 An interval is parsed from every dot-separated component after the first of the file or bundle name. Components matching `^(\d+)(ms|s|m|h|d)$` are parsed to a duration, and the minimum is kept. No matching component means no scheduled run: the plugin runs once at startup and afterwards only on manual refresh. Plugins are sorted by `(name.to_lowercase(), id)`.
 
@@ -216,7 +220,7 @@ Bundles additionally receive `PACKAGE_DIR`, `PACKAGE_LIB_DIR`, `PACKAGE_BIN_DIR`
 
 Metadata variable defaults and vars-file values are applied without overwriting the computed variables above.
 
-Data lives in the application data root: `dirs::data_dir()` on Unix/macOS and `dirs::data_local_dir()` on Windows, under `trayscripter/plugin-data/{fnv8}`. Cache lives in `dirs::cache_dir()/trayscripter/plugin-cache/{fnv8}`. Both directories are created before each run with owner-only permissions. On macOS these are under `~/Library/Application Support` and `~/Library/Caches`; on Windows both are under `%LOCALAPPDATA%`.
+Data lives in the application data root: `dirs::data_dir()` on Unix/macOS and `dirs::data_local_dir()` on Windows, under `trayscripter/plugin-data/{fnv8}`. Cache lives in `dirs::cache_dir()/trayscripter/plugin-cache/{fnv8}`. Both directories are created before each run with owner-only permissions on Unix; on Windows they inherit the per-user profile ACL. On macOS these are under `~/Library/Application Support` and `~/Library/Caches`; on Windows both are under `%LOCALAPPDATA%`.
 
 stdout is capped at 1,048,576 bytes and stderr at 65,536 bytes; a truncated stdout buffer appends `\n…` and logs a warning. The child is spawned with a process group on Unix, its PID is stored in a shared slot keyed by the run sequence, and it is polled every 50 ms until `timeout_secs`. On timeout the process tree is killed (`kill(-pid, SIGKILL)` on Unix, `taskkill /PID <pid> /T /F` on Windows) and `timed_out` is set. Reader threads deliver capped buffers over channels; after exit the runner waits at most 500 ms per stream so a descendant holding stdout cannot block `RunDone`. Output is decoded as UTF-8 lossily.
 
@@ -269,13 +273,13 @@ Pixmap parameters:
 
 ## 12. Native menus and actions
 
-A fresh `Menu` is built on every update and installed with `TrayIcon::set_menu`.
+Menu construction is split in two. `menu::model` / `menu::app_model` decide what the menu contains and return a `MenuModel`: plain nodes with text, id, enabled/checked flags, an already-decoded icon image and accelerator, plus the id-to-action map. `to_native` turns that model into `muda` widgets. The split exists because `muda` may only create menus on the main thread on macOS: the model is pure data, so menu tests run on any thread of any platform, and the conversion happens where the event loop runs. A fresh `Menu` is installed when its content changed: on the click that is about to present it (macOS, Windows), or immediately (Linux).
 
 Menu order:
 
 1. every header line after the first as an item (unless `dropdown=false`); the first line is the tray icon and is not repeated in the menu, and no separator is inserted between the remaining header lines and the body;
 2. the body tree;
-3. a separator;
+3. a separator, only when at least one row precedes the built-ins;
 4. built-in rows: `Refresh`; a `Variables` submenu when variables exist; error details when in the error state; an actionable `About {title}` item when metadata title/version/desc exist and `hideAbout` is false; `Disable {name}` unless `hideDisablePlugin`; a disabled `Last updated HH:MM:SS` row in the user's timezone unless `hideLastUpdated`;
 5. a `trayscripter` submenu carrying the application items described below.
 
@@ -287,11 +291,15 @@ The disabled list is discovered once at startup, on every reload and on the five
 
 Actions for the application items keep stable ids across menus (`app:refresh`, `app:manage`, `app:quit`, `app:refresh:{index}`, `app:disable:{index}`, `app:enable:{path}`), so a menu built for one plugin can drive every plugin.
 
-Menus are only replaced when what they render changes, because replacing an installed menu closes it while it is open. `App::app_menu_signature` covers the plugin set, their names and enabled flags, the disabled list, `always_show_app_tray` and whether the control server exists — no clock, so the app menu is rebuilt at startup and on management changes only. `menu::plugin_menu_signature` covers theme, the plugin's parsed output, error, metadata flags, effective variables, the rendered `Last updated` stamp and the shared application items; `rebuild_menu` skips the replacement when the signature is unchanged.
+Menu updates are lazy where the platform allows it. On macOS and Windows the app presents menus itself: `tray::PRESENT_MENUS_OURSELVES` disables the platform's own menu-on-click, the click handler installs the pending content and then calls `TrayIcon::show_menu` (`show_plugin_menu`, `show_app_menu`). A run completion, theme change, disabled-list change or configuration reload therefore only *marks* a menu stale, and the installed menu is replaced at most once per click, from the handler that is about to present it — a menu is never replaced while it is open, without needing to know whether it is. `refreshOnOpen` presents the menu from the run handler and applies the pending content first.
 
-`Last updated` shows a fixed wall-clock time (`HH:MM:SS UTC`) taken from `last_run.finished_ms` rather than a relative age. An age would change on every rebuild tick and force periodic menu replacement; a stamp stays true without one. The configuration window shows relative ages live in the plugin `Status` tab. No menu currently carries time-relative content, so nothing on a timer closes a menu.
+On Linux the host (the StatusNotifier host) owns presentation: `tray-icon`'s ksni backend implements neither `show_menu` nor an "about to show" hook, so `PRESENT_MENUS_OURSELVES` is false there and changes are installed immediately. There is no popup in our process to replace: `set_menu` swaps a snapshot handle and ksni emits `com.canonical.dbusmenu.LayoutUpdated`, which the host's `DbusmenuGtkMenu` applies to its live menu (waybar 0.9.24 creates the menu once and never rebuilds it). Refreshing therefore updates an open menu in place rather than dismissing it; whether a structural change is relaid out or the popup is dismissed is host and GTK-version behaviour. `refreshDelay` remains useful there to keep the content stable while it is read.
 
-Deferring a replacement until an open menu closes is not possible with `tray-icon`/`muda`: neither exposes an open/closed notification on any platform, and replacing an installed menu dismisses it. The guard above therefore avoids replacements that would show the same thing, and a plugin whose output really changed replaces its own menu — the same behaviour as SwiftBar.
+Signatures avoid needless work in both modes: `App::app_menu_signature` covers the plugin set, their names and enabled flags, the disabled list, `always_show_app_tray` and whether the control server exists — no clock. `menu::plugin_menu_signature` covers theme, the plugin's parsed output, error, metadata flags, the rendered `Last updated` stamp and the shared application items. A click that finds no change installs nothing.
+
+`Last updated` shows a fixed wall-clock time (`HH:MM:SS` in the user's timezone) taken from `last_run.finished_ms` rather than a relative age. An age would change on every tick and force periodic menu replacement; a stamp stays true without one. The configuration window shows relative ages live in the plugin `Status` tab. No menu currently carries time-relative content, so nothing on a timer closes a menu.
+
+Deferring a replacement until an open menu closes is not possible with `tray-icon`/`muda`: neither exposes an open/closed notification on any platform, and replacing an installed menu dismisses it. Lazy updates remove the need to know: the installed menu is only ever replaced from the click handler that is about to present it.
 
 The `Variables` submenu shows one disabled `NAME = value` row per declared variable (vars-file value, else default), an error row when the vars file cannot be parsed, and an `Edit variables file` row that creates the file when absent and opens it with the OS opener. All user-derived text is `&`-escaped.
 
@@ -382,7 +390,7 @@ The configuration window saves through the tray process, which normalises the su
 
 Data locations: per-plugin data and the UI endpoint under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and terminal action scripts under `dirs::cache_dir()/trayscripter/terminal/`.
 
-The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS, `$XDG_STATE_HOME/trayscripter/trayscripter.log` (falling back to the data root) on Linux, and `<data>/trayscripter/logs/trayscripter.log` on Windows. Both processes append to it with owner-only permissions; it is never rotated, truncated or deleted in M2. The configuration window reads it directly and shows the last 8 MiB when it is larger.
+The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS, `$XDG_STATE_HOME/trayscripter/trayscripter.log` (falling back to the data root) on Linux, and `<data>/trayscripter/logs/trayscripter.log` on Windows. Both processes append to it with owner-only permissions on Unix; on Windows it inherits the per-user profile ACL. It is never rotated, truncated or deleted in M2. The configuration window reads it directly and shows the last 8 MiB when it is larger.
 
 ## 15. Platform matrix
 
@@ -399,8 +407,10 @@ No libappindicator or GTK tray dependency is used. Phosphor fonts are bundled on
 Test layers:
 
 - Unit tests inside modules for pure helpers (parameter tokeniser, interval parsing, due-time arithmetic, OS-version parsing, click policy, text truncation).
-- Integration tests in `tests/` for parsing and diagnostics, parameters, metadata, discovery, plugin lifecycle, logging, configuration, runner, scheduler, icons, tray rendering, menus and the CLI.
+- Integration tests in `tests/` for parsing and diagnostics, parameters, metadata, discovery, plugin lifecycle, logging, configuration, runner, scheduler, icons, tray rendering, menus and the CLI. Menu tests assert on the `MenuModel` rather than native widgets, which is also what keeps them runnable on macOS.
 - Fixtures in `testdata/plugins/` for manual desktop verification and CLI checks.
+
+The desktop verification of M2 was performed by the user on macOS: menus refresh on open without closing, `terminal=true` actions launch through the configured template and behave like SwiftBar, the configuration window is single-instance and raises rather than duplicating, `Quit trayscripter` closes it, and the window title shows `<Tab> | trayscripter <version>`.
 
 Commands, with the pinned toolchain: `cargo +1.99.1 fmt --check`, `cargo +1.99.1 clippy --all-targets -- -D warnings`, `cargo +1.99.1 test`, `cargo +1.99.1 build --release`, `cargo run -- --dump <plugin>`, `cargo run -- --render-tray <plugin> --out <png>`, and a manual desktop run of the tray and of `Settings`.
 
@@ -433,5 +443,7 @@ See the feature-status table in section 3. In summary: rich formatting, rich/web
 | 2026-11-05 | The first header line and the header separator are not menu items; the app tray is a gear without text | Matches SwiftBar, where the first line is only the status item; menu icons are not rendered on every platform, so an icon-only entry would be unlabelled | user request |
 | 2026-11-05 | Menus are replaced only when their rendered content changes; `Last updated` is an absolute stamp and the shared submenus carry no time-dependent row | Replacing an installed menu closes it, and a relative age would force a replacement on a timer | user request |
 | 2026-11-05 | `refreshDelay` is a per-plugin metadata tag; `refreshOnOpen` is reused for forced refreshes; metadata prefixes are interchangeable | SwiftBar already defines `refreshOnOpen` and no delay tag, and plugin authors should not have to care which prefix a plugin was written for | user request |
+| 2026-11-05 | A command-line `--plugin-dir` never reaches `config.toml`; the window edits and writes the file's directories | The flag used to rewrite the user's configuration silently, and saving from the window discarded edits while the override was active | review round 2 |
+| 2026-11-06 | Snapshot payloads are bounded in every field, with a shared inline-symbol budget and an oversized-response guard; a truncated `.swiftbarignore` drops its partial line | A plugin's output must not be able to break the configuration window or hide its neighbours | review round 3 |
 | 2026-11-05 | `Last updated` renders the user's local time | A UTC stamp differed from the wall clock by the timezone offset, which reads as wrong | user request |
 | 2026-11-05 | One configuration window: the tray raises a registered window instead of spawning another, and `Quit` closes it; the window title is `<Tab> | trayscripter <version>` with no in-window header | Several settings windows were possible and quitting left them behind; the tab already identifies the window | user request |

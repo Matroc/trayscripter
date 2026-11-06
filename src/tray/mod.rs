@@ -6,6 +6,12 @@ use crate::theme::Theme;
 
 pub mod render;
 
+/// True where the platform cannot tell us that a menu was clicked before it
+/// presents that menu (macOS, Windows): the app then presents menus itself
+/// (`TrayIcon::show_menu`), which is what makes lazy menu updates possible.
+/// Linux hosts own presentation, so its menus are installed eagerly.
+pub const PRESENT_MENUS_OURSELVES: bool = cfg!(any(target_os = "macos", windows));
+
 pub struct Tray {
     pub icon: TrayIcon,
     pub visible: bool,
@@ -25,8 +31,8 @@ pub fn create(
         builder = builder.with_icon(placeholder);
     }
     builder = builder
-        .with_menu_on_left_click(true)
-        .with_menu_on_right_click(true);
+        .with_menu_on_left_click(!PRESENT_MENUS_OURSELVES)
+        .with_menu_on_right_click(!PRESENT_MENUS_OURSELVES);
 
     if let Some(line) = state.current_header() {
         let (icon, is_template) = icon_for(line, theme, scale);
@@ -166,6 +172,8 @@ pub fn create_app(theme: Theme, scale: f32, menu: tray_icon::menu::Menu) -> Opti
     let mut builder = TrayIconBuilder::new()
         .with_id("trayscripter:app")
         .with_tooltip("trayscripter")
+        .with_menu_on_left_click(!PRESENT_MENUS_OURSELVES)
+        .with_menu_on_right_click(!PRESENT_MENUS_OURSELVES)
         .with_menu(Box::new(menu));
 
     #[cfg(target_os = "macos")]
