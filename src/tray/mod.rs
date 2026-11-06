@@ -226,7 +226,7 @@ fn title_for(line: &MenuLine) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-pub fn icon_for(line: &MenuLine, theme: Theme, scale: f32) -> (Option<tray_icon::Icon>, bool) {
+fn icon_for(line: &MenuLine, theme: Theme, scale: f32) -> (Option<tray_icon::Icon>, bool) {
     let template = line.params.get("templateimage");
     let image_value = template.or_else(|| line.params.get("image"));
     let size = (22.0 * scale).round().max(1.0) as u32;

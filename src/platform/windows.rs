@@ -1,7 +1,4 @@
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn default_plugin_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -20,15 +17,15 @@ pub fn default_terminal_command() -> String {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("rundll32")
+    let mut command = std::process::Command::new("rundll32");
+    command
         .arg("url.dll,FileProtocolHandler")
         .arg(url)
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("rundll32: {e}"))?;
+        .stderr(std::process::Stdio::null());
+    crate::platform::hide_console(&mut command);
+    let mut child = command.spawn().map_err(|e| format!("rundll32: {e}"))?;
     let target = url.to_string();
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
@@ -41,10 +38,10 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 pub fn os_version() -> (u32, u32, u32) {
-    let output = std::process::Command::new("cmd")
-        .args(["/C", "ver"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/C", "ver"]);
+    crate::platform::hide_console(&mut command);
+    let output = command.output();
     let Ok(output) = output else {
         return (0, 0, 0);
     };

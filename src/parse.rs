@@ -322,7 +322,7 @@ impl Perform for AnsiStrip {
     }
 }
 
-pub fn strip_ansi(input: &str) -> String {
+fn strip_ansi(input: &str) -> String {
     let mut performer = AnsiStrip { out: String::new() };
     let mut parser = Parser::<anstyle_parse::DefaultCharAccumulator>::new();
     for byte in input.bytes() {

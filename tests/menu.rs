@@ -3,7 +3,9 @@
 //! the main thread on macOS, and the model is the seam that decision lives
 //! behind.
 
-use std::path::PathBuf;
+mod common;
+
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use trayscripter::menu::{self, ClickAction, MenuEntry, MenuNode, MenuSubmenu};
@@ -13,21 +15,17 @@ use trayscripter::scheduler::PluginState;
 use trayscripter::theme::Theme;
 
 fn plugin(name: &str) -> Plugin {
-    let metadata = Metadata {
-        title: "Fixture".into(),
-        description: "A fixture".into(),
-        ..Metadata::default()
-    };
-    Plugin {
-        id: format!("/tmp/{name}.1m.sh"),
-        name: name.into(),
-        entry: PathBuf::from(format!("/tmp/{name}.1m.sh")),
-        display_path: PathBuf::from(format!("/tmp/{name}.1m.sh")),
-        bundle: None,
-        root: PathBuf::from("/tmp"),
-        interval: Some(Duration::from_secs(60)),
-        metadata,
-    }
+    common::plugin_with(
+        &format!("/tmp/{name}.1m.sh"),
+        name,
+        Path::new("/tmp"),
+        Some(Duration::from_secs(60)),
+        Metadata {
+            title: "Fixture".into(),
+            description: "A fixture".into(),
+            ..Metadata::default()
+        },
+    )
 }
 
 fn state(output: &str) -> PluginState {
@@ -144,8 +142,11 @@ fn menu_order_and_mapping() {
     );
     assert!(!model.actions.contains_key(&format!("{prefix}:quit")));
     assert!(
-        !model.actions.contains_key(&format!("{prefix}:h0")),
-        "the tray-icon line has no menu action"
+        matches!(
+            model.actions.get(&format!("{prefix}:h0")),
+            Some(ClickAction::Header { index: 0, .. })
+        ),
+        "the tray-icon line keeps an action so its shortcut can dispatch"
     );
 
     match model.actions.get(&format!("{prefix}:0")) {
@@ -235,8 +236,9 @@ fn icon_wins_over_checkmark() {
 #[test]
 fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
     let mut state = state("H\n---\nA | bash=/bin/true");
-    let stem = std::env::temp_dir().join(format!("trayscripter-menu-vars-{}", std::process::id()));
-    let entry_path = stem.with_extension("sh");
+    let dir = common::temp_dir("menu-vars");
+    let entry_path = dir.join("p.1m.sh");
+    common::write(&entry_path, "#!/bin/sh\n");
     state.plugin.entry = entry_path.clone();
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
@@ -252,8 +254,7 @@ fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
     let model = build(&state);
     let texts = labels(&find_submenu(&model.nodes, "Variables").children);
     assert!(texts.iter().any(|label| label.contains("NAME = a&&b")));
-    let _ = std::fs::remove_file(vars);
-    let _ = std::fs::remove_file(entry_path);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -411,4 +412,135 @@ fn menu_signature_tracks_rendered_content_only() {
     }];
     let with_disabled = menu::plugin_menu_signature(0, states, &disabled, false, Theme::Light);
     assert_ne!(baseline, with_disabled);
+}
+
+#[test]
+fn shortcuts_map_to_their_menu_items() {
+    let state = state(
+        "H | shortcut=CTRL+ALT+T\nAlt | shortcut=CTRL+ALT+S\n---\nRun | bash=/bin/true shortcut=CTRL+ALT+R\nPlain | color=red shortcut=CTRL+ALT+P\n",
+    );
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+t"),
+        Some(&format!("{prefix}:h0"))
+    );
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+s"),
+        Some(&format!("{prefix}:h1"))
+    );
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+r"),
+        Some(&format!("{prefix}:0"))
+    );
+    // An item without an action has nothing to dispatch.
+    assert!(!menu.shortcuts.contains_key("ctrl+alt+p"));
+    // The icon line's shortcut resolves to the same action a header click runs.
+    assert_eq!(
+        menu.actions.get(&format!("{prefix}:h0")),
+        Some(&ClickAction::Header {
+            plugin: 0,
+            index: 0,
+            params: state.output.as_ref().unwrap().header[0].params.clone(),
+        })
+    );
+}
+
+#[test]
+fn a_repeated_shortcut_keeps_the_later_item() {
+    let state = state("H\n---\nOne | bash=/bin/true shortcut=CTRL+ALT+D\nTwo | bash=/bin/true shortcut=CTRL+ALT+D\n");
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+d"),
+        Some(&format!("{prefix}:1"))
+    );
+}
+
+#[test]
+fn a_stdin_only_item_is_enabled_clickable_and_shortcut_reachable() {
+    let state = state("H\n---\nSend ping | stdin=ping shortcut=CTRL+ALT+P\n");
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert!(
+        entry(&menu.nodes, "Send ping").enabled,
+        "an item whose only action is stdin= must be clickable"
+    );
+    assert!(matches!(
+        menu.actions.get(&format!("{prefix}:0")),
+        Some(ClickAction::Item { .. })
+    ));
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+p"),
+        Some(&format!("{prefix}:0"))
+    );
+}
+
+#[test]
+fn a_hidden_header_does_not_register_its_shortcut() {
+    let state = state("H | shortcut=CTRL+ALT+T\nHidden | dropdown=false shortcut=CTRL+ALT+H\n");
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+t"),
+        Some(&format!("{prefix}:h0"))
+    );
+    assert!(
+        !menu.shortcuts.contains_key("ctrl+alt+h"),
+        "a header that is not in the menu cannot dispatch its shortcut"
+    );
+}
+
+#[test]
+fn a_disabled_item_does_not_register_its_shortcut() {
+    let state = state("H\n---\nOff | bash=/bin/true disabled=true shortcut=CTRL+ALT+X\n");
+    let menu = build(&state);
+    assert!(!menu.shortcuts.contains_key("ctrl+alt+x"));
+}
+
+#[test]
+fn equivalent_spellings_of_one_chord_collide() {
+    let state = state(
+        "H\n---\nOne | bash=/bin/true shortcut=CTRL+ALT+D\nTwo | bash=/bin/true shortcut=alt+ctrl+d\n",
+    );
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert_eq!(menu.shortcuts.len(), 1);
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+d"),
+        Some(&format!("{prefix}:1"))
+    );
+}
+
+#[test]
+fn a_shortcut_never_becomes_a_menu_accelerator() {
+    let state = state(
+        "H\n---\nRun | bash=/bin/true shortcut=CTRL+ALT+R\nKeyed | bash=/bin/true key=ctrl+alt+k\n",
+    );
+    let menu = build(&state);
+    assert!(
+        entry(&menu.nodes, "Run").accelerator.is_none(),
+        "shortcut= is a global chord, not a menu accelerator"
+    );
+    assert!(
+        entry(&menu.nodes, "Keyed").accelerator.is_some(),
+        "key= still sets the accelerator"
+    );
+}
+
+#[test]
+fn a_child_of_a_disabled_submenu_does_not_register_its_shortcut() {
+    let state = state(
+        "H\n---\nOff | disabled=true\n-- Child | bash=/bin/true shortcut=CTRL+ALT+C\nOn\n-- Live | bash=/bin/true shortcut=CTRL+ALT+L\n",
+    );
+    let menu = build(&state);
+    let prefix = state.plugin.fnv8();
+    assert!(
+        !menu.shortcuts.contains_key("ctrl+alt+c"),
+        "a child that cannot be clicked must not grab a chord"
+    );
+    assert_eq!(
+        menu.shortcuts.get("ctrl+alt+l"),
+        Some(&format!("{prefix}:1.0"))
+    );
 }

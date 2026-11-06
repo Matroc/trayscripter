@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+mod common;
+
 use std::time::{Duration, Instant};
 
 use trayscripter::metadata::Metadata;
@@ -7,16 +8,12 @@ use trayscripter::runner::RunResult;
 use trayscripter::scheduler::{self, PluginState, RefreshReason};
 
 fn plugin(interval: Option<Duration>) -> Plugin {
-    Plugin {
-        id: "/tmp/p.1m.sh".into(),
-        name: "p".into(),
-        entry: PathBuf::from("/tmp/p.1m.sh"),
-        display_path: PathBuf::from("/tmp/p.1m.sh"),
-        bundle: None,
-        root: PathBuf::from("/tmp"),
+    common::plugin(
+        std::path::Path::new("/tmp/p.1m.sh"),
+        "p",
+        std::path::Path::new("/tmp"),
         interval,
-        metadata: Metadata::default(),
-    }
+    )
 }
 
 fn result(stdout: &str) -> RunResult {
@@ -99,7 +96,11 @@ fn due_plugins_and_next_deadline() {
     assert_eq!(scheduler::due_plugins(&states, now), vec![0]);
     assert_eq!(
         scheduler::next_deadline(&states, now),
-        Some(now + Duration::from_secs(5))
+        now + Duration::from_secs(5)
+    );
+    assert_eq!(
+        scheduler::next_deadline(&[], now),
+        now + Duration::from_secs(1)
     );
 }
 
@@ -121,4 +122,147 @@ fn legacy_state_file_is_read() {
     let parsed = trayscripter::plugin::load_state_from(&path);
     assert_eq!(parsed.disabled, ["/a", "/b"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn scheduled_plugin(schedule: &str, interval: Option<Duration>) -> Plugin {
+    Plugin {
+        metadata: Metadata {
+            schedule: schedule.to_string(),
+            ..Metadata::default()
+        },
+        ..plugin(interval)
+    }
+}
+
+#[test]
+fn a_cron_schedule_wins_over_the_filename_interval() {
+    let now = Instant::now();
+    let mut state = PluginState::new(
+        scheduled_plugin("*/1 * * * *", Some(Duration::from_secs(3600))),
+        true,
+    );
+    state.apply_result(result("H"), RefreshReason::Manual, now);
+    let due = state
+        .next_due
+        .expect("a cron schedule always yields a wait");
+    assert!(due > now);
+    assert!(
+        due <= now + Duration::from_secs(61),
+        "cron run waited {:?}",
+        due - now
+    );
+}
+
+#[test]
+fn an_impossible_schedule_falls_back_to_the_interval() {
+    let now = Instant::now();
+    let mut state = PluginState::new(
+        scheduled_plugin("0 0 30 2 *", Some(Duration::from_secs(3600))),
+        true,
+    );
+    state.apply_result(result("H"), RefreshReason::Manual, now);
+    assert_eq!(
+        state.next_due,
+        Some(now + Duration::from_secs(3600)),
+        "the filename interval is the fallback"
+    );
+}
+
+#[test]
+fn no_schedule_keeps_the_interval_result() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(90))), true);
+    state.apply_result(result("H"), RefreshReason::Manual, now);
+    assert_eq!(state.next_due, Some(now + Duration::from_secs(90)));
+}
+
+#[test]
+fn invalid_schedule_entries_are_reported_and_ignored() {
+    let state = PluginState::new(scheduled_plugin("*/15 * * * * | nope", None), true);
+    assert_eq!(state.schedule.len(), 1);
+    assert_eq!(
+        state.schedule_errors,
+        vec!["nope: expected 5 fields, got 1".to_string()]
+    );
+}
+
+#[test]
+fn a_frame_updates_output_without_scheduling_a_restart() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    state.running = true;
+    state.error = Some(trayscripter::scheduler::RunError {
+        message: "old".into(),
+        detail: String::new(),
+    });
+    state.apply_frame("| icon=x\n---\nitem\n", false, now, RefreshReason::Manual);
+    assert_eq!(state.output.as_ref().unwrap().body.len(), 1);
+    assert!(state.error.is_none());
+    assert_eq!(
+        state.last_run.as_ref().unwrap().stdout,
+        "| icon=x\n---\nitem\n"
+    );
+    assert!(state.running);
+}
+
+#[test]
+fn a_failed_stream_keeps_the_last_frame_and_is_not_restarted() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    state.running = true;
+    state.next_due = Some(now + Duration::from_secs(30));
+    state.apply_frame("frame", false, now, RefreshReason::Manual);
+    state.apply_stream_end(Some(1), "boom".into(), false, now);
+    assert!(!state.running);
+    assert!(state.next_due.is_none());
+    let error = state.error.as_ref().unwrap();
+    assert!(error.message.contains("status 1"), "{}", error.message);
+    assert_eq!(error.detail, "boom");
+    assert_eq!(state.current_header().unwrap().title, "frame");
+}
+
+#[test]
+fn a_cancelled_stream_is_not_an_error() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    state.running = true;
+    state.apply_frame("frame", false, now, RefreshReason::Manual);
+    state.apply_stream_end(None, String::new(), true, now);
+    assert!(!state.running);
+    assert!(state.next_due.is_none());
+    assert!(state.error.is_none());
+    assert_eq!(state.current_header().unwrap().title, "frame");
+}
+
+#[test]
+fn set_plugin_reparses_the_schedule_and_drops_process_state() {
+    let now = Instant::now();
+    let mut state = PluginState::new(scheduled_plugin("*/15 * * * *", None), true);
+    assert_eq!(state.schedule.len(), 1);
+    state.next_due = Some(now);
+    state
+        .cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *state.child.lock().unwrap() = Some(trayscripter::runner::ChildHandle { seq: 1, pid: 1 });
+    #[cfg(unix)]
+    {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        *state.stdin.lock().unwrap() = child.stdin.take();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    state.set_plugin(scheduled_plugin("nope", None));
+    assert!(state.schedule.is_empty());
+    assert_eq!(
+        state.schedule_errors,
+        vec!["nope: expected 5 fields, got 1".to_string()]
+    );
+    assert!(state.next_due.is_none());
+    assert!(state.child.lock().unwrap().is_none());
+    assert!(state.stdin.lock().unwrap().is_none());
+    assert!(!state.cancel.load(std::sync::atomic::Ordering::SeqCst));
 }

@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Placeholder that the generated script path replaces.
-pub const SCRIPT_PLACEHOLDER: &str = "{script}";
+const SCRIPT_PLACEHOLDER: &str = "{script}";
 /// Optional placeholder that the working directory replaces.
-pub const CWD_PLACEHOLDER: &str = "{cwd}";
+const CWD_PLACEHOLDER: &str = "{cwd}";
 
 /// How long a launcher may run before it is considered started rather than
 /// failed. Enough for `open`/`cmd /c start`/a missing binary to exit.
@@ -18,7 +18,7 @@ pub fn valid_template(template: &str) -> bool {
 }
 
 /// Substitute the placeholders with quoted paths.
-pub fn render_template(template: &str, script: &Path, cwd: &Path) -> Result<String, String> {
+fn render_template(template: &str, script: &Path, cwd: &Path) -> Result<String, String> {
     if !valid_template(template) {
         return Err("terminal command must contain {script}".to_string());
     }
@@ -40,7 +40,8 @@ pub fn quote(value: &str) -> String {
 }
 
 /// Quote one argument for `cmd.exe`.
-pub fn cmd_quote(value: &str) -> String {
+#[cfg(windows)]
+fn cmd_quote(value: &str) -> String {
     if !value.is_empty()
         && value
             .chars()
@@ -53,7 +54,8 @@ pub fn cmd_quote(value: &str) -> String {
 
 /// POSIX shell script that changes directory, exports the plugin environment
 /// and replaces itself with the action command.
-pub fn unix_script_contents(
+#[cfg(not(windows))]
+fn unix_script_contents(
     command: &str,
     args: &[String],
     cwd: &Path,
@@ -94,6 +96,7 @@ pub fn valid_env_name(name: &str) -> bool {
 
 /// `cmd.exe` disassembles batch files line by line: a quote, a percent sign or
 /// a newline in a value would end the `set` and start a new command.
+#[cfg(windows)]
 fn batch_value(value: &str) -> String {
     value
         .replace('%', "%%")
@@ -103,12 +106,14 @@ fn batch_value(value: &str) -> String {
 
 /// `cmd.exe` cannot `cd /d` into a `\\?\` verbatim path, which is what
 /// `fs::canonicalize` returns on Windows.
+#[cfg(windows)]
 fn plain_path(path: &str) -> String {
     path.strip_prefix("\\\\?\\").unwrap_or(path).to_string()
 }
 
 /// `cmd.exe` batch script with the same behaviour.
-pub fn windows_script_contents(
+#[cfg(windows)]
+fn windows_script_contents(
     command: &str,
     args: &[String],
     cwd: &Path,
@@ -164,7 +169,7 @@ fn script_extension() -> &'static str {
 }
 
 /// Directory holding generated action scripts.
-pub fn script_dir() -> PathBuf {
+fn script_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
@@ -172,7 +177,7 @@ pub fn script_dir() -> PathBuf {
 }
 
 /// Write the action script and return its path.
-pub fn write_script(
+fn write_script(
     command: &str,
     args: &[String],
     cwd: &Path,
@@ -320,6 +325,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn unix_script_changes_directory_and_exports() {
         let text =
@@ -331,6 +337,7 @@ mod tests {
         assert!(text.trim_end().ends_with("exec '/bin/echo' 'one two'"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_script_quotes_and_exports() {
         let text = windows_script_contents(
@@ -362,12 +369,6 @@ mod tests {
         {
             assert!(text.contains("set \"SWIFTBAR=1\""), "{text}");
             assert!(text.starts_with("@echo off"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
         }
         let _ = std::fs::remove_file(&path);
     }

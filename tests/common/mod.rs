@@ -37,3 +37,55 @@ pub fn make_executable(path: &Path) {
         std::fs::set_permissions(path, permissions).unwrap();
     }
 }
+
+use std::time::Duration;
+use trayscripter::config::Config;
+use trayscripter::metadata::Metadata;
+use trayscripter::plugin::{self, Plugin};
+
+/// Configuration rooted at one plugin directory, running plugins through
+/// `/bin/sh` so a fixture script's shebang is never required.
+pub fn config_for(root: &Path) -> Config {
+    Config {
+        plugin_dirs: vec![root.to_path_buf()],
+        shell: "/bin/sh".into(),
+        ..Config::default()
+    }
+}
+
+/// Load a plugin fixture from `root`. The file must exist and be executable.
+pub fn load(root: &Path, name: &str) -> Plugin {
+    plugin::load_one(&root.join(name), &config_for(root)).unwrap()
+}
+
+/// A plugin with the given identity, root and interval, and default metadata.
+pub fn plugin(id: &Path, name: &str, root: &Path, interval: Option<Duration>) -> Plugin {
+    plugin_with(
+        &id.to_string_lossy(),
+        name,
+        root,
+        interval,
+        Metadata::default(),
+    )
+}
+
+/// The same, with the metadata a test wants to exercise.
+pub fn plugin_with(
+    id: &str,
+    name: &str,
+    root: &Path,
+    interval: Option<Duration>,
+    metadata: Metadata,
+) -> Plugin {
+    let entry = PathBuf::from(id);
+    Plugin {
+        id: id.to_string(),
+        name: name.to_string(),
+        entry: entry.clone(),
+        display_path: entry,
+        bundle: None,
+        root: root.to_path_buf(),
+        interval,
+        metadata,
+    }
+}

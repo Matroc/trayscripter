@@ -2,16 +2,18 @@ use trayscripter::model::{InlineSymbol, MenuLine};
 use trayscripter::theme::Theme;
 use trayscripter::tray::render;
 
-fn text_font_available() -> bool {
-    render::render_line(&MenuLine::plain("A"), Theme::Light, 2.0).is_some()
+/// Text rendering needs a system font. Without one the text tests cannot assert
+/// anything, so they fail instead of reporting a pass they did not earn.
+fn require_text_font() {
+    assert!(
+        render::render_line(&MenuLine::plain("A"), Theme::Light, 2.0).is_some(),
+        "no usable system font: text rendering cannot be verified here"
+    );
 }
 
 #[test]
 fn text_renders_visible_pixels_and_is_width_limited() {
-    if !text_font_available() {
-        eprintln!("skipping text render: no system font");
-        return;
-    }
+    require_text_font();
     let line = MenuLine::plain("Updates");
     let rendered = render::render_line(&line, Theme::Light, 2.0).unwrap();
     assert!(rendered.image.width() < 640);
@@ -36,10 +38,7 @@ fn empty_line_returns_none() {
 
 #[test]
 fn long_titles_are_truncated_at_the_cap() {
-    if !text_font_available() {
-        eprintln!("skipping truncation: no system font");
-        return;
-    }
+    require_text_font();
     let line = MenuLine::plain("x".repeat(600));
     let rendered = render::render_line(&line, Theme::Light, 2.0).unwrap();
     assert!(rendered.truncated);

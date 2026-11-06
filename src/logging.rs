@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::valid_log_level;
 
 /// Maximum number of entries kept in the session ring buffer.
-pub const LOG_LIMIT: usize = 2000;
+const LOG_LIMIT: usize = 2000;
 
 /// Lines queued for the stderr writer thread. A reader that stops draining
 /// stderr must never block the application, so the queue is bounded and lines
@@ -38,7 +38,7 @@ static LOG_START: AtomicU64 = AtomicU64::new(0);
 
 /// The single append-only log file. This is the only type that writes it, so
 /// a future size or time based rotation policy changes here alone.
-pub struct LogFile {
+struct LogFile {
     path: PathBuf,
     file: File,
 }
@@ -78,15 +78,11 @@ impl LogFile {
     }
 
     /// Current file length.
-    pub fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.file
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {

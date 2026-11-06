@@ -99,7 +99,13 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
         };
         let ignore = load_ignore(&root);
         seen.insert(root.clone());
-        walk(&root, &root, &ignore, config, &mut seen, &mut plugins);
+        let discovery = Discovery {
+            root: &root,
+            ignore: &ignore,
+            config,
+            overrides: &crate::config::Overrides::new(&config.overrides),
+        };
+        walk(&discovery, &root, 0, &mut seen, &mut plugins);
     }
     plugins.sort_by(|a, b| {
         a.name
@@ -147,14 +153,30 @@ fn load_ignore(root: &Path) -> Vec<globset::GlobMatcher> {
         .collect()
 }
 
+/// What one discovery pass shares across the whole walk.
+struct Discovery<'a> {
+    root: &'a Path,
+    ignore: &'a [globset::GlobMatcher],
+    config: &'a Config,
+    overrides: &'a crate::config::Overrides,
+}
+
 fn walk(
-    root: &Path,
+    discovery: &Discovery<'_>,
     dir: &Path,
-    ignore: &[globset::GlobMatcher],
-    config: &Config,
+    depth: usize,
     seen: &mut HashSet<PathBuf>,
     plugins: &mut Vec<Plugin>,
 ) {
+    let root = discovery.root;
+    let ignore = discovery.ignore;
+    if depth >= MAX_WALK_DEPTH {
+        log::warn!(
+            "{}: directory nesting too deep; not descending",
+            dir.display()
+        );
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         log::warn!("cannot read directory {}", dir.display());
         return;
@@ -179,7 +201,7 @@ fn walk(
         let is_dir = path.is_dir();
         if is_dir {
             if name_str.ends_with(".swiftbar") {
-                if let Some(plugin) = load_bundle(&path, root, config) {
+                if let Some(plugin) = load_bundle(&path, discovery) {
                     if seen.insert(PathBuf::from(&plugin.id)) {
                         plugins.push(plugin);
                     }
@@ -196,13 +218,13 @@ fn walk(
             if !seen.insert(canonical.clone()) {
                 continue;
             }
-            walk(root, &canonical, ignore, config, seen, plugins);
+            walk(discovery, &canonical, depth + 1, seen, plugins);
             continue;
         }
         if name_str.ends_with(".vars.json") || name_str.ends_with(".off") {
             continue;
         }
-        if let Some(plugin) = load_file(&path, root, config) {
+        if let Some(plugin) = load_file(&path, discovery) {
             if seen.insert(PathBuf::from(&plugin.id)) {
                 plugins.push(plugin);
             }
@@ -210,26 +232,31 @@ fn walk(
     }
 }
 
-fn load_file(path: &Path, root: &Path, config: &Config) -> Option<Plugin> {
+fn load_file(path: &Path, discovery: &Discovery<'_>) -> Option<Plugin> {
+    let root = discovery.root;
     let is_symlink = fs::symlink_metadata(path)
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false);
     let canonical = path.canonicalize().ok()?;
-    if !config.is_enabled(&canonical, path.strip_prefix(root).unwrap_or(path)) {
+    if !discovery
+        .overrides
+        .is_enabled(&canonical, path.strip_prefix(root).unwrap_or(path))
+    {
         return None;
     }
-    #[cfg(unix)]
     if !is_symlink {
-        prepare_executable(&canonical, config.auto_chmod);
+        prepare_executable(&canonical, discovery.config.auto_chmod);
     }
-    #[cfg(not(unix))]
-    let _ = is_symlink;
     build_plugin(canonical.clone(), None, root.to_path_buf(), canonical, path)
 }
 
-fn load_bundle(path: &Path, root: &Path, config: &Config) -> Option<Plugin> {
+fn load_bundle(path: &Path, discovery: &Discovery<'_>) -> Option<Plugin> {
+    let root = discovery.root;
     let canonical = path.canonicalize().ok()?;
-    if !config.is_enabled(&canonical, path.strip_prefix(root).unwrap_or(path)) {
+    if !discovery
+        .overrides
+        .is_enabled(&canonical, path.strip_prefix(root).unwrap_or(path))
+    {
         return None;
     }
     let mut candidates: Vec<PathBuf> = fs::read_dir(&canonical)
@@ -247,14 +274,11 @@ fn load_bundle(path: &Path, root: &Path, config: &Config) -> Option<Plugin> {
         log::warn!("{}: bundle has no plugin.* entry", canonical.display());
         return None;
     };
-    #[cfg(unix)]
-    {
-        let is_symlink = fs::symlink_metadata(entry)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if !is_symlink {
-            prepare_executable(entry, config.auto_chmod);
-        }
+    let is_symlink = fs::symlink_metadata(entry)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink {
+        prepare_executable(entry, discovery.config.auto_chmod);
     }
     build_plugin(
         canonical.clone(),
@@ -328,8 +352,34 @@ fn prepare_executable(path: &Path, auto_chmod: bool) {
     }
 }
 
+/// Marking a plugin executable is a Unix concern: elsewhere the platform
+/// decides how a script runs, so the flag is accepted and ignored.
+#[cfg(not(unix))]
+fn prepare_executable(path: &Path, auto_chmod: bool) {
+    let _ = (path, auto_chmod);
+}
+
+/// A plugin with default metadata, for tests that only need the identity.
+#[cfg(test)]
+pub(crate) fn fixture_plugin(id: &str, root: &Path, interval: Option<Duration>) -> Plugin {
+    let entry = PathBuf::from(id);
+    Plugin {
+        id: id.to_string(),
+        name: entry
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| id.to_string()),
+        entry: entry.clone(),
+        display_path: entry,
+        bundle: None,
+        root: root.to_path_buf(),
+        interval,
+        metadata: crate::metadata::Metadata::default(),
+    }
+}
+
 /// Parse the minimum interval from the dot-separated components after the first.
-pub fn interval_from_name(name: &str) -> Option<Duration> {
+fn interval_from_name(name: &str) -> Option<Duration> {
     let mut minimum: Option<Duration> = None;
     for component in name.split('.').skip(1) {
         let Some(duration) = parse_interval_component(component) else {
@@ -375,7 +425,15 @@ pub fn load_one(path: &Path, config: &Config) -> Result<Plugin> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    if !config.is_enabled(&canonical, path.strip_prefix(&root).unwrap_or(path)) {
+    let ignore = load_ignore(&root);
+    let overrides = crate::config::Overrides::new(&config.overrides);
+    let discovery = Discovery {
+        root: &root,
+        ignore: &ignore,
+        config,
+        overrides: &overrides,
+    };
+    if !overrides.is_enabled(&canonical, path.strip_prefix(&root).unwrap_or(path)) {
         bail!("{}: disabled by configuration override", path.display());
     }
     if metadata.is_dir() {
@@ -386,10 +444,10 @@ pub fn load_one(path: &Path, config: &Config) -> Result<Plugin> {
         {
             bail!("{}: not a .swiftbar bundle", canonical.display());
         }
-        load_bundle(path, &root, config)
+        load_bundle(path, &discovery)
             .ok_or_else(|| anyhow::anyhow!("{}: cannot load bundle", canonical.display()))
     } else {
-        load_file(path, &root, config)
+        load_file(path, &discovery)
             .ok_or_else(|| anyhow::anyhow!("{}: cannot load plugin", canonical.display()))
     }
 }
@@ -405,10 +463,6 @@ pub fn state_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("state.json")
-}
-
-pub fn load_state() -> StateFile {
-    load_state_from(&state_path())
 }
 
 pub fn load_state_from(path: &Path) -> StateFile {
@@ -478,10 +532,7 @@ pub fn add_plugin(path: &Path, plugin_dirs: &[PathBuf], auto_chmod: bool) -> Res
     }
     fs::copy(&source, &target)
         .with_context(|| format!("cannot copy {} to {}", source.display(), target.display()))?;
-    #[cfg(unix)]
     prepare_executable(&target, auto_chmod);
-    #[cfg(not(unix))]
-    let _ = auto_chmod;
     Ok(target)
 }
 
@@ -593,20 +644,21 @@ fn ensure_inside(path: &Path, plugin_dirs: &[PathBuf], action: &str) -> Result<(
 /// Disabled plugins: files and bundles renamed with a `.disabled` suffix.
 pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
     let mut disabled = Vec::new();
-    let mut seen = HashSet::new();
+    let mut visited = HashSet::new();
     for root in &config.plugin_dirs {
         let root = match canonical_root(root) {
             Some(path) => path,
             None => continue,
         };
-        if !seen.insert(root.clone()) {
-            continue;
-        }
-        let ignore = load_ignore(&root);
-        let mut visited = HashSet::new();
         visited.insert(root.clone());
+        // A nested root is walked too: it has its own `.swiftbarignore`, so the
+        // outer pass may have filtered entries it allows. Duplicates are
+        // removed below.
+        let ignore = load_ignore(&root);
         walk_disabled(&root, &root, &ignore, 0, &mut visited, &mut disabled);
     }
+    let mut seen_paths = HashSet::new();
+    disabled.retain(|entry| seen_paths.insert(entry.path.clone()));
     disabled.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -666,14 +718,14 @@ fn walk_disabled(
     }
 }
 
-/// Rename plugins recorded as disabled in the legacy `state.json`, then remove
-/// the file. The app no longer maintains it.
 /// Marker written once the legacy state file has been consumed, so a file
 /// re-created later cannot drive renames again.
 pub fn migration_marker_path() -> PathBuf {
     state_path().with_file_name("state-migrated")
 }
 
+/// Rename plugins recorded as disabled in a legacy `state.json`, then remove
+/// the file.
 pub fn migrate_legacy_disabled(config: &Config) {
     migrate_legacy_disabled_at(config, &state_path());
 }
@@ -683,13 +735,16 @@ pub fn migrate_legacy_disabled(config: &Config) {
 /// re-created file cannot rename plugins again.
 pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
     let marker = path.with_file_name("state-migrated");
+
     if marker.exists() {
         return;
     }
     if !path.exists() {
         // Nothing to migrate, but the list is consumed from here on: a file
         // re-created later must not rename plugins.
-        let _ = crate::fsutil::write_private(&marker, b"migrated\n");
+        if let Err(e) = crate::fsutil::write_private(&marker, b"migrated\n") {
+            log::warn!("cannot write {}: {e}", marker.display());
+        }
         return;
     }
     let state = load_state_from(path);
@@ -717,7 +772,7 @@ pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
     }
 }
 
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
+fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
         hash ^= *byte as u64;

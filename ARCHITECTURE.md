@@ -11,10 +11,11 @@ trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their
 | Milestone | Scope | State |
 |---|---|---|
 | M1 — native tray app | Discovery, parser, metadata, variables, runner, scheduler, tray, native menus, actions, packaging, process documents | accepted |
-| M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | awaiting acceptance |
+| M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | accepted |
+| M3 — plugin runtime, variables form, hotkeys | Cron schedules, streamable plugins, editable variables form, global hotkeys | in progress |
 | Later milestones | Not defined or scheduled | — |
 
-Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. M1 moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside M1 are `planned (unscheduled)` and carry no milestone.
+Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. A milestone moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside the current milestone are `planned (unscheduled)` and carry no milestone.
 
 ## 3. Feature status
 
@@ -37,7 +38,7 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Runner: Unix login shell, Windows shebang/`windows_bash`, environment contract, timeout, output caps | implemented | M1 | `cargo test --test runner` |
 | Scheduler: intervals, cycle tick, refresh reasons, disable/enable, theme polling | implemented | M1 | `cargo test --test scheduler` |
 | Native menus: order, IDs, item mapping, checkmarks, icons, accelerators | implemented | M1 | `cargo test --test menu` |
-| Actions: `href`, `bash`/`shell`, `paramN`, `refresh`, `terminal=false`, `webview=true` external fallback | implemented | M1 | `cargo test --test menu` |
+| Actions: `href`, `bash`/`shell`, `paramN`, `stdin=` for streamable plugins, `refresh`, `terminal=false`, `webview=true` external fallback | implemented | M1 | `cargo test --test menu --lib` |
 | Tray: one icon per plugin, macOS native title, Linux/Windows pixmap title, tooltips, error state | implemented | M1 | `cargo test --test tray_render`; manual desktop run |
 | App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, plugin Disable list and Manage window entry | implemented | M1 | `cargo test --test menu`; manual desktop run |
 | Phosphor symbol table, SF-name aliases, image/templateImage decoding | implemented | M1 | `cargo test --test icons` |
@@ -45,15 +46,15 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | `color`, `sfcolor*`, `font`, `size`, `md`, `tooltip`, `badge` | planned | unscheduled | parsed and preserved; not rendered by native menus |
 | Rich dropdown / webview | planned | unscheduled | — |
 | Embedded `webview=true` windows (`webvieww`, `webviewh`, `zoom`) | planned | unscheduled | M1 opens the external browser |
-| Variables editing form | planned | unscheduled | M1 edits the JSON file with the OS default editor |
-| Cron scheduling (`<swiftbar.schedule>`, `\|`) | planned | unscheduled | parsed and ignored; M2 shows an inactive-schedule warning |
+| Variables editing form: one control per declared variable (string, number, boolean, select), inline validation, `Save variables` writes the vars file through the control protocol and reruns the plugin | implemented | M3 | `cargo test`; manual desktop run |
+| Cron scheduling: `<swiftbar.schedule>` five-field expressions with `\|` alternatives, next occurrence in local time, filename interval as fallback | implemented | M3 | `cargo test --lib --test scheduler` |
 | Configuration UI | implemented | M2 | native egui window in a separate process |
-| Streamable plugins (`<swiftbar.type>streamable</swiftbar.type>`, `~~~`) | planned | unscheduled | recognised; run once as a standard plugin |
+| Streamable plugins: `<swiftbar.type>streamable</swiftbar.type>`, one long-lived child, `~~~` frame separators, `stdin=` writes | implemented | M3 | `cargo test --lib --test stream` (Unix only); manual desktop run |
 | Terminal launching (`terminal=true`) | implemented | M2 | command template with `{script}`/`{cwd}`; falls back to headless |
-| Global hotkeys (`shortcut=`) | planned | unscheduled | parsed, not registered |
+| Global hotkeys: `shortcut=` registered through `global-hotkey`, performing the same action as a click | implemented | M3 | `cargo test --lib --test menu`; manual desktop run |
 | URL scheme, ephemeral plugins, notifications API | planned | unscheduled | none in M1 |
 | Native-menu badge and ANSI colours | deferred | — | badge not rendered; ANSI is stripped and the original text is not exposed through native menus |
-| `fold`, `alternate`, `stdin`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes`, `alwaysVisible` | deferred | — | parsed or ignored |
+| `fold`, `alternate`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes`, `alwaysVisible` | deferred | — | parsed or ignored |
 | Sleep/wake timestamps, preferences UI, plugin repository, translations | deferred | — | none |
 | Shortcuts plugins, binary-plugin xattrs | not supported | — | outside the compatibility target |
 
@@ -79,7 +80,7 @@ discovery ──► Plugin { file, metadata, vars, interval }
                     │
               tray presenter (icon/title/tooltip)
                     │
-              menu::build ──► muda Menu ──► TrayIcon::set_menu
+        menu::model ──► menu::to_native ──► TrayIcon::set_menu
                     │
               action ids ──► menu::action
 ```
@@ -105,13 +106,16 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, legacy state migration. |
 | `fsutil.rs` | Private directory/file creation helpers. |
 | `runner.rs` | Process construction, environment, timeout, output capture. |
-| `scheduler.rs` | Per-plugin state machine and due-time arithmetic. |
+| `stream.rs` | Long-lived child of a streamable plugin, `~~~` framing, stdin slot. |
+| `scheduler.rs` | Per-plugin state machine, due-time arithmetic and cron integration. |
+| `cron.rs` | `<swiftbar.schedule>` parser and next-occurrence search. |
 | `theme.rs` | Light/dark detection and theme text colours. |
 | `icons.rs` | Phosphor map, alias table, glyph rasterisation, image decoding. |
 | `tray/mod.rs` | `TrayIcon` lifecycle, cycling, tooltip, visibility. |
 | `tray/render.rs` | Header line to RGBA tray icon. |
 | `menu/mod.rs` | Menu model (pure data) and its native conversion, plus id mapping. |
 | `menu/action.rs` | Action pipeline. |
+| `hotkey.rs` | Global `shortcut=` chord parsing, registration and lookup. |
 | `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
 | `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
 | `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
@@ -151,7 +155,9 @@ A file is a plugin when it is not a directory, does not end in `.vars.json`, and
 
 Inputs are bounded: a plugin file is read up to 256 KiB for its metadata tags (the rest is never needed), `vars.json` and the legacy state file up to 1 MiB, `.swiftbarignore` up to 64 KiB, and the Windows shebang reader up to 4 KiB. `vars.json` must be a regular file, so a FIFO or device cannot block or exhaust a read. A plugin directory is not a place to keep large assets.
 
-An interval is parsed from every dot-separated component after the first of the file or bundle name. Components matching `^(\d+)(ms|s|m|h|d)$` are parsed to a duration, and the minimum is kept. No matching component means no scheduled run: the plugin runs once at startup and afterwards only on manual refresh. Plugins are sorted by `(name.to_lowercase(), id)`.
+An interval is parsed from every dot-separated component after the first of the file or bundle name. Components matching `^(\d+)(ms|s|m|h|d)$` are parsed to a duration, and the minimum is kept. A plugin without an interval runs once at startup and afterwards only on manual refresh — unless it declares a schedule.
+
+`<swiftbar.schedule>` holds one or more five-field cron expressions separated by `|`. A plugin with at least one valid expression runs on the earliest next occurrence in local time, with Vixie semantics: `*`, `?` in the day fields, numbers, three-letter month (`JAN`..`DEC`) and weekday (`SUN`..`SAT`) names, comma lists, ranges and `/step`; `0` and `7` are both Sunday. The two day fields follow Vixie's `DOM_STAR`/`DOW_STAR` rule: when either raw field starts with `*` — which includes `*/2` — both day fields must match, and when neither does, either may. Expressions are searched 2922 days ahead, enough for the February 29 that falls between 2096 and 2104. Invalid expressions are logged once and the valid ones still apply; the filename interval is used only when no expression yields a next occurrence. The next occurrence is computed in the UTC offset in force at the previous run, so an occurrence on the other side of a DST transition fires up to an hour early or late; the following run uses the new offset, so the error does not accumulate. Plugins are sorted by `(name.to_lowercase(), id)`.
 
 ## 8. Plugin output grammar
 
@@ -169,7 +175,7 @@ The tokeniser skips spaces and tabs, reads a key up to `=` (allowing spaces befo
 
 Metadata tags accept the `xbar.`, `swiftbar.` and `trayscripter.` prefixes interchangeably; the prefix only has to match its own closing tag, so a plugin can use whichever flavour it was written for. Tag names are matched case-insensitively, and the values use the reference names (`refreshOnOpen`, `hideLastUpdated`, …).
 
-`Params` provides `get`, `bool` (case-insensitive `true`/`false`, invalid falls back to the default), `int`, `f32`, `args()` (`paramN` sorted numerically for `N >= 1`), and `colors()` (split on `,`; one value applies to both themes).
+`Params` provides `get`, `bool` (case-insensitive `true`/`false`, invalid falls back to the default), `int`, `f32` and `args()` (`paramN` sorted numerically for `N >= 1`).
 
 Parameter defaults: `dropdown=true`, `trim=true`, `emojize=true`, `symbolize=true`, `ansi=false`, `terminal=true`, `refresh=false`, `alternate=false`, `checked=false`, `disabled=false`.
 
@@ -226,15 +232,21 @@ stdout is capped at 1,048,576 bytes and stderr at 65,536 bytes; a truncated stdo
 
 A non-zero exit status or a timeout is an error. Exit zero with empty stdout hides the plugin. Otherwise the run is a success.
 
+### Streamable plugins
+
+`<swiftbar.type>streamable</swiftbar.type>` starts one long-lived child per run instead of one short-lived process. Its stdout is split on lines whose trimmed text is exactly `~~~`: every frame goes through the normal parser and replaces the tray icon and menu without restarting the process, and the child keeps its stdin.
+
+No timeout applies. A frame, or a single line without a terminator, larger than 1 MiB is truncated with a warning, so an unterminated stream cannot grow without bound; stderr is captured up to 64 KiB, drained after the child exits, and reported when the stream ends. A stream is never restarted automatically: an unexpected exit sets the plugin error and keeps the last frame, and the next due time is cleared. `Refresh` or `Restart` kills the process group and starts a new stream, and a descendant that keeps the output pipe open after the child exits is killed. `stdin=<text>` in a menu item writes the text plus a trailing newline to the running child — taken out of its slot for the duration of the write, so a blocked write cannot stall the event loop — and warns when the plugin is not streaming. `useTrailingStreamSeparator` is not distinguished: frames always end at `~~~`, and bytes left at exit are flushed as a final frame.
+
 ## 10. Scheduling and state
 
 `PluginState` holds the plugin, last `Output`, error, running flag, child handle slot, cancellation flag, next due time, current header index and enabled flag.
 
 At startup the legacy `state.json` is migrated to `.disabled` file names (section 7) and then removed; disabled plugins are absent from discovery, so every discovered plugin is enabled. Discovery then starts a `FirstLaunch` run for every plugin.
 
-After a run, `next_due` is `now + interval` when an interval exists, otherwise `None`.
+After a run, `next_due` is the earliest cron occurrence declared by the plugin; when no expression yields one it is `now + interval` when an interval exists, otherwise `None`. A stream clears `next_due` when it ends.
 
-`refreshOnOpen` (the SwiftBar tag, `true` on click) runs the plugin before the menu is presented, so the menu is built from fresh output and the full interval starts again. Opening a menu also applies `refreshDelay`: a plugin that declares `refreshDelay` seconds has its next due time moved to `now + delay` when the refresh would land sooner, so a refresh does not replace — and close — the menu right after it opens. The postponed wait is capped at one interval past the last run, so opening the menu repeatedly cannot starve a plugin. `refreshDelay` is skipped when `refreshOnOpen` triggered a run, because that run already reset the interval; it is accepted on every platform, while `refreshOnOpen` still needs a menu the app presents itself (macOS and Windows). The event loop waits until the earliest of the next due time, the next cycle tick and the next theme poll.
+`refreshOnOpen` (the SwiftBar tag, `true` on click) runs the plugin before the menu is presented, so the menu is built from fresh output and the full interval starts again. Opening a menu also applies `refreshDelay`: a plugin that declares `refreshDelay` seconds has its next due time moved to `now + delay` when the refresh would land sooner, so a refresh does not replace — and close — the menu right after it opens. A scheduled plugin is never postponed this way: a cron occurrence is a fixed point in time and there is no interval that could cap the wait. The postponed wait is capped at one interval past the last run, so opening the menu repeatedly cannot starve a plugin. `refreshDelay` is skipped when `refreshOnOpen` triggered a run, because that run already reset the interval; it is accepted on every platform, while `refreshOnOpen` still needs a menu the app presents itself (macOS and Windows). The event loop waits until the earliest of the next due time, the next cycle tick and the next theme poll.
 
 Refresh reasons: `FirstLaunch` at startup, `Schedule` from the timer, `Manual` from the menu, `MenuOpen` when `refreshOnOpen` is set and the menu is opened.
 
@@ -283,7 +295,7 @@ Menu order:
 4. built-in rows: `Refresh`; a `Variables` submenu when variables exist; error details when in the error state; an actionable `About {title}` item when metadata title/version/desc exist and `hideAbout` is false; `Disable {name}` unless `hideDisablePlugin`; a disabled `Last updated HH:MM:SS` row in the user's timezone unless `hideLastUpdated`;
 5. a `trayscripter` submenu carrying the application items described below.
 
-The application items are shared by every menu. `menu::trayscripter_items` builds `Refresh all`, `Settings` when the control server is running, a `Plugins` submenu, a separator and `Quit trayscripter`; `menu::build_app_menu` puts them under a disabled `trayscripter` title row for the app-level tray, and `menu::build` nests them as the `trayscripter` submenu of every plugin menu, replacing the former top-level quit item.
+The application items are shared by every menu. `menu::trayscripter_items` builds `Refresh all`, `Settings` when the control server is running, a `Plugins` submenu, a separator and `Quit trayscripter`; `menu::build_app_menu` puts them under a disabled `trayscripter` title row for the app-level tray, and `menu::model` nests them as the `trayscripter` submenu of every plugin menu.
 
 The `Plugins` submenu lists one submenu per enabled plugin — `Refresh` and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations. `Settings` opens the configuration window on the `Settings` tab (`--ui-tab settings`).
 
@@ -303,7 +315,7 @@ Deferring a replacement until an open menu closes is not possible with `tray-ico
 
 The `Variables` submenu shows one disabled `NAME = value` row per declared variable (vars-file value, else default), an error row when the vars file cannot be parsed, and an `Edit variables file` row that creates the file when absent and opens it with the OS opener. All user-derived text is `&`-escaped.
 
-Body mapping: separators become `PredefinedMenuItem::separator()`; items with children become `Submenu::with_items`; items with a symbol/image or `image`/`templateImage` become `IconMenuItem::with_id`; otherwise `checked=true` becomes `CheckMenuItem::with_id`; everything else is `MenuItem::with_id`. An item is enabled when it is not `disabled` and has either an action or children. `&` in text is escaped as `&&`; an empty title with no icon becomes `" "`. Accelerators come only from `key=`, parsed as `+`-separated modifiers (`cmd|command|ctrl|control|alt|option|shift|super`) plus one character or `f1..f24`; invalid input means no accelerator. `shortcut=` is parsed but not registered. The ksni DBusMenu snapshot does not export accelerators on Linux; they are macOS/Windows-only in M1. Icon size is 18 logical pixels scaled by the primary monitor factor.
+Body mapping: separators become `PredefinedMenuItem::separator()`; items with children become `Submenu::with_items`; items with a symbol/image or `image`/`templateImage` become `IconMenuItem::with_id`; otherwise `checked=true` becomes `CheckMenuItem::with_id`; everything else is `MenuItem::with_id`. An item is enabled when it is not `disabled` and has either an action or children. `&` in text is escaped as `&&`; an empty title with no icon becomes `" "`. Accelerators come only from `key=`, parsed as `+`-separated modifiers (`cmd|command|ctrl|control|alt|option|shift|super`) plus one character or `f1..f24`; invalid input means no accelerator. `shortcut=` uses the same chord syntax, is registered globally through `global-hotkey`, and performs the same action as clicking the item instead of appearing as a menu accelerator; chords are stored canonically, so `CTRL+ALT+T`, `alt+ctrl+t` and `control+option+T` are one key and the later declaration wins. A chord that cannot be parsed or registered is logged once and skipped, and only items that can actually be actioned register one: a hidden header (`dropdown=false`) or a `disabled=true` item is skipped. On Linux the registrations use X11, so a session without an X11 display — and a Wayland session, where native clients never route keys to the X server — logs `global hotkeys unavailable` once at startup and registers nothing. The ksni DBusMenu snapshot does not export accelerators on Linux; they are macOS/Windows-only in M1. Icon size is 18 logical pixels scaled by the primary monitor factor.
 
 Menu ids are `"{fnv8(plugin.id)}:{path}"`, where `path` is `h{index}` for header lines and dot-separated indices for body items (`0.2.1`). A map from id to the target and a snapshot of its parameters is kept for dispatch, so a run completing between menu build and click cannot retarget the action.
 
@@ -313,13 +325,14 @@ Actions run in order:
 
 1. `href` when non-empty and not `"."`: opened detached with `open` (macOS), `xdg-open` (Linux) or `rundll32 url.dll,FileProtocolHandler` (Windows). With `webview=true` and no `bash`/`stdin` action the URL opens in the system browser and `webview=true opens the external browser (no embedded webview)` is logged once per plugin.
 2. `bash`/`shell` with `args()`: spawned with the plugin directory or bundle as working directory and the plugin environment, in its own process group on Unix, then awaited on a worker thread up to `timeout_secs`; stdout/stderr are capped and logged. The app tracks action PIDs and kills them on Quit.
-3. `refresh=true`: after steps 1–2, waiting 500 ms if either ran, a `Manual` refresh is triggered.
+3. `stdin=<text>`: writes `text` plus a trailing newline to the stdin of the plugin's running streamable child and flushes; a one-shot plugin has no stream and logs `stdin action ignored: plugin is not streaming`.
+4. `refresh=true`: after steps 1–3, waiting 500 ms if an external step ran, a `Manual` refresh is triggered.
 
 When `terminal=true`, step 2 writes an action script into `dirs::cache_dir()/trayscripter/terminal/` and renders `config.terminal` with the quoted `{script}` and `{cwd}` paths. The script changes directory, exports the plugin environment and variables, and replaces itself with the command. The rendered template runs through `/bin/sh -c` on Unix and `cmd /C` on Windows, detached with null stdio; the terminal owns the process, so it is not tracked or killed on quit. A template without `{script}` is rejected. On any failure the action logs `action {command}: cannot open terminal: {error}; running headless` and continues headless. Scripts stay in the cache for inspection.
 
 A header line with an action sets `show_menu_on_left_click(false)` and `show_menu_on_right_click(true)`; the left click runs the actions and the right click opens the menu. Without an action both clicks open the menu.
 
-With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click runs any header action, starts the plugin with `MenuOpen`, and the rebuilt menu is shown from the `RunDone` handler. On Linux the menu opens normally and `refreshOnOpen is unsupported with native menus on Linux` is logged once per plugin.
+With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click runs any header action, starts the plugin with `MenuOpen`, and the rebuilt menu is shown from the handler of that run — `RunDone` for a one-shot plugin, the first `StreamFrame` for a streamable one. A run superseded by the click (for example the stream it restarts) does not consume the pending presentation; only the run the click started presents it, and a stream that dies before its first frame drops it. On Linux the menu opens normally and `refreshOnOpen is unsupported with native menus on Linux` is logged once per plugin.
 
 ## 13. Planned features (unscheduled)
 
@@ -337,22 +350,6 @@ An alternative dropdown that can render rich formatting. Constraints: WebKitGTK 
 
 M1 opens the URL in the system browser. A later implementation opens it in an embedded webview with `webvieww`, `webviewh` and `zoom`. Depends on the webview stack above.
 
-### Variables editing form
-
-The plugin menu edits `<plugin>.vars.json` with the OS default editor, and the configuration window shows declared variables read-only. An editable form must support string, number, boolean and select variables with validation; it is not part of M2.
-
-### Cron scheduling
-
-`<swiftbar.schedule>` is parsed but inactive; M2 schedules from filename intervals only and the configuration window shows a warning for plugins that declare a schedule. A future implementation needs a cron-expression parser and integration with the existing scheduler; multiple schedules are separated by `|`.
-
-### Streamable plugins
-
-`<swiftbar.type>streamable</swiftbar.type>` and `~~~` framing are recognised, but M1 runs the plugin once as a standard plugin. A future implementation needs a long-lived child and frame reset.
-
-### Global hotkeys
-
-`shortcut=` is parsed but not registered. Candidate dependency: `global-hotkey`.
-
 ### URL scheme, ephemeral plugins, notifications API
 
 None in M1. Requires per-OS scheme registration and an ephemeral plugin store.
@@ -363,7 +360,7 @@ Badge is not rendered in M1; ANSI is stripped and native menus cannot show the o
 
 ### Long tail
 
-`fold`, `alternate`, `stdin`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
+`fold`, `alternate`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
 
 ## 14. Configuration and data locations
 
@@ -407,7 +404,7 @@ No libappindicator or GTK tray dependency is used. Phosphor fonts are bundled on
 Test layers:
 
 - Unit tests inside modules for pure helpers (parameter tokeniser, interval parsing, due-time arithmetic, OS-version parsing, click policy, text truncation).
-- Integration tests in `tests/` for parsing and diagnostics, parameters, metadata, discovery, plugin lifecycle, logging, configuration, runner, scheduler, icons, tray rendering, menus and the CLI. Menu tests assert on the `MenuModel` rather than native widgets, which is also what keeps them runnable on macOS.
+- Integration tests in `tests/` for parsing and diagnostics, parameters, metadata, discovery, plugin lifecycle, logging, configuration, runner, scheduler, streamable-plugin framing and `stdin`, icons, tray rendering, menus and the CLI. The stream suite is Unix-only: its fixtures are shell scripts. Menu tests assert on the `MenuModel` rather than native widgets, which is also what keeps them runnable on macOS.
 - Fixtures in `testdata/plugins/` for manual desktop verification and CLI checks.
 
 The desktop verification of M2 was performed by the user on macOS: menus refresh on open without closing, `terminal=true` actions launch through the configured template and behave like SwiftBar, the configuration window is single-instance and raises rather than duplicating, `Quit trayscripter` closes it, and the window title shows `<Tab> | trayscripter <version>`.
@@ -418,7 +415,7 @@ Testing policy: there is no fixed coverage target. Non-trivial behaviour is test
 
 ## 17. Known limitations and deferred features
 
-See the feature-status table in section 3. In summary: rich formatting, rich/webview dropdowns, embedded webview windows, editable variable forms, cron schedules, streamable plugins, global hotkeys, URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported.
+See the feature-status table in section 3. In summary: rich formatting, rich/webview dropdowns, embedded webview windows, URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported.
 
 ## 18. Decision log
 

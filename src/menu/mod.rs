@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::str::FromStr;
 
@@ -44,7 +44,7 @@ pub enum ClickAction {
     Quit,
 }
 
-pub struct BuiltMenu {
+pub(crate) struct BuiltMenu {
     pub menu: Menu,
     pub actions: HashMap<String, ClickAction>,
 }
@@ -58,6 +58,8 @@ pub struct BuiltMenu {
 pub struct MenuModel {
     pub nodes: Vec<MenuNode>,
     pub actions: HashMap<String, ClickAction>,
+    /// `shortcut=` values of this menu, mapped to the item they trigger.
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 pub enum MenuNode {
@@ -223,7 +225,11 @@ pub fn app_model(
         control_available,
         &mut actions,
     ));
-    MenuModel { nodes, actions }
+    MenuModel {
+        nodes,
+        actions,
+        shortcuts: BTreeMap::new(),
+    }
 }
 
 /// Model of one plugin's menu.
@@ -242,6 +248,7 @@ pub fn model(
         plugin_index,
         theme,
         actions: HashMap::new(),
+        shortcuts: BTreeMap::new(),
         prefix: state.plugin.fnv8(),
         icon_size: (18.0 * scale).round().max(1.0) as u32,
     };
@@ -249,13 +256,15 @@ pub fn model(
 
     if let Some(output) = &state.output {
         // The first line is the tray icon (SwiftBar keeps it out of the menu);
-        // later lines are the cycling states and stay selectable.
-        for (index, line) in output.header.iter().enumerate().skip(1) {
-            if !line.params.bool("dropdown", true) {
+        // later lines are the cycling states and stay selectable. The icon line
+        // still gets an action so a `shortcut=` on it has something to run.
+        for (index, line) in output.header.iter().enumerate() {
+            if index > 0 && !line.params.bool("dropdown", true) {
                 continue;
             }
             let id = format!("{}:h{}", builder.prefix, index);
-            let entry = builder.entry(line, &id);
+            let entry = (index > 0).then(|| builder.entry(line, &id));
+            builder.shortcut(&line.params, id.clone());
             builder.actions.insert(
                 id,
                 ClickAction::Header {
@@ -264,13 +273,12 @@ pub fn model(
                     params: line.params.clone(),
                 },
             );
-            nodes.push(MenuNode::Entry(entry));
+            if let Some(entry) = entry {
+                nodes.push(MenuNode::Entry(entry));
+            }
         }
-    }
-
-    if let Some(output) = &state.output {
         for (index, item) in output.body.iter().enumerate() {
-            nodes.push(builder.node(item, &[index]));
+            nodes.push(builder.node(item, &[index], true));
         }
     }
 
@@ -398,11 +406,12 @@ pub fn model(
     Ok(MenuModel {
         nodes,
         actions: builder.actions,
+        shortcuts: builder.shortcuts,
     })
 }
 
 /// Create the native widgets for a model. Must run on the main thread.
-fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
+pub(crate) fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
     let menu = Menu::new();
     let items = to_native_nodes(&model.nodes)?;
     let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
@@ -487,30 +496,12 @@ fn native_icon(image: &image::RgbaImage) -> Result<tray_icon::menu::Icon, String
 }
 
 /// Menu of the app-level tray: a title row plus the `trayscripter` items.
-pub fn build_app_menu(
+pub(crate) fn build_app_menu(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
 ) -> Result<BuiltMenu, String> {
     to_native(app_model(states, disabled, control_available))
-}
-
-pub fn build(
-    plugin_index: usize,
-    states: &[PluginState],
-    disabled: &[DisabledPlugin],
-    control_available: bool,
-    theme: Theme,
-    scale: f32,
-) -> Result<BuiltMenu, String> {
-    to_native(model(
-        plugin_index,
-        states,
-        disabled,
-        control_available,
-        theme,
-        scale,
-    )?)
 }
 
 fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
@@ -641,12 +632,13 @@ struct Builder {
     plugin_index: usize,
     theme: Theme,
     actions: HashMap<String, ClickAction>,
+    shortcuts: BTreeMap<String, String>,
     prefix: String,
     icon_size: u32,
 }
 
 impl Builder {
-    fn node(&mut self, item: &Item, path: &[usize]) -> MenuNode {
+    fn node(&mut self, item: &Item, path: &[usize], actionable: bool) -> MenuNode {
         if item.separator {
             return MenuNode::Separator;
         }
@@ -669,7 +661,7 @@ impl Builder {
             for (index, child) in item.children.iter().enumerate() {
                 let mut child_path = path.to_vec();
                 child_path.push(index);
-                children.push(self.node(child, &child_path));
+                children.push(self.node(child, &child_path, actionable && enabled));
             }
             return MenuNode::Submenu(MenuSubmenu {
                 id: Some(id),
@@ -681,6 +673,9 @@ impl Builder {
         }
 
         if has_action(&item.line.params) {
+            if actionable && !item.line.params.bool("disabled", false) {
+                self.shortcut(&item.line.params, id.clone());
+            }
             self.actions.insert(
                 id.clone(),
                 ClickAction::Item {
@@ -691,6 +686,20 @@ impl Builder {
             );
         }
         MenuNode::Entry(self.entry(&item.line, &id))
+    }
+
+    /// Record the global shortcut a line declares, if any. Chords are stored
+    /// canonically, so `CTRL+ALT+T` and `alt+ctrl+t` collide.
+    fn shortcut(&mut self, params: &Params, id: String) {
+        let Some(shortcut) = params.get("shortcut").map(crate::hotkey::normalize) else {
+            return;
+        };
+        if shortcut.is_empty() {
+            return;
+        }
+        if let Some(previous) = self.shortcuts.insert(shortcut.clone(), id.clone()) {
+            log::warn!("duplicate shortcut {shortcut}: {id} replaces {previous}");
+        }
     }
 
     fn entry(&self, line: &MenuLine, id: &str) -> MenuEntry {
@@ -801,16 +810,7 @@ mod tests {
     #[test]
     fn last_updated_is_an_absolute_stamp() {
         let mut state = PluginState::new(
-            crate::plugin::Plugin {
-                id: "/tmp/p.1m.sh".into(),
-                name: "p".into(),
-                entry: std::path::PathBuf::from("/tmp/p.1m.sh"),
-                display_path: std::path::PathBuf::from("/tmp/p.1m.sh"),
-                bundle: None,
-                root: std::path::PathBuf::from("/tmp"),
-                interval: None,
-                metadata: crate::metadata::Metadata::default(),
-            },
+            crate::plugin::fixture_plugin("/tmp/p.1m.sh", std::path::Path::new("/tmp"), None),
             true,
         );
         assert_eq!(last_updated_text(&state), "never");

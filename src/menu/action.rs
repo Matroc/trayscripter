@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::model::Params;
@@ -15,6 +16,8 @@ pub enum Action {
         args: Vec<String>,
         terminal: bool,
     },
+    /// Write text to the stdin of a streamable plugin's child.
+    Stdin(String),
     Refresh,
 }
 
@@ -38,6 +41,9 @@ pub fn plan(params: &Params) -> Vec<Action> {
             terminal: params.bool("terminal", true),
         });
     }
+    if let Some(value) = params.get("stdin").filter(|value| !value.trim().is_empty()) {
+        actions.push(Action::Stdin(value.to_string()));
+    }
     if params.bool("refresh", false) {
         actions.push(Action::Refresh);
     }
@@ -45,9 +51,16 @@ pub fn plan(params: &Params) -> Vec<Action> {
 }
 
 pub fn webview_fallback(params: &Params) -> bool {
+    let has_bash = params
+        .get("bash")
+        .or_else(|| params.get("shell"))
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_stdin = params
+        .get("stdin")
+        .is_some_and(|value| !value.trim().is_empty());
     params.bool("webview", false)
-        && params.get("bash").is_none()
-        && params.get("stdin").is_none()
+        && !has_bash
+        && !has_stdin
         && params
             .get("href")
             .is_some_and(|href| !href.trim().is_empty() && href.trim() != ".")
@@ -80,15 +93,17 @@ impl ActionRegistry {
     }
 }
 
-pub struct ActionContext<'a> {
+pub(crate) struct ActionContext<'a> {
     pub plugin: &'a Plugin,
     pub config: &'a Config,
     pub theme: crate::theme::Theme,
     pub registry: &'a ActionRegistry,
+    /// stdin of the plugin's running stream, empty for one-shot plugins.
+    pub stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
 }
 
 /// Execute actions synchronously. Intended to run on a worker thread.
-pub fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn FnMut()) {
+pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn FnMut()) {
     let mut ran_external = false;
     for action in actions {
         match action {
@@ -106,6 +121,10 @@ pub fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn Fn
                 ran_external = true;
                 run_bash(command, args, *terminal, context);
             }
+            Action::Stdin(value) => {
+                ran_external = true;
+                send_stdin(value, context);
+            }
             Action::Refresh => {
                 if ran_external {
                     std::thread::sleep(Duration::from_millis(500));
@@ -113,6 +132,71 @@ pub fn execute(actions: &[Action], context: &ActionContext, refresh: &mut dyn Fn
                 refresh();
             }
         }
+    }
+}
+
+/// Write one line to the stdin of a running stream. A one-shot plugin has no
+/// stdin to write to, which is reported once per click.
+///
+/// The handle is taken out of the slot before the write: a pipe write blocks
+/// once the child stops draining it, and the slot mutex is also taken by the
+/// event loop when it starts or kills a run, so holding it across the write
+/// would freeze the tray.
+fn send_stdin(value: &str, context: &ActionContext) {
+    let Some(slot) = &context.stream else {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("stdin action ignored: plugin is not streaming"),
+        );
+        return;
+    };
+    let mut handle = match slot.lock() {
+        Ok(mut guard) => match guard.take() {
+            Some(handle) => handle,
+            None => {
+                drop(guard);
+                crate::logging::plugin_log(
+                    &context.plugin.id,
+                    log::Level::Warn,
+                    format_args!("stdin action ignored: plugin is not streaming"),
+                );
+                return;
+            }
+        },
+        Err(_) => {
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("stdin action ignored: the stream slot is poisoned"),
+            );
+            return;
+        }
+    };
+    let mut bytes = value.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    let result = handle.write_all(&bytes).and_then(|()| handle.flush());
+    match result {
+        Ok(()) => {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(handle);
+            }
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Debug,
+                format_args!("sent {} bytes to the stream", bytes.len()),
+            );
+        }
+        // A failed write drops the handle: the child is gone or not reading,
+        // and keeping a dead pipe would turn every later click into an I/O
+        // error instead of "not streaming".
+        Err(e) => crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("stdin action failed: {e}"),
+        ),
     }
 }
 
@@ -198,94 +282,58 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
     };
     let pid = child.id();
     context.registry.add(pid);
-    let stdout = child
-        .stdout
-        .take()
-        .map(|reader| crate::runner::spawn_reader(reader, 1_048_576));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|reader| crate::runner::spawn_reader(reader, 65_536));
-
-    let deadline = Instant::now() + Duration::from_secs(context.config.timeout_secs.max(1));
-    let mut failed = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                crate::logging::plugin_log(
-                    &context.plugin.id,
-                    log::Level::Warn,
-                    format_args!("action {command} timed out"),
-                );
-                crate::runner::kill_tree(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                crate::logging::plugin_log(
-                    &context.plugin.id,
-                    log::Level::Warn,
-                    format_args!("action {command}: {e}"),
-                );
-                crate::runner::kill_tree(pid);
-                let _ = child.wait();
-                failed = true;
-                break;
-            }
-        }
-    }
+    let readers = crate::runner::read_output(&mut child);
+    let exit = crate::runner::wait_for_exit(
+        &mut child,
+        pid,
+        Duration::from_secs(context.config.timeout_secs.max(1)),
+    );
     context.registry.remove(pid);
+    if exit.timed_out {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} timed out"),
+        );
+    } else if let Some(code) = exit.status.filter(|code| *code != 0) {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} exited with status {code}"),
+        );
+    } else if exit.status.is_none() {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command} was terminated"),
+        );
+    }
+    if let Some(error) = &exit.error {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("action {command}: {error}"),
+        );
+    }
 
-    let (stdout, stdout_truncated, stdout_detached) =
-        crate::runner::join_reader(stdout, 1_048_576, context.plugin.id.as_str());
-    if !stdout.trim().is_empty() {
+    let output = crate::runner::finish_readers(
+        readers,
+        pid,
+        context.plugin.id.as_str(),
+        &format!("action {command}"),
+    );
+    if !output.stdout.trim().is_empty() {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Info,
-            format_args!("action {command} stdout: {stdout}"),
+            format_args!("action {command} stdout: {}", output.stdout),
         );
     }
-    if stdout_truncated {
+    if !output.stderr.trim().is_empty() {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Warn,
-            format_args!("action {command} stdout was truncated"),
-        );
-    }
-    let (stderr, stderr_truncated, stderr_detached) =
-        crate::runner::join_reader(stderr, 65_536, context.plugin.id.as_str());
-    if !stderr.trim().is_empty() {
-        crate::logging::plugin_log(
-            &context.plugin.id,
-            log::Level::Warn,
-            format_args!("action {command} stderr: {stderr}"),
-        );
-    }
-    if stderr_truncated {
-        crate::logging::plugin_log(
-            &context.plugin.id,
-            log::Level::Warn,
-            format_args!("action {command} stderr was truncated"),
-        );
-    }
-    if stdout_detached || stderr_detached {
-        crate::logging::plugin_log(
-            &context.plugin.id,
-            log::Level::Warn,
-            format_args!(
-                "action {command}: descendant kept output open; killing the process group"
-            ),
-        );
-        crate::runner::kill_tree(pid);
-    }
-    if failed {
-        crate::logging::plugin_log(
-            &context.plugin.id,
-            log::Level::Warn,
-            format_args!("action {command} did not complete cleanly"),
+            format_args!("action {command} stderr: {}", output.stderr),
         );
     }
 }
@@ -298,6 +346,7 @@ pub fn spawn(
     theme: crate::theme::Theme,
     refresh: Arc<dyn Fn() + Send + Sync>,
     registry: Arc<ActionRegistry>,
+    stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
 ) {
     std::thread::spawn(move || {
         let context = ActionContext {
@@ -305,6 +354,7 @@ pub fn spawn(
             config: &config,
             theme,
             registry: &registry,
+            stream,
         };
         let mut callback = || refresh();
         execute(&actions, &context, &mut callback);
@@ -314,6 +364,8 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     #[test]
     fn pipeline_order_and_dot_href() {
@@ -321,6 +373,7 @@ mod tests {
         params.insert("href", "https://example.com");
         params.insert("bash", "/bin/true");
         params.insert("param1", "one");
+        params.insert("stdin", "ping");
         params.insert("refresh", "true");
         assert_eq!(
             plan(&params),
@@ -331,6 +384,7 @@ mod tests {
                     args: vec!["one".into()],
                     terminal: true,
                 },
+                Action::Stdin("ping".into()),
                 Action::Refresh
             ]
         );
@@ -338,21 +392,66 @@ mod tests {
         params.insert("href", ".");
         let actions = plan(&params);
         assert!(!actions.iter().any(|a| matches!(a, Action::OpenUrl(_))));
+
+        params.insert("stdin", "   ");
+        assert!(!plan(&params).iter().any(|a| matches!(a, Action::Stdin(_))));
+    }
+
+    #[cfg(unix)]
+    fn test_plugin() -> Plugin {
+        crate::plugin::fixture_plugin("/tmp/stdin-test.sh", std::path::Path::new("/tmp"), None)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stdin_action_writes_one_line_to_the_stream() {
+        use std::io::BufRead;
+
+        let plugin = test_plugin();
+        let config = crate::config::Config::default();
+        let registry = ActionRegistry::default();
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let slot = Arc::new(Mutex::new(child.stdin.take()));
+        let context = ActionContext {
+            plugin: &plugin,
+            config: &config,
+            theme: crate::theme::Theme::Light,
+            registry: &registry,
+            stream: Some(Arc::clone(&slot)),
+        };
+        let mut refreshed = false;
+        execute(&[Action::Stdin("ping".into())], &context, &mut || {
+            refreshed = true
+        });
+        assert!(!refreshed, "stdin alone does not refresh");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ping\n");
+        // Without a stream the action is skipped instead of writing anywhere.
+        let empty = ActionContext {
+            stream: Some(Arc::new(Mutex::new(None))),
+            ..context
+        };
+        execute(&[Action::Stdin("ping".into())], &empty, &mut || {});
+        drop(slot);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[cfg(unix)]
     #[test]
     fn action_timeout_kills_and_unregisters() {
-        let plugin = Plugin {
-            id: "action-test".into(),
-            name: "action-test".into(),
-            entry: std::path::PathBuf::from("/tmp/action-test.sh"),
-            display_path: std::path::PathBuf::from("/tmp/action-test.sh"),
-            bundle: None,
-            root: std::path::PathBuf::from("/tmp"),
-            interval: None,
-            metadata: crate::metadata::Metadata::default(),
-        };
+        let plugin = crate::plugin::fixture_plugin(
+            "/tmp/action-test.sh",
+            std::path::Path::new("/tmp"),
+            None,
+        );
         let config = crate::config::Config {
             timeout_secs: 1,
             ..crate::config::Config::default()
@@ -363,6 +462,7 @@ mod tests {
             config: &config,
             theme: crate::theme::Theme::Light,
             registry: &registry,
+            stream: None,
         };
         let started = Instant::now();
         run_bash(

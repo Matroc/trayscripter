@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,18 +11,6 @@ use trayscripter::plugin::{self, Plugin};
 use trayscripter::runner::{self, RunRequest};
 use trayscripter::scheduler::RefreshReason;
 use trayscripter::theme::Theme;
-
-fn config(root: &Path) -> Config {
-    Config {
-        plugin_dirs: vec![root.to_path_buf()],
-        shell: "/bin/sh".into(),
-        ..Config::default()
-    }
-}
-
-fn load(root: &Path, name: &str) -> Plugin {
-    plugin::load_one(&root.join(name), &config(root)).unwrap()
-}
 
 fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResult {
     let request = RunRequest {
@@ -43,7 +31,11 @@ fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResul
 fn captures_stdout_and_success() {
     let root = common::temp_dir("runner-ok");
     common::write(&root.join("ok.sh"), "#!/bin/sh\nprintf 'hello\\n'\n");
-    let result = run(&load(&root, "ok.sh"), &config(&root), RefreshReason::Manual);
+    let result = run(
+        &common::load(&root, "ok.sh"),
+        &common::config_for(&root),
+        RefreshReason::Manual,
+    );
     assert_eq!(result.status, Some(0));
     assert_eq!(result.stdout, "hello\n");
     assert!(!result.timed_out);
@@ -54,8 +46,8 @@ fn captures_stderr_and_nonzero_status() {
     let root = common::temp_dir("runner-fail");
     common::write(&root.join("fail.sh"), "#!/bin/sh\necho boom >&2\nexit 3\n");
     let result = run(
-        &load(&root, "fail.sh"),
-        &config(&root),
+        &common::load(&root, "fail.sh"),
+        &common::config_for(&root),
         RefreshReason::Manual,
     );
     assert_eq!(result.status, Some(3));
@@ -66,10 +58,14 @@ fn captures_stderr_and_nonzero_status() {
 fn timeout_kills_the_process_tree() {
     let root = common::temp_dir("runner-timeout");
     common::write(&root.join("sleep.sh"), "#!/bin/sh\nsleep 30\n");
-    let mut cfg = config(&root);
+    let mut cfg = common::config_for(&root);
     cfg.timeout_secs = 1;
     let started = Instant::now();
-    let result = run(&load(&root, "sleep.sh"), &cfg, RefreshReason::Schedule);
+    let result = run(
+        &common::load(&root, "sleep.sh"),
+        &cfg,
+        RefreshReason::Schedule,
+    );
     let elapsed = started.elapsed();
     assert!(result.timed_out);
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
@@ -82,14 +78,18 @@ fn environment_contract_and_reason() {
         &root.join("env.sh"),
         "#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n' \"$SWIFTBAR_PLUGIN_REFRESH_REASON\" \"$OS_APPEARANCE\" \"$XBARDarkMode\" \"$TRAYSCRIPTER\" \"$SWIFTBAR\"\n",
     );
-    let plugin = load(&root, "env.sh");
-    let result = run(&plugin, &config(&root), RefreshReason::FirstLaunch);
+    let plugin = common::load(&root, "env.sh");
+    let result = run(
+        &plugin,
+        &common::config_for(&root),
+        RefreshReason::FirstLaunch,
+    );
     assert_eq!(result.stdout.trim(), "FirstLaunch|Light|false|1|1");
 
     let dark = RunRequest {
         plugin: &plugin,
         reason: RefreshReason::MenuOpen,
-        cfg: &config(&root),
+        cfg: &common::config_for(&root),
         theme: Theme::Dark,
         item_args: Vec::new(),
         seq: 0,
@@ -106,7 +106,11 @@ fn background_descendant_holding_stdout_does_not_block() {
     let root = common::temp_dir("runner-background");
     common::write(&root.join("bg.sh"), "#!/bin/sh\nsleep 2 & echo ok\n");
     let started = Instant::now();
-    let result = run(&load(&root, "bg.sh"), &config(&root), RefreshReason::Manual);
+    let result = run(
+        &common::load(&root, "bg.sh"),
+        &common::config_for(&root),
+        RefreshReason::Manual,
+    );
     assert_eq!(result.stdout.trim(), "ok");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -115,7 +119,7 @@ fn background_descendant_holding_stdout_does_not_block() {
 fn launch_time_is_stable_across_runs() {
     let root = common::temp_dir("runner-launch-time");
     common::write(&root.join("env.sh"), "#!/bin/sh\n");
-    let plugin = load(&root, "env.sh");
+    let plugin = common::load(&root, "env.sh");
     let first = runner::build_env(&plugin, RefreshReason::Manual, Theme::Light);
     let second = runner::build_env(&plugin, RefreshReason::Manual, Theme::Light);
     assert_eq!(
@@ -136,7 +140,11 @@ fn detached_reader_kills_the_background_group() {
         &root.join("bg.sh"),
         "#!/bin/sh\nsleep 30 & echo $! > bg.pid; echo ok\n",
     );
-    let result = run(&load(&root, "bg.sh"), &config(&root), RefreshReason::Manual);
+    let result = run(
+        &common::load(&root, "bg.sh"),
+        &common::config_for(&root),
+        RefreshReason::Manual,
+    );
     assert_eq!(result.stdout.trim(), "ok");
     std::thread::sleep(Duration::from_millis(100));
     let pid = std::fs::read_to_string(root.join("bg.pid")).unwrap();
@@ -153,8 +161,8 @@ fn detached_reader_kills_the_background_group() {
 fn working_directory_is_the_plugin_parent() {
     let root = common::temp_dir("runner-cwd");
     common::write(&root.join("pwd.sh"), "#!/bin/sh\npwd\n");
-    let plugin = load(&root, "pwd.sh");
-    let result = run(&plugin, &config(&root), RefreshReason::Manual);
+    let plugin = common::load(&root, "pwd.sh");
+    let result = run(&plugin, &common::config_for(&root), RefreshReason::Manual);
     assert_eq!(
         std::fs::canonicalize(result.stdout.trim()).unwrap(),
         std::fs::canonicalize(&root).unwrap()
@@ -169,8 +177,8 @@ fn bundle_environment_paths_are_set() {
         &bundle.join("plugin.sh"),
         "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$PACKAGE_DIR\" \"$PACKAGE_LIB_DIR\" \"$PACKAGE_BIN_DIR\"\n",
     );
-    let plugin = load(&root, "b.1h.swiftbar");
-    let result = run(&plugin, &config(&root), RefreshReason::Manual);
+    let plugin = common::load(&root, "b.1h.swiftbar");
+    let result = run(&plugin, &common::config_for(&root), RefreshReason::Manual);
     let parts: Vec<_> = result.stdout.trim().split('|').collect();
     assert_eq!(parts.len(), 3);
     assert!(parts[0].ends_with("b.1h.swiftbar"), "{:?}", parts);
@@ -189,8 +197,8 @@ fn variables_apply_but_do_not_override_computed_environment() {
     );
     let vars = root.join("v.1m.sh.vars.json");
     common::write_raw(&vars, r#"{"NAME":"Ada","EXTRA":"file"}"#);
-    let plugin = load(&root, "v.1m.sh");
-    let result = run(&plugin, &config(&root), RefreshReason::Manual);
+    let plugin = common::load(&root, "v.1m.sh");
+    let result = run(&plugin, &common::config_for(&root), RefreshReason::Manual);
     assert_eq!(result.stdout.trim(), "Ada|file|1");
 }
 
@@ -202,8 +210,8 @@ fn direct_execution_honours_the_shebang() {
         &script,
         "#!/bin/sh\n# <swiftbar.runInBash>false</swiftbar.runInBash>\necho direct\n",
     );
-    let plugin = load(&root, "py.1m.sh");
-    let result = run(&plugin, &config(&root), RefreshReason::Manual);
+    let plugin = common::load(&root, "py.1m.sh");
+    let result = run(&plugin, &common::config_for(&root), RefreshReason::Manual);
     assert_eq!(result.stdout.trim(), "direct");
 }
 
@@ -215,8 +223,8 @@ fn large_stdout_is_truncated() {
         "#!/bin/sh\ndd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'x'\n",
     );
     let result = run(
-        &load(&root, "big.sh"),
-        &config(&root),
+        &common::load(&root, "big.sh"),
+        &common::config_for(&root),
         RefreshReason::Manual,
     );
     assert!(result.stdout_truncated);

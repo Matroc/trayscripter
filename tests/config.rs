@@ -2,7 +2,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use trayscripter::config::{self, Config, Override};
+use trayscripter::config::{self, Config, Override, Overrides};
 use trayscripter::plugin;
 
 #[test]
@@ -63,11 +63,12 @@ fn override_globs_match_absolute_and_relative() {
         "[[overrides]]\npath = \"**/*.off.sh\"\nenabled = false\n",
     );
     let config = Config::load(Some(&path)).unwrap();
-    assert!(!config.is_enabled(
+    let overrides = Overrides::new(&config.overrides);
+    assert!(!overrides.is_enabled(
         &PathBuf::from("/plugins/x.off.sh"),
         std::path::Path::new("x.off.sh")
     ));
-    assert!(config.is_enabled(
+    assert!(overrides.is_enabled(
         &PathBuf::from("/plugins/x.sh"),
         std::path::Path::new("x.sh")
     ));

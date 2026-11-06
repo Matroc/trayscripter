@@ -24,6 +24,8 @@ use crate::tray::{self, Tray};
 pub enum UserEvent {
     Menu(tray_icon::menu::MenuEvent),
     Tray(tray_icon::TrayIconEvent),
+    /// A global `shortcut=` chord was pressed; the payload is the hotkey id.
+    Hotkey(u32),
     RunDone {
         /// Plugin id: a `reload_plugins` between spawn and completion can
         /// change every index in `states`.
@@ -31,6 +33,21 @@ pub enum UserEvent {
         result: runner::RunResult,
         reason: RefreshReason,
         seq: u64,
+    },
+    StreamFrame {
+        plugin: String,
+        seq: u64,
+        frame: String,
+        truncated: bool,
+        /// Reason the stream was started; a stream keeps it for every frame.
+        reason: RefreshReason,
+    },
+    StreamEnded {
+        plugin: String,
+        seq: u64,
+        status: Option<i32>,
+        stderr: String,
+        cancelled: bool,
     },
     Refresh {
         plugin: String,
@@ -55,9 +72,9 @@ struct App {
     trays: Vec<Option<Tray>>,
     /// Rendered content hash per plugin, so an unchanged menu is not replaced.
     menu_signatures: Vec<u64>,
-    /// Content a plugin menu waits to show; installed when the menu is about to
-    /// be presented.
-    pending_menus: Vec<Option<u64>>,
+    /// Content a plugin menu waits to show, with the signature it was built
+    /// from; installed when the menu is about to be presented.
+    pending_menus: Vec<Option<(u64, menu::MenuModel)>>,
     /// Same for the app tray menu.
     pending_app_menu: Option<u64>,
     app_tray: Option<Tray>,
@@ -70,6 +87,11 @@ struct App {
     last_theme_poll: Instant,
     logged_webview: HashSet<String>,
     action_registry: Arc<menu::action::ActionRegistry>,
+    /// Platform shortcut registrations; `None` when the platform cannot
+    /// provide them.
+    hotkeys: Option<crate::hotkey::Registry>,
+    /// `shortcut=` values per plugin menu, as built.
+    shortcuts: Vec<std::collections::BTreeMap<String, String>>,
     #[cfg(target_os = "linux")]
     logged_refresh_on_open: HashSet<String>,
     pending_menu_open: HashSet<usize>,
@@ -101,7 +123,7 @@ impl App {
         let disabled_plugins = plugin::discover_disabled(&config);
         let trays = (0..states.len()).map(|_| None).collect();
         let menu_signatures = vec![0; states.len()];
-        let pending_menus = vec![None; states.len()];
+        let pending_menus = (0..states.len()).map(|_| None).collect();
         Self {
             config,
             config_path,
@@ -122,6 +144,10 @@ impl App {
             last_theme_poll: Instant::now(),
             logged_webview: HashSet::new(),
             action_registry: Arc::new(menu::action::ActionRegistry::default()),
+            hotkeys: crate::hotkey::Registry::new()
+                .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
+                .ok(),
+            shortcuts: Vec::new(),
             #[cfg(target_os = "linux")]
             logged_refresh_on_open: HashSet::new(),
             pending_menu_open: HashSet::new(),
@@ -140,41 +166,30 @@ impl App {
         }
     }
 
-    fn build_plugin_menu(&self, index: usize) -> Result<menu::BuiltMenu, String> {
-        menu::build(
-            index,
-            &self.states,
-            &self.disabled_plugins,
-            self.control.is_some(),
-            self.theme,
-            self.scale,
-        )
-    }
-
     /// Build a menu and tray icon for every plugin state.
     fn build_trays(&mut self) {
         self.trays = (0..self.states.len()).map(|_| None).collect();
         self.menu_signatures = vec![0; self.states.len()];
-        self.pending_menus = vec![None; self.states.len()];
+        self.pending_menus = (0..self.states.len()).map(|_| None).collect();
         self.pending_app_menu = None;
+        self.shortcuts = vec![std::collections::BTreeMap::new(); self.states.len()];
         for index in 0..self.states.len() {
-            match self.build_plugin_menu(index) {
-                Ok(built) => {
-                    self.actions.extend(built.actions);
-                    self.menu_signatures[index] = menu::plugin_menu_signature(
-                        index,
-                        &self.states,
-                        &self.disabled_plugins,
-                        self.control.is_some(),
-                        self.theme,
-                    );
-                    let tray =
-                        tray::create(&self.states[index], self.theme, self.scale, built.menu);
-                    if let Some(tray) = &tray {
-                        self.apply_click_policy(index, tray);
-                    }
-                    self.trays[index] = tray;
-                }
+            let signature = menu::plugin_menu_signature(
+                index,
+                &self.states,
+                &self.disabled_plugins,
+                self.control.is_some(),
+                self.theme,
+            );
+            match menu::model(
+                index,
+                &self.states,
+                &self.disabled_plugins,
+                self.control.is_some(),
+                self.theme,
+                self.scale,
+            ) {
+                Ok(model) => self.install_model(index, signature, model),
                 Err(e) => logging::plugin_log(
                     &self.states[index].plugin.id,
                     log::Level::Warn,
@@ -182,6 +197,8 @@ impl App {
                 ),
             }
         }
+        // A build that failed for every plugin still drops their chords.
+        self.sync_hotkeys();
         self.update_app_tray();
     }
 
@@ -212,11 +229,8 @@ impl App {
         for plugin in plugin::discover(&self.config) {
             match previous.remove(&plugin.id) {
                 Some(mut state) => {
-                    state.plugin = plugin;
+                    state.set_plugin(plugin);
                     state.enabled = true;
-                    state.next_due = None;
-                    state.child = Arc::new(Mutex::new(None));
-                    state.cancel = Arc::new(AtomicBool::new(false));
                     states.push(state);
                 }
                 None => states.push(PluginState::new(plugin, true)),
@@ -331,33 +345,73 @@ impl App {
             return;
         }
         if tray::PRESENT_MENUS_OURSELVES {
-            self.pending_menus[index] = Some(signature);
+            // The native menu waits for the click that presents it, but its
+            // actions and global shortcuts must work without the menu ever
+            // having been opened.
+            let Ok(model) = menu::model(
+                index,
+                &self.states,
+                &self.disabled_plugins,
+                self.control.is_some(),
+                self.theme,
+                self.scale,
+            ) else {
+                self.log_menu_build_failure(index);
+                return;
+            };
+            self.record_menu_actions(index, &model);
+            self.pending_menus[index] = Some((signature, model));
             return;
         }
-        self.install_menu(index, signature);
+        let Ok(model) = menu::model(
+            index,
+            &self.states,
+            &self.disabled_plugins,
+            self.control.is_some(),
+            self.theme,
+            self.scale,
+        ) else {
+            self.log_menu_build_failure(index);
+            return;
+        };
+        self.install_model(index, signature, model);
     }
 
-    /// Install a built menu for a plugin and record its signature.
-    fn install_menu(&mut self, index: usize, signature: u64) {
+    fn log_menu_build_failure(&self, index: usize) {
+        if let Some(state) = self.states.get(index) {
+            logging::plugin_log(
+                &state.plugin.id,
+                log::Level::Warn,
+                format_args!("cannot build menu"),
+            );
+        }
+    }
+
+    /// Keep the dispatch map and the global shortcuts in step with the menu a
+    /// model describes.
+    fn record_menu_actions(&mut self, index: usize, model: &menu::MenuModel) {
+        let prefix = self.states[index].plugin.fnv8();
+        self.actions.retain(|id, _| !id.starts_with(&prefix));
+        self.actions.extend(model.actions.clone());
+        if let Some(slot) = self.shortcuts.get_mut(index) {
+            *slot = model.shortcuts.clone();
+        }
+        self.sync_hotkeys();
+    }
+
+    /// Turn a model into native widgets and record its signature.
+    fn install_model(&mut self, index: usize, signature: u64, model: menu::MenuModel) {
         if index >= self.states.len() {
             return;
         }
-        let Ok(built) = self.build_plugin_menu(index) else {
-            if let Some(state) = self.states.get(index) {
-                logging::plugin_log(
-                    &state.plugin.id,
-                    log::Level::Warn,
-                    format_args!("cannot build menu"),
-                );
-            }
-            return;
-        };
-        let prefix = self.states[index].plugin.fnv8();
-        self.actions.retain(|id, _| !id.starts_with(&prefix));
-        self.actions.extend(built.actions);
+        self.record_menu_actions(index, &model);
         if let Some(slot) = self.menu_signatures.get_mut(index) {
             *slot = signature;
         }
+        let Ok(built) = menu::to_native(model) else {
+            self.log_menu_build_failure(index);
+            return;
+        };
         if let Some(tray) = self.trays.get(index).and_then(Option::as_ref) {
             tray.icon.set_menu(Some(Box::new(built.menu)));
             self.apply_click_policy(index, tray);
@@ -375,11 +429,15 @@ impl App {
     /// presents menus itself; Linux keeps its menus installed eagerly.
     #[cfg(not(target_os = "linux"))]
     fn apply_pending_menu(&mut self, index: usize) {
-        let Some(signature) = self.pending_menus.get(index).copied().flatten() else {
+        let Some((signature, model)) = self
+            .pending_menus
+            .get_mut(index)
+            .map(Option::take)
+            .flatten()
+        else {
             return;
         };
-        self.pending_menus[index] = None;
-        self.install_menu(index, signature);
+        self.install_model(index, signature, model);
     }
 
     /// Install the app tray's pending menu, if any.
@@ -414,6 +472,21 @@ impl App {
         if let Some(tray) = &self.app_tray {
             tray.icon.show_menu();
         }
+    }
+
+    /// Reconcile platform shortcut registrations with what the built menus
+    /// declare. Later plugins win when two menus use the same chord.
+    fn sync_hotkeys(&mut self) {
+        let Some(registry) = &mut self.hotkeys else {
+            return;
+        };
+        let mut wanted = std::collections::BTreeMap::new();
+        for shortcuts in &self.shortcuts {
+            for (shortcut, action) in shortcuts {
+                wanted.insert(crate::hotkey::normalize(shortcut), action.clone());
+            }
+        }
+        registry.sync(&wanted);
     }
 
     fn apply_click_policy(&self, index: usize, tray: &Tray) {
@@ -468,10 +541,9 @@ impl App {
             return;
         }
         if state.running {
-            // A new run supersedes the old one, including a pending
-            // refreshOnOpen presentation: only the run a click started may
-            // open a menu.
-            self.pending_menu_open.remove(&index);
+            // A new run supersedes the old one. A pending refreshOnOpen
+            // presentation stays: it is presented by the run that replaces the
+            // cancelled one, which is the run the click asked for.
             state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
@@ -489,6 +561,56 @@ impl App {
         let child = Arc::clone(&state.child);
         let theme = self.theme;
         let proxy = self.proxy.clone();
+        if plugin
+            .metadata
+            .plugin_type
+            .eq_ignore_ascii_case("streamable")
+        {
+            // Each stream owns its stdin slot, so a previous generation's
+            // cleanup can only ever drop its own handle.
+            let stdin = Arc::new(Mutex::new(None));
+            state.stdin = Arc::clone(&stdin);
+            let id = plugin.id.clone();
+            crate::stream::spawn(
+                crate::stream::StreamRequest {
+                    plugin,
+                    reason,
+                    cfg: config,
+                    theme,
+                    seq,
+                    cancel,
+                    data_root: None,
+                    cache_root: None,
+                },
+                child,
+                stdin,
+                move |event| match event {
+                    crate::stream::StreamEvent::Frame { text, truncated } => {
+                        let _ = proxy.send_event(UserEvent::StreamFrame {
+                            plugin: id.clone(),
+                            seq,
+                            frame: text,
+                            truncated,
+                            reason,
+                        });
+                    }
+                    crate::stream::StreamEvent::Ended {
+                        status,
+                        stderr,
+                        cancelled,
+                    } => {
+                        let _ = proxy.send_event(UserEvent::StreamEnded {
+                            plugin: id.clone(),
+                            seq,
+                            status,
+                            stderr,
+                            cancelled,
+                        });
+                    }
+                },
+            );
+            return;
+        }
         std::thread::spawn(move || {
             let request = runner::RunRequest {
                 plugin: &plugin,
@@ -515,6 +637,9 @@ impl App {
         self.action_registry.kill_all();
         for state in &mut self.states {
             state.cancel.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = state.stdin.lock() {
+                slot.take();
+            }
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
                     runner::kill_tree(handle.pid);
@@ -528,6 +653,11 @@ impl App {
         let Some(action) = self.actions.get(&id).cloned() else {
             return;
         };
+        self.dispatch(action);
+    }
+
+    /// Run a menu action, whether it came from a click or a global shortcut.
+    fn dispatch(&mut self, action: ClickAction) {
         match action {
             ClickAction::Header { plugin, params, .. } => {
                 self.run_actions(plugin, &params);
@@ -623,6 +753,7 @@ impl App {
             self.theme,
             callback,
             Arc::clone(&self.action_registry),
+            Some(Arc::clone(&self.states[index].stdin)),
         );
     }
 
@@ -643,6 +774,9 @@ impl App {
             state
                 .cancel
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut slot) = state.stdin.lock() {
+                slot.take();
+            }
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
                     runner::kill_tree(handle.pid);
@@ -775,6 +909,12 @@ impl App {
         if state.plugin.metadata.refresh_on_open && !cfg!(target_os = "linux") {
             return;
         }
+        // A cron occurrence is a fixed point in time and has no interval to cap
+        // a postponement, so delaying it would move the run past the schedule
+        // and repeated menu opens could starve it.
+        if !state.schedule.is_empty() {
+            return;
+        }
         let Some(delay) = state
             .plugin
             .metadata
@@ -867,6 +1007,11 @@ impl App {
                     // The DTO is bounded: a chatty plugin must not blow the
                     // response past the client's read limit.
                     schedule: clipped(&state.plugin.metadata.schedule, SNAPSHOT_LINE_LIMIT),
+                    schedule_errors: state
+                        .schedule_errors
+                        .iter()
+                        .map(|error| clipped(error, SNAPSHOT_LINE_LIMIT))
+                        .collect(),
                     last_updated_ms: state.last_updated.map(|updated| {
                         wall - now.saturating_duration_since(updated).as_millis() as i64
                     }),
@@ -892,6 +1037,7 @@ impl App {
                             )
                         })
                         .collect(),
+                    variables: declared_variables(&state.plugin),
                     logs: logging::plugin_recent(&state.plugin.id, 500)
                         .iter()
                         .map(bounded_log)
@@ -992,6 +1138,39 @@ impl App {
                 Ok(()) => ControlResponse::Ok,
                 Err(message) => ControlResponse::Error { message },
             },
+            ControlRequest::SaveVariables { plugin, values } => {
+                let Some(index) = self.states.iter().position(|s| s.plugin.id == plugin) else {
+                    return ControlResponse::Error {
+                        message: format!("unknown plugin: {plugin}"),
+                    };
+                };
+                let state = &self.states[index];
+                let variables = &state.plugin.metadata.variables;
+                if variables.is_empty() {
+                    return ControlResponse::Error {
+                        message: "plugin declares no variables".to_string(),
+                    };
+                }
+                let path = state.plugin.vars_path();
+                let result = crate::metadata::ensure_vars_file(&path, variables)
+                    .and_then(|path| crate::metadata::read_vars(&path))
+                    .and_then(|existing| {
+                        crate::metadata::merge_variable_values(variables, &existing, &values)
+                    })
+                    .and_then(|merged| crate::metadata::write_vars(&path, &merged));
+                match result {
+                    Ok(()) => {
+                        logging::plugin_log(
+                            &self.states[index].plugin.id,
+                            log::Level::Info,
+                            format_args!("variables saved"),
+                        );
+                        self.start_run(index, RefreshReason::Manual);
+                        ControlResponse::Ok
+                    }
+                    Err(message) => ControlResponse::Error { message },
+                }
+            }
             ControlRequest::Preview { plugin } => match self.preview_png(&plugin) {
                 Ok(png) => ControlResponse::Preview { png },
                 Err(message) => ControlResponse::Error { message },
@@ -1187,6 +1366,25 @@ fn bounded_metadata(metadata: &crate::metadata::Metadata) -> crate::metadata::Me
     bounded
 }
 
+/// Effective value of every declared variable, keyed by name. These are not
+/// clipped: the configuration window submits them back, and a shortened value
+/// would overwrite the user's file with a truncated one.
+fn declared_variables(
+    plugin: &crate::plugin::Plugin,
+) -> std::collections::BTreeMap<String, String> {
+    let values = runner::build_variables(plugin);
+    plugin
+        .metadata
+        .variables
+        .iter()
+        .filter_map(|variable| {
+            values
+                .get(&variable.name)
+                .map(|value| (variable.name.clone(), value.clone()))
+        })
+        .collect()
+}
+
 fn bounded_run(run: &scheduler::LastRun) -> scheduler::LastRun {
     let mut bounded = run.clone();
     bounded.stdout = clipped(&run.stdout, control::SNAPSHOT_TEXT_LIMIT);
@@ -1253,6 +1451,14 @@ pub fn run(
     tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event));
     }));
+    let hotkey_proxy = proxy.clone();
+    global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
+        move |event: global_hotkey::GlobalHotKeyEvent| {
+            if event.state() == global_hotkey::HotKeyState::Pressed {
+                let _ = hotkey_proxy.send_event(UserEvent::Hotkey(event.id()));
+            }
+        },
+    ));
     let tick_proxy = proxy.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -1271,10 +1477,8 @@ pub fn run(
         control,
     );
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(
-            scheduler::next_deadline(&app.states, Instant::now())
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1)),
-        );
+        *control_flow =
+            ControlFlow::WaitUntil(scheduler::next_deadline(&app.states, Instant::now()));
         match event {
             Event::NewEvents(StartCause::Init) => {
                 app.initialize();
@@ -1298,7 +1502,6 @@ pub fn run(
                             log::Level::Debug,
                             format_args!("ignoring stale run result"),
                         );
-                        app.pending_menu_open.remove(&index);
                         return;
                     }
                     state.apply_result(result, reason, Instant::now());
@@ -1311,10 +1514,79 @@ pub fn run(
                     app.show_plugin_menu(index);
                 }
             }
+            Event::UserEvent(UserEvent::StreamFrame {
+                plugin,
+                seq,
+                frame,
+                truncated,
+                reason,
+            }) => {
+                let Some(index) = app.states.iter().position(|s| s.plugin.id == plugin) else {
+                    log::debug!("dropping frame of removed plugin {plugin}");
+                    return;
+                };
+                let Some(state) = app.states.get_mut(index) else {
+                    return;
+                };
+                if state.run_seq != seq {
+                    logging::plugin_log(
+                        &state.plugin.id,
+                        log::Level::Debug,
+                        format_args!("ignoring stale run result"),
+                    );
+                    return;
+                }
+                state.apply_frame(&frame, truncated, Instant::now(), reason);
+                app.rebuild_menu(index);
+                app.update_tray(index);
+                app.update_app_tray();
+                if app.pending_menu_open.remove(&index) {
+                    #[cfg(not(target_os = "linux"))]
+                    app.show_plugin_menu(index);
+                }
+            }
+            Event::UserEvent(UserEvent::StreamEnded {
+                plugin,
+                seq,
+                status,
+                stderr,
+                cancelled,
+            }) => {
+                let Some(index) = app.states.iter().position(|s| s.plugin.id == plugin) else {
+                    log::debug!("dropping end of removed plugin {plugin}");
+                    return;
+                };
+                let Some(state) = app.states.get_mut(index) else {
+                    return;
+                };
+                if state.run_seq != seq {
+                    logging::plugin_log(
+                        &state.plugin.id,
+                        log::Level::Debug,
+                        format_args!("ignoring stale run result"),
+                    );
+                    return;
+                }
+                state.apply_stream_end(status, stderr, cancelled, Instant::now());
+                app.rebuild_menu(index);
+                app.update_tray(index);
+                app.update_app_tray();
+                app.pending_menu_open.remove(&index);
+            }
             Event::UserEvent(UserEvent::Refresh { plugin, reason }) => {
                 match app.states.iter().position(|s| s.plugin.id == plugin) {
                     Some(index) => app.start_run(index, reason),
                     None => log::debug!("ignoring refresh for removed plugin {plugin}"),
+                }
+            }
+            Event::UserEvent(UserEvent::Hotkey(id)) => {
+                let Some(action_id) = app.hotkeys.as_ref().and_then(|r| r.action_for(id)) else {
+                    log::debug!("global shortcut {id} has no registration");
+                    return;
+                };
+                match app.actions.get(&action_id).cloned() {
+                    Some(action) => app.dispatch(action),
+                    None => log::debug!("global shortcut {action_id} has no action"),
                 }
             }
             Event::UserEvent(UserEvent::Tick) => app.on_tick(),

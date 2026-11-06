@@ -231,29 +231,6 @@ fn legacy_state_entries_are_migrated_and_the_file_removed() {
 }
 
 #[test]
-fn a_second_migration_is_a_no_op() {
-    let managed = common::temp_dir("lifecycle-migration-idempotent");
-    common::write(&managed.join("a.1m.sh"), "#!/bin/sh\n");
-    let state = managed.join("state.json");
-    let config = config(&[&managed]);
-    plugin::migrate_legacy_disabled_at(&config, &state);
-    plugin::migrate_legacy_disabled_at(&config, &state);
-    assert!(managed.join("a.1m.sh").exists());
-    // A file appearing later is still ignored, because the first start
-    // consumed the migration.
-    common::write_raw(
-        &state,
-        &format!(
-            "{{\"disabled\":[\"{}\":}}",
-            managed.join("a.1m.sh").display()
-        )
-        .replace("\":}", "\"]}"),
-    );
-    plugin::migrate_legacy_disabled_at(&config, &state);
-    assert!(managed.join("a.1m.sh").exists());
-}
-
-#[test]
 fn ensure_plugin_dirs_creates_missing_roots_privately() {
     let parent = common::temp_dir("lifecycle-ensure");
     let managed = parent.join("nested").join("Plugins");

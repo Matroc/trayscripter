@@ -142,3 +142,23 @@ fn name_is_first_dot_component_and_order_is_case_insensitive() {
     let names: Vec<_> = discover(&root).into_iter().map(|p| p.name).collect();
     assert_eq!(names, ["alpha", "Zed"]);
 }
+
+#[test]
+fn a_nested_root_is_listed_once_with_its_own_ignore() {
+    let parent = common::temp_dir("discovery-nested-roots");
+    let nested = parent.join("plugins");
+    common::write_raw(&nested.join("blocked.1m.sh.disabled"), "#!/bin/sh\n");
+    common::write_raw(&nested.join("kept.1m.sh.disabled"), "#!/bin/sh\n");
+    // The outer root filters the nested directory, the nested root does not:
+    // its entries must still be found, and only once.
+    common::write_raw(&parent.join(".swiftbarignore"), "plugins/*\n");
+    let config = Config {
+        plugin_dirs: vec![parent.clone(), nested.clone()],
+        ..Config::default()
+    };
+    let names: Vec<_> = plugin::discover_disabled(&config)
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["blocked", "kept"]);
+}

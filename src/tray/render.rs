@@ -120,7 +120,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
             visible = true;
         }
     } else if let Some(icon) = &line.icon {
-        if draw_symbol(
+        if let Some(width) = draw_symbol(
             &mut canvas,
             icon,
             line.icon_filled,
@@ -129,7 +129,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
             pen_x,
             height,
         ) {
-            pen_x += symbol_advance(icon, line.icon_filled, font_px, theme);
+            pen_x += width;
             max_x = max_x.max(pen_x.round() as i32);
             visible = true;
         }
@@ -146,7 +146,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
     for (index, ch) in chars.iter().enumerate() {
         while inline.peek().is_some_and(|symbol| symbol.index <= index) {
             if let Some(symbol) = inline.next() {
-                if draw_symbol(
+                if let Some(width) = draw_symbol(
                     &mut canvas,
                     &symbol.icon,
                     symbol.filled,
@@ -155,7 +155,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
                     pen_x,
                     height,
                 ) {
-                    pen_x += symbol_advance(&symbol.icon, symbol.filled, font_px, theme);
+                    pen_x += width;
                     max_x = max_x.max(pen_x.round() as i32);
                     visible = true;
                 }
@@ -191,7 +191,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
     }
 
     for symbol in inline {
-        if draw_symbol(
+        if let Some(width) = draw_symbol(
             &mut canvas,
             &symbol.icon,
             symbol.filled,
@@ -200,7 +200,7 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
             pen_x,
             height,
         ) {
-            pen_x += symbol_advance(&symbol.icon, symbol.filled, font_px, theme);
+            pen_x += width;
             max_x = max_x.max(pen_x.round() as i32);
             visible = true;
         }
@@ -218,12 +218,8 @@ pub fn render_line(line: &MenuLine, theme: Theme, scale: f32) -> Option<Rendered
     })
 }
 
-fn symbol_advance(icon: &str, filled: bool, px: f32, theme: Theme) -> f32 {
-    crate::icons::symbol_image_filled(icon, filled, px, theme)
-        .map(|image| image.width() as f32)
-        .unwrap_or(0.0)
-}
-
+/// Draw a symbol and return the width the pen advances by, or `None` when the
+/// glyph cannot be resolved.
 fn draw_symbol(
     canvas: &mut RgbaImage,
     icon: &str,
@@ -232,13 +228,11 @@ fn draw_symbol(
     theme: Theme,
     pen_x: f32,
     canvas_height: u32,
-) -> bool {
-    let Some(image) = crate::icons::symbol_image_filled(icon, filled, px, theme) else {
-        return false;
-    };
+) -> Option<f32> {
+    let image = crate::icons::symbol_image_filled(icon, filled, px, theme)?;
     let y = ((canvas_height as i32 - image.height() as i32) / 2).max(0);
     draw_image(canvas, &image, pen_x.round() as i32, y);
-    true
+    Some(image.width() as f32)
 }
 
 fn draw_image(canvas: &mut RgbaImage, image: &RgbaImage, x: i32, y: i32) {
@@ -316,10 +310,8 @@ mod tests {
     #[test]
     fn renders_text_and_respects_width() {
         let line = MenuLine::plain("Updates");
-        let Some(rendered) = render_line(&line, Theme::Light, 2.0) else {
-            eprintln!("skipping text render: no system font");
-            return;
-        };
+        let rendered = render_line(&line, Theme::Light, 2.0)
+            .expect("no usable system font: text rendering cannot be verified here");
         assert!(rendered.image.width() < 640);
         assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
     }

@@ -1,6 +1,7 @@
 //! Native configuration UI. Runs as a separate process that talks to the
 //! running tray application over the loopback control protocol.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,6 +12,7 @@ use eframe::egui;
 use crate::config::{Config, Override};
 use crate::control::{self, ControlRequest, ControlResponse, PluginSnapshot, Snapshot, UiEndpoint};
 use crate::logging::LogEntry;
+use crate::metadata::VariableKind;
 use crate::model::{Item, MenuLine, Output, Params};
 
 /// Largest portion of the log file the viewer loads.
@@ -186,12 +188,13 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
     Status,
     Output,
     Diagnostics,
     Info,
+    Variables,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -317,6 +320,9 @@ struct ConfigUi {
     tab: Tab,
     selection: Option<Selection>,
     detail_tab: DetailTab,
+    /// Submitted values of the selected plugin's declared variables, keyed by
+    /// plugin id.
+    variable_form: Option<(String, BTreeMap<String, String>)>,
     form: Option<Form>,
     form_error: Option<String>,
     plugin_log_filter: String,
@@ -361,6 +367,7 @@ impl ConfigUi {
             tab,
             selection: None,
             detail_tab: DetailTab::Status,
+            variable_form: None,
             form: None,
             form_error: None,
             plugin_log_filter: String::new(),
@@ -567,6 +574,7 @@ impl ConfigUi {
 
     fn plugin_detail(&mut self, ui: &mut egui::Ui) {
         let mut detail_tab = self.detail_tab;
+        let mut variable_form = self.variable_form.take();
         let mut log_filter = std::mem::take(&mut self.plugin_log_filter);
         let mut request: Option<ControlRequest> = None;
         let mut remove: Option<PathBuf> = None;
@@ -590,6 +598,7 @@ impl ConfigUi {
                     ui.heading("");
                     ui.label("");
                     self.detail_tab = detail_tab;
+                    self.variable_form = variable_form;
                     self.plugin_log_filter = log_filter;
                     return;
                 };
@@ -664,7 +673,11 @@ impl ConfigUi {
                         ui.selectable_value(&mut detail_tab, DetailTab::Output, "Output & logs");
                         ui.selectable_value(&mut detail_tab, DetailTab::Diagnostics, "Diagnostics");
                         ui.selectable_value(&mut detail_tab, DetailTab::Info, "Info");
+                        if !plugin.metadata.variables.is_empty() {
+                            ui.selectable_value(&mut detail_tab, DetailTab::Variables, "Variables");
+                        }
                     });
+                    detail_tab = detail_tab_for(detail_tab, plugin);
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("detail-scroll")
@@ -673,12 +686,16 @@ impl ConfigUi {
                             DetailTab::Output => output_view(ui, plugin, &mut log_filter),
                             DetailTab::Diagnostics => diagnostics_view(ui, plugin),
                             DetailTab::Info => info_view(ui, plugin),
+                            DetailTab::Variables => {
+                                variables_view(ui, plugin, &mut variable_form, &mut request)
+                            }
                         });
                 }
             }
         }
 
         self.detail_tab = detail_tab;
+        self.variable_form = variable_form;
         self.plugin_log_filter = log_filter;
         if let Some(request) = request {
             self.send(request);
@@ -1172,10 +1189,17 @@ fn status_view(ui: &mut egui::Ui, plugin: &PluginSnapshot) {
         });
     if !plugin.schedule.is_empty() {
         ui.add_space(6.0);
-        ui.colored_label(
-            egui::Color32::from_rgb(200, 120, 0),
-            "swiftbar.schedule is inactive in M2; filename interval applies",
-        );
+        if plugin.schedule_errors.is_empty() {
+            ui.label("cron schedule");
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 120, 0),
+                "invalid schedule entries are ignored",
+            );
+            for error in &plugin.schedule_errors {
+                ui.monospace(error);
+            }
+        }
         ui.monospace(&plugin.schedule);
     }
     ui.add_space(6.0);
@@ -1189,6 +1213,120 @@ fn status_view(ui: &mut egui::Ui, plugin: &PluginSnapshot) {
                 }
             });
     });
+}
+
+/// The tab a plugin actually shows: a remembered `Variables` tab is not
+/// available for a plugin that declares none.
+fn detail_tab_for(tab: DetailTab, plugin: &PluginSnapshot) -> DetailTab {
+    if tab == DetailTab::Variables && plugin.metadata.variables.is_empty() {
+        DetailTab::Status
+    } else {
+        tab
+    }
+}
+
+/// Seed values of the variables form: the effective value of every declared
+/// variable, else its declared default. The snapshot carries these unclipped,
+/// so saving cannot write back a shortened value.
+pub(crate) fn variable_form_values(plugin: &PluginSnapshot) -> (String, BTreeMap<String, String>) {
+    let mut values = BTreeMap::new();
+    for variable in &plugin.metadata.variables {
+        let value = plugin
+            .variables
+            .get(&variable.name)
+            .cloned()
+            .unwrap_or_else(|| variable.default.clone());
+        values.insert(variable.name.clone(), value);
+    }
+    (plugin.id.clone(), values)
+}
+
+/// Form for the variables a plugin declares. Values are submitted together
+/// and validated by the tray process before they reach the vars file.
+fn variables_view(
+    ui: &mut egui::Ui,
+    plugin: &PluginSnapshot,
+    form: &mut Option<(String, BTreeMap<String, String>)>,
+    request: &mut Option<ControlRequest>,
+) {
+    if form.as_ref().is_none_or(|(id, _)| id != &plugin.id) {
+        *form = Some(variable_form_values(plugin));
+    }
+    let Some((_, values)) = form.as_mut() else {
+        return;
+    };
+
+    ui.label("Values are written to the plugin's vars file.");
+    ui.add_space(4.0);
+    let red = egui::Color32::from_rgb(200, 60, 60);
+    let mut invalid = false;
+    egui::Grid::new("variables-grid")
+        .num_columns(3)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            for variable in &plugin.metadata.variables {
+                ui.label(&variable.name);
+                let value = values.entry(variable.name.clone()).or_default();
+                match variable.kind {
+                    VariableKind::String => {
+                        ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+                    }
+                    VariableKind::Number => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+                            if !value.trim().parse::<f64>().is_ok_and(f64::is_finite) {
+                                invalid = true;
+                                ui.colored_label(red, "not a number");
+                            }
+                        });
+                    }
+                    VariableKind::Boolean => {
+                        let mut checked = value.trim().eq_ignore_ascii_case("true");
+                        if ui.checkbox(&mut checked, "").changed() {
+                            *value = checked.to_string();
+                        }
+                    }
+                    VariableKind::Select => {
+                        if variable.options.is_empty() {
+                            ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+                        } else {
+                            egui::ComboBox::from_id_salt(&variable.name)
+                                .selected_text(value.clone())
+                                .show_ui(ui, |ui| {
+                                    for option in &variable.options {
+                                        ui.selectable_value(value, option.clone(), option);
+                                    }
+                                });
+                        }
+                    }
+                }
+                ui.small(&variable.description);
+                ui.end_row();
+            }
+        });
+
+    ui.add_space(8.0);
+    let mut revert = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!invalid, egui::Button::new("Save variables"))
+            .clicked()
+        {
+            *request = Some(ControlRequest::SaveVariables {
+                plugin: plugin.id.clone(),
+                values: values.clone(),
+            });
+        }
+        if ui.button("Revert").clicked() {
+            revert = true;
+        }
+    });
+    if invalid {
+        ui.colored_label(red, "Fix the invalid values before saving");
+    }
+    if revert {
+        *form = None;
+    }
 }
 
 fn output_view(ui: &mut egui::Ui, plugin: &PluginSnapshot, filter: &mut String) {
@@ -1528,6 +1666,75 @@ mod tests {
         let path = dir.join("trayscripter.log");
         std::fs::write(&path, contents).unwrap();
         path
+    }
+
+    fn test_snapshot(variables: Vec<crate::metadata::Variable>) -> PluginSnapshot {
+        PluginSnapshot {
+            id: "/tmp/p.1m.sh".into(),
+            name: "p".into(),
+            entry: PathBuf::from("/tmp/p.1m.sh"),
+            display_path: PathBuf::from("/tmp/p.1m.sh"),
+            root: PathBuf::from("/tmp"),
+            enabled: true,
+            running: false,
+            interval_secs: Some(60.0),
+            schedule: String::new(),
+            schedule_errors: Vec::new(),
+            last_updated_ms: None,
+            next_due_ms: None,
+            error: None,
+            output: None,
+            last_run: None,
+            metadata: crate::metadata::Metadata {
+                variables,
+                ..crate::metadata::Metadata::default()
+            },
+            environment: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    fn number_variable(name: &str, default: &str) -> crate::metadata::Variable {
+        crate::metadata::Variable {
+            name: name.into(),
+            kind: crate::metadata::VariableKind::Number,
+            default: default.into(),
+            description: String::new(),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_variables_form_seeds_from_effective_values() {
+        let mut plugin = test_snapshot(vec![number_variable("COUNT", "1")]);
+        plugin.variables.insert("COUNT".into(), "42".into());
+        // The clipped environment copy must not be what the form submits.
+        plugin.environment.insert("COUNT".into(), "…".into());
+        let (id, values) = variable_form_values(&plugin);
+        assert_eq!(id, plugin.id);
+        assert_eq!(values.get("COUNT").map(String::as_str), Some("42"));
+
+        // Without a value the declared default seeds the field.
+        let plugin = test_snapshot(vec![number_variable("COUNT", "7")]);
+        let (_, values) = variable_form_values(&plugin);
+        assert_eq!(values.get("COUNT").map(String::as_str), Some("7"));
+    }
+
+    #[test]
+    fn a_variables_tab_falls_back_for_plugins_without_variables() {
+        let empty = test_snapshot(Vec::new());
+        assert_eq!(
+            detail_tab_for(DetailTab::Variables, &empty),
+            DetailTab::Status
+        );
+        assert_eq!(detail_tab_for(DetailTab::Output, &empty), DetailTab::Output);
+
+        let with_variables = test_snapshot(vec![number_variable("COUNT", "1")]);
+        assert_eq!(
+            detail_tab_for(DetailTab::Variables, &with_variables),
+            DetailTab::Variables
+        );
     }
 
     #[test]

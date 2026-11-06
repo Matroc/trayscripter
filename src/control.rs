@@ -21,19 +21,19 @@ use crate::plugin::DisabledPlugin;
 use crate::scheduler::{LastRun, RunError};
 
 /// Largest accepted request line.
-pub const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Concurrent handled connections per server. Each handler can hold a 4 MiB
 /// buffer, so an unauthenticated peer must not be able to spawn threads
 /// without limit.
 const MAX_CONNECTIONS: usize = 32;
 /// Largest accepted response line. Snapshots are far bigger than requests and
 /// must not be truncated: a cut JSON object cannot be parsed at all.
-pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 /// Raw stdout/stderr text carried per plugin in a snapshot. The full text can
 /// be a megabyte per stream, which no window can show.
 pub const SNAPSHOT_TEXT_LIMIT: usize = 32 * 1024;
 /// How long a connection waits for the event loop to answer.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wall-clock budget for the whole request line, before authentication.
@@ -49,14 +49,31 @@ pub struct UiEndpoint {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
     Snapshot,
-    Restart { plugin: String },
+    Restart {
+        plugin: String,
+    },
     RefreshAll,
     ReloadPlugins,
-    AddPlugin { path: PathBuf },
-    RemovePlugin { path: PathBuf },
-    SetPluginEnabled { path: PathBuf, enabled: bool },
-    SaveConfig { config: Config },
-    Preview { plugin: String },
+    AddPlugin {
+        path: PathBuf,
+    },
+    RemovePlugin {
+        path: PathBuf,
+    },
+    SetPluginEnabled {
+        path: PathBuf,
+        enabled: bool,
+    },
+    SaveConfig {
+        config: Config,
+    },
+    SaveVariables {
+        plugin: String,
+        values: BTreeMap<String, String>,
+    },
+    Preview {
+        plugin: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +113,8 @@ pub struct PluginSnapshot {
     pub running: bool,
     pub interval_secs: Option<f64>,
     pub schedule: String,
+    /// `<swiftbar.schedule>` entries that failed to parse.
+    pub schedule_errors: Vec<String>,
     pub last_updated_ms: Option<i64>,
     pub next_due_ms: Option<i64>,
     pub error: Option<RunError>,
@@ -103,6 +122,9 @@ pub struct PluginSnapshot {
     pub last_run: Option<LastRun>,
     pub metadata: Metadata,
     pub environment: BTreeMap<String, String>,
+    /// Effective value of every declared variable, unclipped: the
+    /// configuration window writes these back to the vars file.
+    pub variables: BTreeMap<String, String>,
     pub logs: Vec<LogEntry>,
 }
 
@@ -110,6 +132,45 @@ pub struct PluginSnapshot {
 struct WireRequest {
     token: String,
     request: ControlRequest,
+}
+
+/// Run the slot-accounted accept loop of a loopback server on its own thread.
+/// `handle` runs on a fresh thread per connection and must return when the
+/// connection is done; its slot is released afterwards.
+fn accept_connections<H>(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    name: &'static str,
+    handle: H,
+) where
+    H: Fn(TcpStream) + Clone + Send + 'static,
+{
+    let slots = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            if slots.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                slots.fetch_sub(1, Ordering::SeqCst);
+                log::debug!("{name} connection refused: {MAX_CONNECTIONS} already open");
+                continue;
+            }
+            let handle = handle.clone();
+            let handler_slots = Arc::clone(&slots);
+            if let Err(e) = std::thread::Builder::new()
+                .name(format!("trayscripter-{name}"))
+                .spawn(move || {
+                    handle(stream);
+                    handler_slots.fetch_sub(1, Ordering::SeqCst);
+                })
+            {
+                log::warn!("cannot handle {name} connection: {e}");
+                slots.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    });
 }
 
 /// Location of the registration file of the running configuration window.
@@ -196,42 +257,16 @@ impl WindowServer {
             Err(e) => return Err(ServeError::Failed(e.into())),
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let window_addr = addr.clone();
         let server = Self {
             path,
             addr,
             stop: Arc::clone(&stop),
         };
-        let slots = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = stream else { continue };
-                if slots.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    slots.fetch_sub(1, Ordering::SeqCst);
-                    log::debug!("window connection refused: {MAX_CONNECTIONS} already open");
-                    continue;
-                }
-                let token = token.clone();
-                let signals = signals.clone();
-                let handler_slots = Arc::clone(&slots);
-                if let Err(e) = std::thread::Builder::new()
-                    .name("trayscripter-window".to_string())
-                    .spawn(move || {
-                        if let Err(e) = handle_window_request(stream, &token, signals) {
-                            log::debug!("window connection closed: {e}");
-                        }
-                        handler_slots.fetch_sub(1, Ordering::SeqCst);
-                    })
-                {
-                    log::warn!("cannot handle window connection: {e}");
-                    slots.fetch_sub(1, Ordering::SeqCst);
-                }
+        accept_connections(listener, stop, "window", move |stream| {
+            if let Err(e) = handle_window_request(stream, &token, signals.clone()) {
+                log::debug!("window connection closed: {e}");
             }
         });
-        let _ = window_addr;
         Ok(server)
     }
 }
@@ -271,10 +306,10 @@ fn handle_window_request(
         .as_ref()
         .and_then(|value| value.get("signal")?.as_str())
     {
-        Some("close") => Some(WindowSignal::Close),
-        _ => Some(WindowSignal::Focus),
+        Some("close") => WindowSignal::Close,
+        _ => WindowSignal::Focus,
     };
-    let reply = if authorised && signal.is_some_and(|signal| signals.send(signal).is_ok()) {
+    let reply = if authorised && signals.send(signal).is_ok() {
         "{\"ok\":true}\n".to_string()
     } else {
         "{\"ok\":false}\n".to_string()
@@ -392,34 +427,9 @@ impl ControlServer {
             token: token.clone(),
             stop: Arc::clone(&stop),
         };
-        let slots = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = stream else { continue };
-                if slots.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    slots.fetch_sub(1, Ordering::SeqCst);
-                    log::debug!("control connection refused: {MAX_CONNECTIONS} already open");
-                    continue;
-                }
-                let proxy = proxy.clone();
-                let token = token.clone();
-                let handler_slots = Arc::clone(&slots);
-                let handler = move || {
-                    if let Err(e) = handle_connection(stream, &token, proxy) {
-                        log::debug!("control connection closed: {e}");
-                    }
-                    handler_slots.fetch_sub(1, Ordering::SeqCst);
-                };
-                if let Err(e) = std::thread::Builder::new()
-                    .name("trayscripter-control".to_string())
-                    .spawn(handler)
-                {
-                    log::warn!("cannot handle control connection: {e}");
-                    slots.fetch_sub(1, Ordering::SeqCst);
-                }
+        accept_connections(listener, stop, "control", move |stream| {
+            if let Err(e) = handle_connection(stream, &token, proxy.clone()) {
+                log::debug!("control connection closed: {e}");
             }
         });
         Ok(server)
@@ -427,10 +437,6 @@ impl ControlServer {
 
     pub fn endpoint_path(&self) -> &Path {
         &self.endpoint
-    }
-
-    pub fn addr(&self) -> &str {
-        &self.addr
     }
 }
 
@@ -688,6 +694,28 @@ mod tests {
     }
 
     #[test]
+    fn save_variables_uses_the_tagged_wire_format() {
+        let json = roundtrip(&ControlRequest::SaveVariables {
+            plugin: "/p/a.1m.sh".into(),
+            values: BTreeMap::from([("COUNT".to_string(), "42".to_string())]),
+        });
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "save_variables",
+                "plugin": "/p/a.1m.sh",
+                "values": {"COUNT": "42"},
+            })
+        );
+        let parsed: ControlRequest = serde_json::from_value(json).unwrap();
+        let ControlRequest::SaveVariables { plugin, values } = parsed else {
+            panic!("expected SaveVariables");
+        };
+        assert_eq!(plugin, "/p/a.1m.sh");
+        assert_eq!(values.get("COUNT").map(String::as_str), Some("42"));
+    }
+
+    #[test]
     fn save_config_roundtrips_a_whole_config() {
         let config = Config::default();
         let json = roundtrip(&ControlRequest::SaveConfig {
@@ -749,7 +777,8 @@ mod tests {
                 enabled: true,
                 running: false,
                 interval_secs: Some(60.0),
-                schedule: String::new(),
+                schedule: "*/15 * * * * | nope".into(),
+                schedule_errors: vec!["nope: expected 5 fields, got 1".into()],
                 last_updated_ms: Some(1),
                 next_due_ms: Some(2),
                 error: None,
@@ -757,6 +786,7 @@ mod tests {
                 last_run: None,
                 metadata: Metadata::default(),
                 environment: BTreeMap::new(),
+                variables: BTreeMap::new(),
                 logs: vec![LogEntry {
                     time: "t".into(),
                     level: "DEBUG".into(),
@@ -786,6 +816,11 @@ mod tests {
             Some("/p/a.1m.sh")
         );
         assert_eq!(snapshot.disabled_plugins[0].name, "b");
+        assert_eq!(
+            snapshot.plugins[0].schedule_errors,
+            vec!["nope: expected 5 fields, got 1".to_string()]
+        );
+        assert_eq!(snapshot.plugins[0].schedule, "*/15 * * * * | nope");
         assert_eq!(
             snapshot.plugins[0].output.as_ref().unwrap().header[0].title,
             "H"

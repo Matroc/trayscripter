@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::sync::{mpsc, Arc, Mutex};
@@ -54,7 +54,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         return cancelled_result();
     }
 
-    let mut command = match build_command(req) {
+    let mut command = match prepared_command(req, Stdio::null()) {
         Ok(command) => command,
         Err(e) => {
             return RunResult {
@@ -66,6 +66,159 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
             };
         }
     };
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return RunResult {
+                stdout: String::new(),
+                stderr: format!("cannot start plugin: {e}"),
+                status: None,
+                timed_out: false,
+                stdout_truncated: false,
+            };
+        }
+    };
+
+    let pid = child.id();
+    store_slot(child_slot, req.seq, pid);
+    if req.cancel.load(Ordering::SeqCst) {
+        kill_tree(pid);
+        let _ = child.wait();
+        clear_slot(child_slot, req.seq, pid);
+        return cancelled_result();
+    }
+
+    let readers = read_output(&mut child);
+    let exit = wait_for_exit(
+        &mut child,
+        pid,
+        Duration::from_secs(req.cfg.timeout_secs.max(1)),
+    );
+    clear_slot(child_slot, req.seq, pid);
+    if let Some(error) = &exit.error {
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!("waiting for plugin: {error}"),
+        );
+    }
+    let output = finish_readers(readers, pid, &req.plugin.id, "plugin");
+    RunResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        status: exit.status,
+        timed_out: exit.timed_out,
+        stdout_truncated: output.stdout_truncated,
+    }
+}
+
+/// Reader threads for a spawned child's piped stdout and stderr.
+pub(crate) struct Readers {
+    stdout: Option<mpsc::Receiver<ReadEvent>>,
+    stderr: Option<mpsc::Receiver<ReadEvent>>,
+}
+
+pub(crate) fn read_output(child: &mut Child) -> Readers {
+    Readers {
+        stdout: child
+            .stdout
+            .take()
+            .map(|reader| spawn_reader(reader, STDOUT_CAP)),
+        stderr: child
+            .stderr
+            .take()
+            .map(|reader| spawn_reader(reader, STDERR_CAP)),
+    }
+}
+
+/// How a child ended: its exit code, whether the timeout fired, and the error
+/// that made waiting impossible.
+pub(crate) struct Exit {
+    pub status: Option<i32>,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
+/// Poll a child until it exits or `timeout` expires. A timeout kills the whole
+/// process group and reaps the child.
+pub(crate) fn wait_for_exit(child: &mut Child, pid: u32, timeout: Duration) -> Exit {
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut error = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if Instant::now() >= deadline => {
+                timed_out = true;
+                kill_tree(pid);
+                let _ = child.kill();
+                break child.wait().ok().and_then(|status| status.code());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                error = Some(e.to_string());
+                kill_tree(pid);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    Exit {
+        status,
+        timed_out,
+        error,
+    }
+}
+
+/// What a finished child wrote, after the shared cap and detachment policy.
+pub(crate) struct Output {
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+}
+
+/// Join the readers of an exited child. A reader that never finishes means a
+/// descendant still holds the pipe, so the process group is killed.
+pub(crate) fn finish_readers(readers: Readers, pid: u32, plugin_id: &str, what: &str) -> Output {
+    let (stdout, stdout_truncated, stdout_detached) =
+        join_reader(readers.stdout, STDOUT_CAP, plugin_id);
+    let (stderr, stderr_truncated, stderr_detached) =
+        join_reader(readers.stderr, STDERR_CAP, plugin_id);
+    if stdout_detached || stderr_detached {
+        crate::logging::plugin_log(
+            plugin_id,
+            log::Level::Warn,
+            format_args!("{what}: descendant kept output open; killing the process group"),
+        );
+        kill_tree(pid);
+    }
+    if stdout_truncated {
+        crate::logging::plugin_log(
+            plugin_id,
+            log::Level::Warn,
+            format_args!("{what}: stdout exceeded {STDOUT_CAP} bytes; truncated"),
+        );
+    }
+    if stderr_truncated {
+        crate::logging::plugin_log(
+            plugin_id,
+            log::Level::Warn,
+            format_args!("{what}: stderr exceeded {STDERR_CAP} bytes; truncated"),
+        );
+    }
+    Output {
+        stdout,
+        stderr,
+        stdout_truncated,
+    }
+}
+
+/// Build the child command of a run: executable, working directory, stdin
+/// plumbing, environment and process group. Shared by one-shot runs and
+/// streamable plugins.
+pub(crate) fn prepared_command(req: &RunRequest, stdin: Stdio) -> Result<Command, String> {
+    let mut command = build_command(req)?;
 
     let data = data_dir_with(req.plugin, req.data_root.as_deref());
     let cache = cache_dir_with(req.plugin, req.cache_root.as_deref());
@@ -86,7 +239,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
 
     command
         .current_dir(req.plugin.working_dir())
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -120,89 +273,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         command.process_group(0);
     }
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return RunResult {
-                stdout: String::new(),
-                stderr: format!("cannot start plugin: {e}"),
-                status: None,
-                timed_out: false,
-                stdout_truncated: false,
-            };
-        }
-    };
-
-    let pid = child.id();
-    store_slot(child_slot, req.seq, pid);
-    if req.cancel.load(Ordering::SeqCst) {
-        kill_tree(pid);
-        let _ = child.wait();
-        clear_slot(child_slot, req.seq, pid);
-        return cancelled_result();
-    }
-
-    let stdout = child
-        .stdout
-        .take()
-        .map(|reader| spawn_reader(reader, STDOUT_CAP));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|reader| spawn_reader(reader, STDERR_CAP));
-
-    let deadline = Instant::now() + Duration::from_secs(req.cfg.timeout_secs.max(1));
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) if Instant::now() >= deadline => {
-                timed_out = true;
-                kill_tree(pid);
-                let _ = child.kill();
-                break child.wait().ok().and_then(|status| status.code());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                crate::logging::plugin_log(
-                    &req.plugin.id,
-                    log::Level::Warn,
-                    format_args!("waiting for plugin: {e}"),
-                );
-                kill_tree(pid);
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    clear_slot(child_slot, req.seq, pid);
-
-    let (stdout, stdout_truncated, stdout_detached) =
-        join_reader(stdout, STDOUT_CAP, req.plugin.id.as_str());
-    let (stderr, _, stderr_detached) = join_reader(stderr, STDERR_CAP, req.plugin.id.as_str());
-    if stdout_detached || stderr_detached {
-        crate::logging::plugin_log(
-            &req.plugin.id,
-            log::Level::Warn,
-            format_args!("descendant kept output open; killing the process group"),
-        );
-        kill_tree(pid);
-    }
-    if stdout_truncated {
-        crate::logging::plugin_log(
-            &req.plugin.id,
-            log::Level::Warn,
-            format_args!("stdout exceeded {STDOUT_CAP} bytes; truncated"),
-        );
-    }
-    RunResult {
-        stdout,
-        stderr,
-        status,
-        timed_out,
-        stdout_truncated,
-    }
+    Ok(command)
 }
 
 fn cancelled_result() -> RunResult {
@@ -215,7 +286,7 @@ fn cancelled_result() -> RunResult {
     }
 }
 
-fn store_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
+pub(crate) fn store_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
     if let Ok(mut slot) = slot.lock() {
         if slot.is_none_or(|handle| handle.seq <= seq) {
             *slot = Some(ChildHandle { seq, pid });
@@ -223,7 +294,7 @@ fn store_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
     }
 }
 
-fn clear_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
+pub(crate) fn clear_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: u32) {
     if let Ok(mut slot) = slot.lock() {
         if slot.is_some_and(|handle| handle.seq == seq && handle.pid == pid) {
             *slot = None;
@@ -314,10 +385,6 @@ pub(crate) fn join_reader(
     (text, truncated, detached)
 }
 
-pub fn data_dir(plugin: &Plugin) -> PathBuf {
-    data_dir_with(plugin, None)
-}
-
 fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
     root.map(Path::to_path_buf)
         .or_else(crate::platform::data_root)
@@ -325,10 +392,6 @@ fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
         .join("trayscripter")
         .join("plugin-data")
         .join(plugin.fnv8())
-}
-
-pub fn cache_dir(plugin: &Plugin) -> PathBuf {
-    cache_dir_with(plugin, None)
 }
 
 fn cache_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
@@ -593,16 +656,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("p.1m.sh");
         std::fs::write(&entry, "#!/usr/bin/env python3\nprint('x')\n").unwrap();
-        let plugin = Plugin {
-            id: entry.to_string_lossy().into_owned(),
-            name: "p".into(),
-            entry: entry.clone(),
-            display_path: entry.clone(),
-            bundle: None,
-            root: dir.clone(),
-            interval: None,
-            metadata: crate::metadata::Metadata::default(),
-        };
+        let plugin = crate::plugin::fixture_plugin(&entry.to_string_lossy(), &dir, None);
         let config = Config {
             windows_bash: String::new(),
             ..Config::default()

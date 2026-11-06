@@ -49,6 +49,40 @@ pub struct Override {
     pub enabled: Option<bool>,
 }
 
+/// Override globs compiled once per discovery pass, so walking a directory does
+/// not rebuild a matcher for every file. A pattern that does not compile is
+/// dropped here; `Config::normalize` reports it once when the configuration is
+/// loaded.
+pub struct Overrides {
+    compiled: Vec<(globset::GlobMatcher, Option<bool>)>,
+}
+
+impl Overrides {
+    pub fn new(overrides: &[Override]) -> Self {
+        let compiled = overrides
+            .iter()
+            .filter_map(|over| match globset::Glob::new(&over.path) {
+                Ok(glob) => Some((glob.compile_matcher(), over.enabled)),
+                Err(_) => None,
+            })
+            .collect();
+        Self { compiled }
+    }
+
+    pub fn is_enabled(&self, canonical: &Path, relative: &Path) -> bool {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let mut enabled = true;
+        for (matcher, value) in &self.compiled {
+            if matcher.is_match(canonical) || matcher.is_match(&relative) {
+                if let Some(value) = value {
+                    enabled = *value;
+                }
+            }
+        }
+        enabled
+    }
+}
+
 impl Config {
     /// Load configuration. A missing explicit path is an error; a missing
     /// default path yields defaults.
@@ -71,7 +105,7 @@ impl Config {
         Self::load_raw_with_default(explicit, &default_config_path())
     }
 
-    pub fn load_raw_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
+    fn load_raw_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
             None => default_path.to_path_buf(),
@@ -136,8 +170,8 @@ impl Config {
             self.timeout_secs = 86_400;
         }
         for over in &self.overrides {
-            if globset::Glob::new(&over.path).is_err() {
-                log::warn!("invalid override glob: {}", over.path);
+            if let Err(e) = globset::Glob::new(&over.path) {
+                log::warn!("invalid override glob {}: {e}; ignored", over.path);
             }
         }
     }
@@ -147,23 +181,6 @@ impl Config {
         if !dirs.is_empty() {
             self.plugin_dirs = dirs.into_iter().map(|p| expand_path(&p)).collect();
         }
-    }
-
-    pub fn is_enabled(&self, canonical: &Path, relative: &Path) -> bool {
-        let mut enabled = true;
-        for over in &self.overrides {
-            let Ok(matcher) = globset::Glob::new(&over.path) else {
-                continue;
-            };
-            let matcher = matcher.compile_matcher();
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if matcher.is_match(canonical) || matcher.is_match(&relative) {
-                if let Some(value) = over.enabled {
-                    enabled = value;
-                }
-            }
-        }
-        enabled
     }
 }
 
@@ -182,7 +199,7 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Expand a leading `~/` or `$HOME/`.
-pub fn expand_path(path: &Path) -> PathBuf {
+fn expand_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     if let Some(rest) = text.strip_prefix("~/") {
@@ -234,7 +251,8 @@ mod tests {
             }],
             ..Config::default()
         };
-        assert!(!c.is_enabled(Path::new("/p/a/x.off.sh"), Path::new("a/x.off.sh")));
-        assert!(c.is_enabled(Path::new("/p/a/x.sh"), Path::new("a/x.sh")));
+        let overrides = Overrides::new(&c.overrides);
+        assert!(!overrides.is_enabled(Path::new("/p/a/x.off.sh"), Path::new("a/x.off.sh")));
+        assert!(overrides.is_enabled(Path::new("/p/a/x.sh"), Path::new("a/x.sh")));
     }
 }

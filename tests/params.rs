@@ -44,9 +44,13 @@ fn tokeniser_stops_when_a_key_has_no_equals() {
 }
 
 #[test]
-fn stdin_is_not_reported_as_an_executable_action() {
+fn stdin_alone_is_an_executable_action() {
     let mut params = Params::new();
-    params.insert("stdin", "x");
+    params.insert("stdin", "ping");
+    assert!(trayscripter::model::has_action(&params));
+
+    // An empty value plans nothing, so it is not an action either.
+    params.insert("stdin", "   ");
     assert!(!trayscripter::model::has_action(&params));
 }
 

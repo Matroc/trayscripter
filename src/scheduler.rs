@@ -62,8 +62,15 @@ pub struct PluginState {
     pub error: Option<RunError>,
     pub running: bool,
     pub child: Arc<Mutex<Option<ChildHandle>>>,
+    /// Writes go to the child of a streamable plugin. A one-shot run leaves it
+    /// empty.
+    pub stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pub cancel: Arc<AtomicBool>,
     pub next_due: Option<Instant>,
+    /// Parsed `<swiftbar.schedule>` expressions, empty when there is none.
+    pub schedule: Vec<crate::cron::Schedule>,
+    /// Expressions that failed to parse, each as `"<expr>: <error>"`.
+    pub schedule_errors: Vec<String>,
     pub header_index: usize,
     pub enabled: bool,
     pub last_updated: Option<Instant>,
@@ -73,14 +80,18 @@ pub struct PluginState {
 
 impl PluginState {
     pub fn new(plugin: Plugin, enabled: bool) -> Self {
+        let (schedule, schedule_errors) = parse_schedule(&plugin);
         Self {
             plugin,
             output: None,
             error: None,
             running: false,
             child: Arc::new(Mutex::new(None)),
+            stdin: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
             next_due: None,
+            schedule,
+            schedule_errors,
             header_index: 0,
             enabled,
             last_updated: None,
@@ -89,7 +100,20 @@ impl PluginState {
         }
     }
 
-    pub fn now_due(&self, now: Instant) -> bool {
+    /// Point the state at a freshly discovered definition of the same plugin,
+    /// dropping the process and schedule state that belonged to the old file.
+    pub fn set_plugin(&mut self, plugin: Plugin) {
+        let (schedule, schedule_errors) = parse_schedule(&plugin);
+        self.plugin = plugin;
+        self.schedule = schedule;
+        self.schedule_errors = schedule_errors;
+        self.next_due = None;
+        self.child = Arc::new(Mutex::new(None));
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.stdin = Arc::new(Mutex::new(None));
+    }
+
+    fn now_due(&self, now: Instant) -> bool {
         self.enabled && !self.running && self.next_due.is_some_and(|due| due <= now)
     }
 
@@ -111,10 +135,7 @@ impl PluginState {
     pub fn apply_result(&mut self, result: RunResult, reason: RefreshReason, now: Instant) {
         self.running = false;
         self.last_updated = Some(now);
-        self.next_due = self
-            .plugin
-            .interval
-            .and_then(|interval| due(now, Some(interval)));
+        self.next_due = next_run(now, local_now(), &self.schedule, self.plugin.interval);
         self.last_run = Some(LastRun {
             reason,
             status: result.status,
@@ -166,6 +187,103 @@ impl PluginState {
             ),
         );
     }
+
+    /// Apply one `~~~`-separated frame of a streamable plugin. The run keeps
+    /// its process and schedule: a frame updates the rendered output only.
+    pub fn apply_frame(
+        &mut self,
+        text: &str,
+        truncated: bool,
+        now: Instant,
+        reason: RefreshReason,
+    ) {
+        self.last_updated = Some(now);
+        self.last_run = Some(LastRun {
+            reason,
+            status: None,
+            timed_out: false,
+            stdout: text.to_string(),
+            stderr: String::new(),
+            stdout_truncated: truncated,
+            finished_ms: now_millis(),
+        });
+        self.error = None;
+        self.output = Some(crate::parse::parse_output(text));
+    }
+
+    /// Record the end of a streamable plugin's process. A stream is never
+    /// restarted automatically, so the next due time is cleared; the last
+    /// frame stays visible unless the process failed.
+    pub fn apply_stream_end(
+        &mut self,
+        status: Option<i32>,
+        stderr: String,
+        cancelled: bool,
+        _now: Instant,
+    ) {
+        self.running = false;
+        self.next_due = None;
+        if let Some(run) = &mut self.last_run {
+            run.status = status;
+            run.stderr = stderr.clone();
+        }
+        let status_text = status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "terminated".to_string());
+        if cancelled {
+            crate::logging::plugin_log(
+                &self.plugin.id,
+                log::Level::Debug,
+                format_args!("stream cancelled"),
+            );
+            return;
+        }
+        if status != Some(0) {
+            self.error = Some(RunError {
+                message: format!("stream ended (status {status_text})"),
+                detail: non_empty(&stderr),
+            });
+            crate::logging::plugin_log(
+                &self.plugin.id,
+                log::Level::Warn,
+                format_args!("stream ended (status {status_text})"),
+            );
+            return;
+        }
+        crate::logging::plugin_log(
+            &self.plugin.id,
+            log::Level::Info,
+            format_args!("stream ended (status {status_text})"),
+        );
+    }
+}
+
+/// The wall clock a schedule is evaluated against. Without a usable local
+/// offset a local-time schedule would fire hours off, so the fallback is
+/// reported once instead of silently switching to UTC.
+fn local_now() -> time::OffsetDateTime {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    match time::OffsetDateTime::now_local() {
+        Ok(now) => now,
+        Err(e) => {
+            WARNED.call_once(|| {
+                log::warn!("cannot determine the local time offset: {e}; schedules use UTC")
+            });
+            time::OffsetDateTime::now_utc()
+        }
+    }
+}
+
+fn parse_schedule(plugin: &Plugin) -> (Vec<crate::cron::Schedule>, Vec<String>) {
+    let (schedule, errors) = crate::cron::parse_alternatives(&plugin.metadata.schedule);
+    for error in &errors {
+        crate::logging::plugin_log(
+            &plugin.id,
+            log::Level::Warn,
+            format_args!("invalid schedule: {error}"),
+        );
+    }
+    (schedule, errors)
 }
 
 fn non_empty(value: &str) -> String {
@@ -173,6 +291,31 @@ fn non_empty(value: &str) -> String {
         String::new()
     } else {
         value.to_string()
+    }
+}
+
+/// When a plugin runs next: the earliest cron occurrence after `wall`, or the
+/// filename interval when no expression yields one.
+///
+/// The wait is measured from the wall clock here and applied to the monotonic
+/// clock, so a schedule picks up a DST shift at the next recomputation instead
+/// of waiting an hour too long or short.
+fn next_run(
+    now: Instant,
+    wall: time::OffsetDateTime,
+    schedule: &[crate::cron::Schedule],
+    interval: Option<Duration>,
+) -> Option<Instant> {
+    let soonest = schedule
+        .iter()
+        .filter_map(|entry| entry.next_after(wall))
+        .min();
+    match soonest {
+        Some(next) => {
+            let wait = (next - wall).as_seconds_f64().max(1.0);
+            Some(now + Duration::from_secs_f64(wait))
+        }
+        None => due(now, interval),
     }
 }
 
@@ -213,14 +356,16 @@ pub fn delay_for_menu(
     })
 }
 
-pub fn next_deadline(states: &[PluginState], now: Instant) -> Option<Instant> {
+/// The next instant the event loop has work to do: the earliest due time, or
+/// one second from now when nothing is scheduled.
+pub fn next_deadline(states: &[PluginState], now: Instant) -> Instant {
     states
         .iter()
         .filter(|state| state.enabled)
         .filter_map(|state| state.next_due)
         .filter(|due| *due >= now)
         .min()
-        .or(Some(now + Duration::from_secs(1)))
+        .unwrap_or_else(|| now + Duration::from_secs(1))
 }
 
 /// Indices of plugins whose next due time has passed.
@@ -313,6 +458,34 @@ mod tests {
             delay_for_menu(Some(due), Duration::MAX, None, None, now),
             Some(due)
         );
+    }
+
+    #[test]
+    fn cron_waits_are_measured_against_the_wall_clock() {
+        let now = Instant::now();
+        let wall = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::November, 6).unwrap(),
+            time::Time::from_hms(10, 3, 30).unwrap(),
+        )
+        .assume_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap());
+        let schedule = crate::cron::Schedule::parse("*/15 * * * *").unwrap();
+        assert_eq!(
+            next_run(now, wall, std::slice::from_ref(&schedule), None),
+            Some(now + Duration::from_secs(690))
+        );
+
+        // An expression that never matches falls back to the interval.
+        let impossible = crate::cron::Schedule::parse("0 0 30 2 *").unwrap();
+        assert_eq!(
+            next_run(
+                now,
+                wall,
+                std::slice::from_ref(&impossible),
+                Some(Duration::from_secs(3600))
+            ),
+            Some(now + Duration::from_secs(3600))
+        );
+        assert_eq!(next_run(now, wall, &[], None), None);
     }
 
     #[test]

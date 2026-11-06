@@ -2,7 +2,7 @@
 
 A native system-tray application that runs SwiftBar, xbar and BitBar plugins unchanged on Linux, macOS and Windows. One tray icon per plugin, a native dropdown menu, timers from the plugin filename, metadata and variables, and the usual action pipeline.
 
-Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window and terminal launching are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu: `refreshOnOpen` and `key=` accelerators are unavailable there. Rich formatting, webview dropdowns, cron schedules, streamable plugins and the other items in `ARCHITECTURE.md` are planned but unscheduled.
+Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window, terminal launching, cron schedules, streamable plugins, an editable variables form and global hotkeys are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu: `refreshOnOpen` and `key=` accelerators are unavailable there. Rich formatting, webview dropdowns and the other items in `ARCHITECTURE.md` are planned but unscheduled.
 
 ## Install
 
@@ -49,6 +49,34 @@ The default folder is created on first start. Point the app elsewhere with `plug
 
 The first configured directory is the managed directory: plugins added from the window are copied into it under the name you picked, so the refresh interval in the file name survives (this also holds when the plugin is a symlink into a dotfiles repository). A plugin is disabled by renaming it to `<name>.disabled`, which removes it from the tray and lists it under `Disabled` in the window; enabling restores the name. Removing a plugin deletes the file or bundle after confirmation.
 
+## Plugin capabilities
+
+### Schedules
+
+`<swiftbar.schedule>` holds one or more five-field cron expressions (minute, hour, day-of-month, month, day-of-week) separated by `|`:
+
+```bash
+# <swiftbar.schedule>*/15 9-17 * * MON-FRI | 0 0 1 * *</swiftbar.schedule>
+```
+
+`*`, `?` in the day fields, numbers, three-letter month and weekday names, comma lists, ranges and `/step` are accepted. Occurrences are computed in the local timezone, `0` and `7` are both Sunday, and the two day fields follow Vixie cron: a field that starts with `*` (including `*/2`) narrows the other, and two non-star fields select either. Invalid expressions are logged and ignored; the valid ones still run. A schedule takes precedence over the interval in the file name, which is only used when no expression yields a next occurrence.
+
+### Streamable plugins
+
+```bash
+# <swiftbar.type>streamable</swiftbar.type>
+```
+
+starts one long-lived child. Every block of output that ends with a line whose trimmed text is `~~~` replaces the tray icon and menu, so the plugin can update itself without being restarted. No timeout applies, a frame — or a single unterminated line — larger than 1 MiB is truncated with a warning, and stderr is reported when the stream ends. A stream is never restarted automatically: `Refresh`/`Restart` kills and starts it again. A menu item with `stdin=<text>` writes the text plus a newline to the running child; on a one-shot plugin the action logs that the plugin is not streaming. `useTrailingStreamSeparator` is not distinguished — frames always end at `~~~`, and output left at exit is shown as the final frame.
+
+### Variables
+
+Declared variables (`<swiftbar.var>`) still appear in the plugin's `Variables` submenu, which shows their effective values and opens `<plugin>.vars.json` in the default editor. The configuration window additionally has a `Variables` tab with one control per declared variable — text, number, checkbox or a list of the declared options — that validates the values and writes the file through the tray process; invalid values are reported instead of written, and undeclared keys in the file are preserved.
+
+### Global hotkeys
+
+`shortcut=` takes the same chord syntax as `key=` (`cmd`/`ctrl`/`alt`/`shift` plus a key, for example `shortcut=CTRL+ALT+T`) and is registered with the OS, performing exactly the same action as clicking the item. It is not shown as a menu accelerator. A chord that cannot be parsed or registered — for example one already taken by another application — is logged once and skipped. On Linux the registration uses X11, so a session without an X11 display, and a Wayland session, logs `global hotkeys unavailable` once at startup and registers nothing. When two menus declare the same chord, the later plugin's item wins, and a chord on a hidden or disabled item is not registered at all.
+
 ## Configuration
 
 Config path: `--config`, else `$XDG_CONFIG_HOME/trayscripter/config.toml`, `~/Library/Application Support/trayscripter/config.toml` on macOS, or `%APPDATA%\trayscripter\config.toml` on Windows.
@@ -87,11 +115,9 @@ Plugins can also tune how their menu is refreshed, with a metadata tag using any
 
 Choose `Settings` in any tray menu; a window that is already open is brought to the front instead of opening a second one, and `Quit trayscripter` closes it. The window is a separate process (`trayscripter --ui --endpoint <file>`) that talks to the running tray app over a loopback connection with a random token; nothing listens beyond `127.0.0.1`.
 
-- `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status`, `Output & logs` (raw stdout and stderr, the parsed menu tree and plugin-scoped log lines), `Diagnostics` (parser warnings with line numbers) and `Info`. Actions: `Restart`, `Disable`/`Enable`, `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`.
+- `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status`, `Output & logs` (raw stdout and stderr, the parsed menu tree and plugin-scoped log lines), `Diagnostics` (parser warnings with line numbers), `Info` and — for plugins that declare variables — `Variables`. Actions: `Restart`, `Disable`/`Enable`, `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`.
 - `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, shell, `windows_bash`, the `terminal` template and the override list. `Save and reload` validates, writes the TOML file atomically and reloads the plugins.
 - `Logs` — one chronological log view: the earlier runs read from the log file first, then this run's records appended below. A filter, `Reload earlier runs`, and buttons to open the file or its folder.
-
-`<swiftbar.schedule>` is still inactive: the window shows a warning and the filename interval drives the runs.
 
 ## Log file
 

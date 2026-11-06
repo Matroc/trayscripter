@@ -324,7 +324,7 @@ pub fn variables_path(entry: &Path, bundle: Option<&Path>) -> PathBuf {
 pub type VarsMap = Map<String, Value>;
 
 /// Largest vars file parsed; a plugin (or anything else) can create a huge one.
-pub const MAX_VARS_BYTES: u64 = 1024 * 1024;
+const MAX_VARS_BYTES: u64 = 1024 * 1024;
 
 pub fn read_vars(path: &Path) -> Result<VarsMap, String> {
     match fs::metadata(path) {
@@ -373,6 +373,66 @@ pub fn vars_as_strings(map: &VarsMap) -> BTreeMap<String, String> {
     out
 }
 
+/// Apply submitted form values to the declared variables, keeping every key the
+/// plugin does not declare. Returns an error instead of writing an invalid value.
+pub fn merge_variable_values(
+    variables: &[Variable],
+    existing: &VarsMap,
+    values: &BTreeMap<String, String>,
+) -> Result<VarsMap, String> {
+    let mut merged = existing.clone();
+    for variable in variables {
+        let Some(raw) = values.get(&variable.name) else {
+            return Err(format!("missing value for {}", variable.name));
+        };
+        let value = match variable.kind {
+            VariableKind::String => Value::String(raw.clone()),
+            VariableKind::Number => {
+                let number: f64 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{}: not a number: {raw}", variable.name))?;
+                if !number.is_finite() {
+                    return Err(format!("{}: not a finite number: {raw}", variable.name));
+                }
+                // Keep whole numbers as integers: the file stays readable and
+                // a plugin reading it sees `42`, not `42.0`.
+                match serde_json::Number::from_f64(number) {
+                    Some(_) if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 => {
+                        Value::Number((number as i64).into())
+                    }
+                    Some(number) => Value::Number(number),
+                    None => return Err(format!("{}: not a finite number: {raw}", variable.name)),
+                }
+            }
+            VariableKind::Boolean => match raw.trim().to_ascii_lowercase().as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => {
+                    return Err(format!(
+                        "{}: expected true or false, got {raw}",
+                        variable.name
+                    ))
+                }
+            },
+            VariableKind::Select => {
+                if !variable.options.is_empty()
+                    && !variable.options.iter().any(|option| option == raw)
+                {
+                    return Err(format!(
+                        "{}: must be one of {}",
+                        variable.name,
+                        variable.options.join(", ")
+                    ));
+                }
+                Value::String(raw.clone())
+            }
+        };
+        merged.insert(variable.name.clone(), value);
+    }
+    Ok(merged)
+}
+
 /// Create the vars file with declared defaults when it does not exist.
 pub fn ensure_vars_file(path: &Path, variables: &[Variable]) -> Result<PathBuf, String> {
     if path.exists() {
@@ -395,13 +455,21 @@ pub fn ensure_vars_file(path: &Path, variables: &[Variable]) -> Result<PathBuf, 
 
 pub fn write_vars(path: &Path, map: &VarsMap) -> Result<(), String> {
     let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    let tmp = path.with_file_name(format!(
+    // A vars file may be a symlink into a dotfiles repository: replace the
+    // file it names instead of replacing the link with a private copy.
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        _ => path.to_path_buf(),
+    };
+    let tmp = target.with_file_name(format!(
         ".{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        target.file_name().unwrap_or_default().to_string_lossy()
     ));
     crate::fsutil::write_private(&tmp, text.as_bytes())
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))
 }
 
 #[cfg(test)]
@@ -475,5 +543,133 @@ mod tests {
         let strings = vars_as_strings(&read);
         assert_eq!(strings.get("EXTRA").unwrap(), "true");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn variable(name: &str, kind: VariableKind, default: &str, options: &[&str]) -> Variable {
+        Variable {
+            name: name.to_string(),
+            kind,
+            default: default.to_string(),
+            description: String::new(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+        }
+    }
+
+    fn submitted(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn merged_values_use_the_declared_kind() {
+        let variables = vec![
+            variable("NAME", VariableKind::String, "Ada", &[]),
+            variable("COUNT", VariableKind::Number, "1", &[]),
+            variable("ON", VariableKind::Boolean, "false", &[]),
+            variable("COLOR", VariableKind::Select, "red", &["red", "blue"]),
+            variable("OPEN", VariableKind::Select, "x", &[]),
+        ];
+        let mut existing = Map::new();
+        existing.insert("EXTRA".into(), Value::Number(7.into()));
+        let values = submitted(&[
+            ("NAME", "Grace"),
+            ("COUNT", " 42 "),
+            ("ON", "TRUE"),
+            ("COLOR", "blue"),
+            ("OPEN", "anything"),
+            ("UNKNOWN", "ignored"),
+        ]);
+        let merged = merge_variable_values(&variables, &existing, &values).unwrap();
+        assert_eq!(merged.get("NAME"), Some(&Value::String("Grace".into())));
+        assert_eq!(merged.get("COUNT"), Some(&Value::Number(42.into())));
+        assert_eq!(merged.get("ON"), Some(&Value::Bool(true)));
+        assert_eq!(merged.get("COLOR"), Some(&Value::String("blue".into())));
+        assert_eq!(merged.get("OPEN"), Some(&Value::String("anything".into())));
+        assert_eq!(merged.get("EXTRA"), Some(&Value::Number(7.into())));
+        assert!(!merged.contains_key("UNKNOWN"));
+    }
+
+    #[test]
+    fn numbers_keep_fractions_and_large_values() {
+        let number = vec![variable("COUNT", VariableKind::Number, "1", &[])];
+        let fractional =
+            merge_variable_values(&number, &Map::new(), &submitted(&[("COUNT", "1.5")])).unwrap();
+        assert_eq!(
+            fractional.get("COUNT"),
+            Some(&Value::Number(serde_json::Number::from_f64(1.5).unwrap()))
+        );
+
+        // Beyond the exactly-representable range the value must not be forced
+        // into an integer.
+        let large = merge_variable_values(
+            &number,
+            &Map::new(),
+            &submitted(&[("COUNT", "9007199254740993")]),
+        )
+        .unwrap();
+        assert!(matches!(large.get("COUNT"), Some(Value::Number(_))));
+        assert_ne!(large.get("COUNT"), Some(&Value::Number(1.into())));
+    }
+
+    #[test]
+    fn the_false_boolean_is_stored_as_a_boolean() {
+        let boolean = vec![variable("ON", VariableKind::Boolean, "true", &[])];
+        let merged =
+            merge_variable_values(&boolean, &Map::new(), &submitted(&[("ON", "false")])).unwrap();
+        assert_eq!(merged.get("ON"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn an_unreadable_vars_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("trayscripter-vars-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.vars.json");
+        fs::write(&path, "not json").unwrap();
+        let variables = vec![variable("COUNT", VariableKind::Number, "1", &[])];
+        let saved = read_vars(&path)
+            .and_then(|existing| {
+                merge_variable_values(&variables, &existing, &submitted(&[("COUNT", "2")]))
+            })
+            .and_then(|merged| write_vars(&path, &merged));
+        assert!(saved.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_submissions_are_reported() {
+        let number = vec![variable("COUNT", VariableKind::Number, "1", &[])];
+        assert_eq!(
+            merge_variable_values(&number, &Map::new(), &submitted(&[("COUNT", "x")])).unwrap_err(),
+            "COUNT: not a number: x"
+        );
+        assert_eq!(
+            merge_variable_values(&number, &Map::new(), &submitted(&[("COUNT", "inf")]))
+                .unwrap_err(),
+            "COUNT: not a finite number: inf"
+        );
+        let boolean = vec![variable("ON", VariableKind::Boolean, "false", &[])];
+        assert_eq!(
+            merge_variable_values(&boolean, &Map::new(), &submitted(&[("ON", "yes")])).unwrap_err(),
+            "ON: expected true or false, got yes"
+        );
+        let select = vec![variable(
+            "COLOR",
+            VariableKind::Select,
+            "red",
+            &["red", "blue"],
+        )];
+        assert_eq!(
+            merge_variable_values(&select, &Map::new(), &submitted(&[("COLOR", "green")]))
+                .unwrap_err(),
+            "COLOR: must be one of red, blue"
+        );
+        assert_eq!(
+            merge_variable_values(&select, &Map::new(), &submitted(&[])).unwrap_err(),
+            "missing value for COLOR"
+        );
     }
 }

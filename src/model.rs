@@ -59,15 +59,6 @@ impl Params {
         indexed.sort_by_key(|(n, _)| *n);
         indexed.into_iter().map(|(_, v)| v).collect()
     }
-
-    /// Split a `light,dark` colour value. A single value applies to both themes.
-    pub fn colors(&self, key: &str) -> Option<(String, String)> {
-        let value = self.get(key)?;
-        let mut parts = value.split(',');
-        let first = parts.next().unwrap_or_default().trim().to_string();
-        let second = parts.next().map(str::trim).unwrap_or(&first).to_string();
-        Some((first, second))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +139,9 @@ pub fn has_action(params: &Params) -> bool {
             .or_else(|| params.get("shell"))
             .is_some_and(|v| !v.trim().is_empty())
         || params.bool("refresh", false)
+        || params
+            .get("stdin")
+            .is_some_and(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -176,14 +170,5 @@ mod tests {
         p.insert("param1", "one");
         p.insert("param0", "zero");
         assert_eq!(p.args(), ["one", "two", "ten"]);
-    }
-
-    #[test]
-    fn colors_single_value_means_both() {
-        let mut p = Params::new();
-        p.insert("color", "red");
-        assert_eq!(p.colors("color"), Some(("red".into(), "red".into())));
-        p.insert("color", "red,blue");
-        assert_eq!(p.colors("color"), Some(("red".into(), "blue".into())));
     }
 }

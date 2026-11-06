@@ -20,9 +20,6 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write a private file, refusing to follow a symlink that is already there:
-/// these paths are predictable, and a same-user process could point one at a
-/// file it wants truncated.
 /// An existing directory keeps its mode; tokens, scripts and logs live under
 /// these paths, so a group- or world-writable one is worth a warning.
 #[cfg(not(unix))]
@@ -52,6 +49,9 @@ pub fn warn_if_not_private(path: &Path) {
     }
 }
 
+/// Write a private file, refusing to follow a symlink that is already there:
+/// these paths are predictable, and a same-user process could point one at a
+/// file it wants truncated.
 pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     write_private_inner(path, contents, false)
 }

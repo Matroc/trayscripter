@@ -171,12 +171,13 @@ fn execute(plugin: &Plugin, config: &Config) -> (runner::RunResult, Option<crate
     (result, output)
 }
 
-pub fn actions_for(params: &Params) -> Vec<&'static str> {
+fn actions_for(params: &Params) -> Vec<&'static str> {
     let mut actions = Vec::new();
     for action in crate::menu::action::plan(params) {
         match action {
             crate::menu::action::Action::OpenUrl(_) => actions.push("href"),
             crate::menu::action::Action::RunBash { .. } => actions.push("bash"),
+            crate::menu::action::Action::Stdin(_) => actions.push("stdin"),
             crate::menu::action::Action::Refresh => actions.push("refresh"),
         }
     }
