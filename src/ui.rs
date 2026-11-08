@@ -32,6 +32,7 @@ pub fn run(endpoint_path: &Path, tab: Option<&str>) -> anyhow::Result<()> {
         Ok(endpoint) => {
             // One window only: a second `Settings` click raises the open one.
             if control::raise_window().is_ok() {
+                log::info!("another configuration window is open; raised it");
                 return Ok(());
             }
             let (signals_tx, signals) = mpsc::channel();

@@ -9,7 +9,6 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 
 use crate::config::Config;
-use tray_icon::menu::Menu;
 
 use crate::control::{self, ControlRequest, ControlResponse, ControlServer};
 use crate::logging;
@@ -22,8 +21,9 @@ use crate::theme::{self, Theme};
 use crate::tray::{self, Tray};
 
 pub enum UserEvent {
-    Menu(tray_icon::menu::MenuEvent),
-    Tray(tray_icon::TrayIconEvent),
+    /// An activated menu entry, by action id.
+    Menu(String),
+    Tray(tray::Event),
     /// A global `shortcut=` chord was pressed; the payload is the hotkey id.
     Hotkey(u32),
     RunDone {
@@ -96,6 +96,9 @@ struct App {
     disabled_plugins: Vec<plugin::DisabledPlugin>,
     control: Option<ControlServer>,
     proxy: EventLoopProxy<UserEvent>,
+    /// Sinks the tray icons report through.
+    tray_events: tray::Sink,
+    activate: tray::Activate,
     theme: Theme,
     last_cycle: Instant,
     last_theme_poll: Instant,
@@ -105,8 +108,8 @@ struct App {
     hotkeys: Option<crate::hotkey::Registry>,
     /// `shortcut=` values per plugin menu, as built.
     shortcuts: Vec<std::collections::BTreeMap<String, String>>,
-    #[cfg(target_os = "linux")]
-    logged_refresh_on_open: HashSet<String>,
+    /// Plugins whose menu open started a `refreshOnOpen` run; that run's
+    /// completion presents the menu.
     pending_menu_open: HashSet<usize>,
     app_menu_key: Option<u64>,
     scale: f32,
@@ -126,6 +129,7 @@ struct App {
 
 impl App {
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         config_path: PathBuf,
@@ -134,6 +138,8 @@ impl App {
         proxy: EventLoopProxy<UserEvent>,
         scale: f32,
         control: Option<ControlServer>,
+        tray_events: tray::Sink,
+        activate: tray::Activate,
     ) -> Self {
         let file_plugin_dirs = config.plugin_dirs.clone();
         let mut config = config;
@@ -153,6 +159,8 @@ impl App {
             config_path,
             plugin_dir_override,
             file_plugin_dirs,
+            tray_events,
+            activate,
             states,
             trays,
             menu_signatures,
@@ -171,8 +179,6 @@ impl App {
                 .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
                 .ok(),
             shortcuts: Vec::new(),
-            #[cfg(target_os = "linux")]
-            logged_refresh_on_open: HashSet::new(),
             pending_menu_open: HashSet::new(),
             app_menu_key: None,
             scale,
@@ -279,11 +285,11 @@ impl App {
         );
     }
 
-    fn build_app_menu(&mut self) -> Option<Menu> {
+    fn build_app_menu(&mut self) -> Option<crate::menu::BuiltMenu> {
         match menu::build_app_menu(&self.states, &self.disabled_plugins, self.control.is_some()) {
             Ok(built) => {
-                self.actions.extend(built.actions);
-                Some(built.menu)
+                self.actions.extend(built.actions.clone());
+                Some(built)
             }
             Err(e) => {
                 log::warn!("cannot build app menu: {e}");
@@ -324,7 +330,7 @@ impl App {
         let should_show = self.config.always_show_app_tray || !self.any_plugin_tray_visible();
         if !should_show {
             if let Some(tray) = &self.app_tray {
-                let _ = tray.icon.set_visible(false);
+                tray.set_visible(false);
             }
             return;
         }
@@ -333,7 +339,13 @@ impl App {
             let Some(menu) = self.build_app_menu() else {
                 return;
             };
-            self.app_tray = tray::create_app(self.theme, self.scale, menu);
+            self.app_tray = tray::create_app(
+                self.theme,
+                self.scale,
+                menu,
+                &self.tray_events,
+                &self.activate,
+            );
             self.app_menu_key = Some(signature);
         } else if self.app_menu_key != Some(signature) {
             if tray::PRESENT_MENUS_OURSELVES {
@@ -343,13 +355,13 @@ impl App {
                     return;
                 };
                 if let Some(tray) = &self.app_tray {
-                    tray.icon.set_menu(Some(Box::new(menu)));
+                    tray.set_menu(Some(menu));
                 }
                 self.app_menu_key = Some(signature);
             }
         }
         if let Some(tray) = &self.app_tray {
-            let _ = tray.icon.set_visible(true);
+            tray.set_visible(true);
         }
     }
 
@@ -435,9 +447,9 @@ impl App {
         };
         if let Some(tray) = self.trays.get(index).and_then(Option::as_ref) {
             if attach_menu {
-                tray.icon.set_menu(Some(Box::new(built.menu)));
+                tray.set_menu(Some(built));
             } else {
-                tray.icon.set_menu(None);
+                tray.set_menu(None);
             }
             self.apply_click_policy(index, tray);
         } else {
@@ -446,7 +458,9 @@ impl App {
                 self.theme,
                 self.scale,
                 attach_menu,
-                built.menu,
+                built,
+                &self.tray_events,
+                &self.activate,
             );
             if let Some(tray) = &tray {
                 self.apply_click_policy(index, tray);
@@ -581,10 +595,10 @@ impl App {
         let (monitor_x, monitor_y, _, _) = monitor;
         match anchor {
             crate::webview::Anchor::Tray(rect) => menu::html::MenuAnchor::Tray {
-                x: (rect.position.x - monitor_x) / factor,
-                y: (rect.position.y - monitor_y) / factor,
-                width: f64::from(rect.size.width) / factor,
-                height: f64::from(rect.size.height) / factor,
+                x: (rect.x - monitor_x) / factor,
+                y: (rect.y - monitor_y) / factor,
+                width: rect.width / factor,
+                height: rect.height / factor,
             },
             crate::webview::Anchor::Click((x, y)) => menu::html::MenuAnchor::Click {
                 x: (x - monitor_x) / factor,
@@ -612,7 +626,7 @@ impl App {
         }
         self.apply_pending_menu(index);
         if let Some(Some(tray)) = self.trays.get(index) {
-            tray.icon.show_menu();
+            tray.show_menu();
         }
     }
 
@@ -710,7 +724,7 @@ impl App {
         {
             self.apply_pending_menu(index);
             if let Some(Some(tray)) = self.trays.get(index) {
-                tray.icon.show_menu();
+                tray.show_menu();
             }
         }
         #[cfg(target_os = "linux")]
@@ -795,7 +809,7 @@ impl App {
             return;
         };
         if let Some(tray) = &self.app_tray {
-            tray.icon.set_menu(Some(Box::new(menu)));
+            tray.set_menu(Some(menu));
         }
         self.app_menu_key = Some(signature);
         log::debug!("app menu applied on click");
@@ -806,7 +820,7 @@ impl App {
     fn show_app_menu(&mut self) {
         self.apply_pending_app_menu();
         if let Some(tray) = &self.app_tray {
-            tray.icon.show_menu();
+            tray.show_menu();
         }
     }
 
@@ -829,8 +843,7 @@ impl App {
         if tray::PRESENT_MENUS_OURSELVES {
             // The click handler presents the menu after installing pending
             // content; an attached menu would be shown by the platform first.
-            tray.icon.set_show_menu_on_left_click(false);
-            tray.icon.set_show_menu_on_right_click(false);
+            tray.set_click_policy(false, false);
             return;
         }
         let header_action = self.states[index]
@@ -840,8 +853,7 @@ impl App {
             self.states[index].plugin.metadata.refresh_on_open,
             header_action,
         );
-        tray.icon.set_show_menu_on_left_click(left);
-        tray.icon.set_show_menu_on_right_click(right);
+        tray.set_click_policy(left, right);
     }
 
     fn update_tray(&mut self, index: usize) {
@@ -851,7 +863,7 @@ impl App {
         if !self.states[index].enabled {
             if let Some(Some(tray)) = self.trays.get_mut(index) {
                 tray.visible = false;
-                let _ = tray.icon.set_visible(false);
+                tray.set_visible(false);
             }
             return;
         }
@@ -865,8 +877,7 @@ impl App {
                     self.states[index].plugin.metadata.refresh_on_open,
                     header_action,
                 );
-                tray.icon.set_show_menu_on_left_click(left);
-                tray.icon.set_show_menu_on_right_click(right);
+                tray.set_click_policy(left, right);
             }
         }
     }
@@ -985,8 +996,7 @@ impl App {
         }
     }
 
-    fn on_menu(&mut self, event: tray_icon::menu::MenuEvent) {
-        let id = event.id.0.clone();
+    fn on_menu(&mut self, id: String) {
         let Some(action) = self.actions.get(&id).cloned() else {
             return;
         };
@@ -1012,13 +1022,16 @@ impl App {
             }
             ClickAction::DisablePlugin { plugin } => self.disable_plugin(plugin),
             ClickAction::Manage => match &self.control {
-                Some(server) => {
-                    if control::raise_window().is_err() {
+                Some(server) => match control::raise_window() {
+                    // Not an error, and said out loud: a window that was merely
+                    // raised shows nothing new in the log otherwise.
+                    Ok(()) => log::info!("raised the open configuration window"),
+                    Err(_) => {
                         if let Err(e) = control::launch_ui(server.endpoint_path(), "settings") {
                             log::warn!("{e}");
                         }
                     }
-                }
+                },
                 None => log::warn!("the control server is unavailable"),
             },
             ClickAction::EnablePlugin { path } => {
@@ -1163,22 +1176,71 @@ impl App {
     fn on_tray(
         &mut self,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        event: tray_icon::TrayIconEvent,
+        event: tray::Event,
     ) {
-        let tray_icon::TrayIconEvent::Click {
-            id,
-            button,
-            button_state,
-            position,
-            ..
-        } = event
-        else {
+        match event {
+            tray::Event::Click(click) => self.on_tray_click(target, click),
+            tray::Event::MenuOpened { id } => self.on_menu_opened(target, &id),
+        }
+    }
+
+    /// The host is about to show a plugin's menu. That is the moment a click
+    /// on the icon happens on the other platforms, so the same work is done:
+    /// the header action, a `refreshOnOpen` run and the menu-dwell timer.
+    fn on_menu_opened(
+        &mut self,
+        _target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        id: &str,
+    ) {
+        let Some(index) = self.states.iter().position(|state| state.plugin.id == id) else {
             return;
         };
-        if button_state != tray_icon::MouseButtonState::Up {
+        if self
+            .menu_popups
+            .get(&index)
+            .is_some_and(crate::webview::MenuPopup::is_visible)
+        {
+            self.close_menu(index);
             return;
         }
-        let Some(index) = self.states.iter().position(|state| state.plugin.id == id.0) else {
+        self.delay_refresh_for_menu(index);
+        let header_params = self.states[index]
+            .current_header()
+            .map(|line| line.params.clone());
+        // A header action runs because the icon was clicked, which is what the
+        // host has just reported; a refreshOnOpen run replaces the menu the
+        // host is about to draw, so it goes first.
+        if self.states[index].plugin.metadata.refresh_on_open {
+            if let Some(params) = &header_params {
+                if has_action(params) {
+                    self.run_actions(index, params);
+                }
+            }
+            if self.pending_menu_open.insert(index) {
+                self.start_run(index, RefreshReason::MenuOpen);
+            }
+            return;
+        }
+        if let Some(params) = &header_params {
+            if has_action(params) {
+                self.run_actions(index, params);
+            }
+        }
+    }
+
+    fn on_tray_click(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        click: tray::ClickEvent,
+    ) {
+        if click.state != tray::ButtonState::Up {
+            return;
+        }
+        let Some(index) = self
+            .states
+            .iter()
+            .position(|state| state.plugin.id == click.id)
+        else {
             // The app tray icon.
             #[cfg(not(target_os = "linux"))]
             if tray::PRESENT_MENUS_OURSELVES {
@@ -1203,63 +1265,46 @@ impl App {
             .map(|line| line.params.clone());
         let refresh_on_open = self.states[index].plugin.metadata.refresh_on_open;
         if refresh_on_open {
-            #[cfg(target_os = "linux")]
-            {
-                if self
-                    .logged_refresh_on_open
-                    .insert(self.states[index].plugin.id.clone())
-                {
-                    logging::plugin_log(
-                        &self.states[index].plugin.id,
-                        log::Level::Info,
-                        format_args!("refreshOnOpen is unsupported with native menus on Linux"),
-                    );
+            if let Some(params) = &header_params {
+                if has_action(params) {
+                    self.run_actions(index, params);
                 }
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                if let Some(params) = &header_params {
-                    if has_action(params) {
-                        self.run_actions(index, params);
-                    }
-                }
-                if self.pending_menu_open.insert(index) {
-                    self.start_run(index, RefreshReason::MenuOpen);
-                }
+            if self.pending_menu_open.insert(index) {
+                self.start_run(index, RefreshReason::MenuOpen);
                 return;
             }
         }
         let header_action = header_params.as_ref().is_some_and(has_action);
-        if button == tray_icon::MouseButton::Left && header_action {
+        if click.button == tray::Button::Left && header_action {
             if let Some(params) = header_params {
                 self.run_actions(index, &params);
             }
         }
         let (left_opens, right_opens) = click_policy(false, header_action);
-        let opens = if button == tray_icon::MouseButton::Left {
-            left_opens
-        } else {
-            right_opens
+        let opens = match click.button {
+            tray::Button::Left => left_opens,
+            _ => right_opens,
         };
-        if !opens {
-            return;
-        }
         #[cfg(not(target_os = "linux"))]
         {
             // Nothing opened the menu: present it with current content.
-            if tray::PRESENT_MENUS_OURSELVES {
-                self.present_menu(target, index, Some((position.x, position.y)));
+            if opens && tray::PRESENT_MENUS_OURSELVES {
+                self.present_menu(target, index, Some((click.x, click.y)));
             }
         }
         #[cfg(target_os = "linux")]
         {
+            // The item declares `ItemIsMenu` when the host owns the menu, so a
+            // click only reaches the app when the popup presents it.
+            let _ = opens;
             // The host has no native menu for a rich plugin on an X11 session,
             // so the popup is drawn at the click position instead.
             let Some(model) = self.menu_model(index) else {
                 return;
             };
             if self.webview_renders(index, &model) {
-                let anchor = crate::webview::Anchor::Click((position.x, position.y));
+                let anchor = crate::webview::Anchor::Click((click.x, click.y));
                 self.show_webview_menu(target, index, &model, anchor);
             }
         }
@@ -1991,14 +2036,29 @@ pub fn run(
             ),
         }
     }
+    // The sinks the tray icons report through. Linux items carry them; the
+    // other platforms install a process-wide handler that feeds the same ones.
     let menu_proxy = proxy.clone();
-    tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
-        let _ = menu_proxy.send_event(UserEvent::Menu(event));
-    }));
+    let activate: tray::Activate = Arc::new(move |id| {
+        let _ = menu_proxy.send_event(UserEvent::Menu(id));
+    });
     let tray_proxy = proxy.clone();
-    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+    let tray_events: tray::Sink = Arc::new(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event));
-    }));
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let menu = Arc::clone(&activate);
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |event: tray_icon::menu::MenuEvent| {
+                menu(event.id.0);
+            },
+        ));
+        let events = Arc::clone(&tray_events);
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+            events(tray::convert(event))
+        }));
+    }
     let hotkey_proxy = proxy.clone();
     global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
         move |event: global_hotkey::GlobalHotKeyEvent| {
@@ -2023,6 +2083,8 @@ pub fn run(
         proxy,
         scale,
         control,
+        tray_events,
+        activate,
     );
     event_loop.run(move |event, event_loop, control_flow| {
         *control_flow =

@@ -1,9 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(not(target_os = "linux"))]
 use std::str::FromStr;
 
+#[cfg(not(target_os = "linux"))]
 use tray_icon::menu::accelerator::Accelerator;
+#[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+/// On Linux the menu is built from the entries themselves, so the accelerator
+/// stays the `key=` text it was parsed from.
+#[cfg(target_os = "linux")]
+pub type Accelerator = String;
 
 use crate::model::{has_action, Item, MenuLine, Params};
 use crate::plugin::DisabledPlugin;
@@ -45,8 +53,17 @@ pub enum ClickAction {
     Quit,
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct BuiltMenu {
     pub menu: Menu,
+    pub actions: HashMap<String, ClickAction>,
+}
+
+/// The same menu on Linux: entries for the StatusNotifier item to publish.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BuiltMenu {
+    pub menu: crate::tray::Menu,
     pub actions: HashMap<String, ClickAction>,
 }
 
@@ -461,6 +478,7 @@ pub fn model(
 }
 
 /// Create the native widgets for a model. Must run on the main thread.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
     let menu = Menu::new();
     let items = to_native_nodes(&model.nodes)?;
@@ -473,12 +491,80 @@ pub(crate) fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
     })
 }
 
+/// Create the entries the StatusNotifier item publishes.
+#[cfg(target_os = "linux")]
+pub(crate) fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
+    Ok(BuiltMenu {
+        menu: crate::tray::Menu {
+            entries: native_entry(&model.nodes),
+        },
+        actions: model.actions,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn native_entry(nodes: &[MenuNode]) -> Vec<crate::tray::MenuEntrySpec> {
+    nodes.iter().map(native_node).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn native_node(node: &MenuNode) -> crate::tray::MenuEntrySpec {
+    use crate::tray::{MenuEntrySpec, MenuItemSpec};
+
+    match node {
+        MenuNode::Separator => MenuEntrySpec::Separator,
+        MenuNode::Entry(entry) => MenuEntrySpec::Entry(MenuItemSpec {
+            label: entry.text.clone(),
+            enabled: entry.enabled,
+            checked: entry.checked,
+            shortcut: shortcut_keys(entry.style.shortcut.as_deref()),
+            children: None,
+            id: entry.id.clone(),
+        }),
+        MenuNode::Submenu(submenu) => MenuEntrySpec::Entry(MenuItemSpec {
+            label: submenu.text.clone(),
+            enabled: submenu.enabled,
+            checked: false,
+            shortcut: Vec::new(),
+            children: Some(native_entry(&submenu.children)),
+            id: submenu.id.clone(),
+        }),
+    }
+}
+
+/// `key=ctrl+alt+t` as the StatusNotifier accelerator: one list of modifiers
+/// and the key per chord.
+#[cfg(target_os = "linux")]
+fn shortcut_keys(text: Option<&str>) -> Vec<Vec<String>> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    let mut chord = Vec::new();
+    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        chord.push(match lower.as_str() {
+            "ctrl" | "control" => "Control".to_string(),
+            "alt" | "option" => "Alt".to_string(),
+            "shift" => "Shift".to_string(),
+            "cmd" | "command" | "super" | "meta" => "Super".to_string(),
+            _ => part.to_uppercase(),
+        });
+    }
+    if chord.is_empty() {
+        Vec::new()
+    } else {
+        vec![chord]
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn to_native_nodes(
     nodes: &[MenuNode],
 ) -> Result<Vec<Box<dyn tray_icon::menu::IsMenuItem>>, String> {
     nodes.iter().map(to_native_node).collect()
 }
 
+#[cfg(not(target_os = "linux"))]
 fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem>, String> {
     match node {
         MenuNode::Separator => Ok(Box::new(PredefinedMenuItem::separator())),
@@ -539,6 +625,7 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn native_icon(image: &image::RgbaImage) -> Result<tray_icon::menu::Icon, String> {
     let (width, height) = image.dimensions();
     tray_icon::menu::Icon::from_rgba(image.clone().into_raw(), width, height)
@@ -889,7 +976,16 @@ fn accelerator(params: &Params) -> Option<Accelerator> {
     } else {
         format!("{}+{}", modifiers.join("+"), key)
     };
-    Accelerator::from_str(&text).ok()
+    #[cfg(not(target_os = "linux"))]
+    {
+        Accelerator::from_str(&text).ok()
+    }
+    // The StatusNotifier menu takes the accelerator in pieces, so the
+    // normalised text is carried as it is.
+    #[cfg(target_os = "linux")]
+    {
+        Some(text)
+    }
 }
 
 #[cfg(test)]

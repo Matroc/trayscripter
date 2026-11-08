@@ -240,7 +240,7 @@ pub struct MenuPopup {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Anchor {
     /// The tray icon's rect, in physical screen pixels.
-    Tray(tray_icon::Rect),
+    Tray(crate::tray::Rect),
     /// A click position in physical screen pixels.
     Click((f64, f64)),
 }
@@ -249,7 +249,7 @@ impl Anchor {
     /// The point inside the anchor, in physical screen pixels.
     pub fn point(self) -> (f64, f64) {
         match self {
-            Anchor::Tray(rect) => (rect.position.x, rect.position.y),
+            Anchor::Tray(rect) => (rect.x, rect.y),
             Anchor::Click((x, y)) => (x, y),
         }
     }
@@ -1055,9 +1055,11 @@ mod tests {
 
     #[test]
     fn an_anchor_reports_the_point_it_hangs_off() {
-        let tray = Anchor::Tray(tray_icon::Rect {
-            position: tray_icon::dpi::PhysicalPosition::new(700.0, 20.0),
-            size: tray_icon::dpi::PhysicalSize::new(20, 22),
+        let tray = Anchor::Tray(crate::tray::Rect {
+            x: 700.0,
+            y: 20.0,
+            width: 20.0,
+            height: 22.0,
         });
         assert_eq!(tray.point(), (700.0, 20.0));
         assert_eq!(Anchor::Click((5.0, 7.0)).point(), (5.0, 7.0));

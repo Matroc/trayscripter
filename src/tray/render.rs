@@ -245,11 +245,31 @@ fn draw_image(canvas: &mut RgbaImage, image: &RgbaImage, x: i32, y: i32) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn pixmap(line: &MenuLine, theme: Theme, scale: f32) -> Option<tray_icon::Icon> {
     let rendered = render_line(line, theme, scale)?;
     let width = rendered.image.width();
     let height = rendered.image.height();
     tray_icon::Icon::from_rgba(rendered.image.into_raw(), width, height).ok()
+}
+
+/// The icon at several sizes, smallest first.
+///
+/// A StatusNotifier item publishes a set of pixmaps and the host draws the one
+/// closest to its own tray size; scaling that one is how a HiDPI panel gets a
+/// sharp icon instead of a stretched 1× bitmap.
+#[cfg(target_os = "linux")]
+pub fn pixmaps(line: &MenuLine, theme: Theme, scale: f32) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut images = Vec::new();
+    for factor in [1.0, 1.5, 2.0] {
+        let Some(rendered) = render_line(line, theme, scale * factor) else {
+            continue;
+        };
+        let width = rendered.image.width();
+        let height = rendered.image.height();
+        images.push((width, height, rendered.image.into_raw()));
+    }
+    images
 }
 
 fn draw_glyph(
@@ -306,6 +326,24 @@ fn blend(canvas: &mut RgbaImage, x: u32, y: u32, source: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A StatusNotifier item publishes a set of sizes; a host picks the one it
+    /// draws, which is what makes a HiDPI tray sharp instead of stretched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pixmaps_cover_several_sizes() {
+        let line = MenuLine::plain("Updates");
+        let images = pixmaps(&line, Theme::Light, 1.0);
+        assert_eq!(images.len(), 3, "one image per size");
+        let heights: Vec<u32> = images.iter().map(|(_, height, _)| *height).collect();
+        assert!(
+            heights.windows(2).all(|pair| pair[0] < pair[1]),
+            "{heights:?}"
+        );
+        for (width, height, pixels) in &images {
+            assert_eq!(pixels.len(), (*width as usize) * (*height as usize) * 4);
+        }
+    }
 
     #[test]
     fn renders_text_and_respects_width() {

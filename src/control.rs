@@ -630,7 +630,14 @@ pub fn send(endpoint: &UiEndpoint, request: &ControlRequest) -> Result<ControlRe
     serde_json::from_str(&line).map_err(|e| format!("invalid response: {e}"))
 }
 
+/// Lines of the UI process's stderr kept for a failure report.
+const UI_DIAGNOSTIC_LINES: usize = 40;
+
 /// Start the UI process for `endpoint`, opening the given tab.
+///
+/// A windowed child has nowhere to print, so its stderr is captured and kept
+/// for a failure report: a UI that cannot open a window must say why in the
+/// tray's log instead of disappearing without a trace.
 pub fn launch_ui(endpoint: &Path, tab: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
     let mut command = std::process::Command::new(exe);
@@ -642,17 +649,57 @@ pub fn launch_ui(endpoint: &Path, tab: &str) -> Result<(), String> {
         .arg(tab)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     crate::platform::hide_console(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start the configuration UI: {e}"))?;
+    let stderr = child.stderr.take();
     // The window outlives this call; reap it so a closed window cannot stay a
-    // zombie in the tray process.
+    // zombie in the tray process, and report a failure it exited with.
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let (status, lines) = wait_with_stderr(child, stderr);
+        match status {
+            Some(status) if status.success() => log::debug!("configuration UI closed"),
+            Some(status) => {
+                log::warn!("the configuration UI exited with {status}");
+                for line in lines {
+                    log::warn!("configuration UI: {line}");
+                }
+            }
+            None => log::warn!("cannot wait for the configuration UI"),
+        }
     });
     Ok(())
+}
+
+/// Wait for a child to exit and return its status together with the tail of
+/// what it wrote to stderr.
+fn wait_with_stderr(
+    mut child: std::process::Child,
+    mut stderr: Option<std::process::ChildStderr>,
+) -> (Option<std::process::ExitStatus>, Vec<String>) {
+    let capture = std::thread::scope(|scope| {
+        let reader = stderr.take().map(|stderr| {
+            scope.spawn(move || {
+                let mut kept = Vec::new();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    log::debug!("configuration UI: {line}");
+                    kept.push(line);
+                    if kept.len() > UI_DIAGNOSTIC_LINES {
+                        kept.remove(0);
+                    }
+                }
+                kept
+            })
+        });
+        let status = child.wait().ok();
+        let lines = reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        (status, lines)
+    });
+    capture
 }
 
 #[cfg(test)]
@@ -664,6 +711,26 @@ mod tests {
         let wire = serde_json::json!({"token": "t", "request": json});
         let parsed: WireRequest = serde_json::from_value(wire).unwrap();
         serde_json::to_value(parsed.request).unwrap()
+    }
+
+    // Regression: the UI process used to be spawned with its stderr sent to
+    // /dev/null and no exit status watched, so a UI that could not open a
+    // window vanished with no log anywhere.
+    #[test]
+    fn a_failing_ui_child_reports_its_stderr_and_status() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("echo 'cannot connect to display' >&2; echo second >&2; exit 3")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let stderr = child.stderr.take();
+        let (status, lines) = wait_with_stderr(child, stderr);
+        let status = status.expect("the child must be reaped");
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(lines, vec!["cannot connect to display", "second"]);
     }
 
     #[test]
