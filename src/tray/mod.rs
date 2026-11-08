@@ -17,16 +17,31 @@ pub struct Tray {
     pub visible: bool,
 }
 
+impl Tray {
+    /// Screen rect of the icon, where the platform reports one. The
+    /// StatusNotifier backend on Linux reports none.
+    pub fn rect(&self) -> Option<tray_icon::Rect> {
+        self.icon.rect()
+    }
+}
+
+/// Create a plugin's tray icon.
+///
+/// `attach_menu` is false where the webview popup replaces the native menu: the
+/// host then has nothing to show and leaves the click to us.
 pub fn create(
     state: &PluginState,
     theme: Theme,
     scale: f32,
+    attach_menu: bool,
     menu: tray_icon::menu::Menu,
 ) -> Option<Tray> {
     let mut builder = TrayIconBuilder::new()
         .with_id(state.plugin.id.clone())
-        .with_tooltip(tooltip(state))
-        .with_menu(Box::new(menu));
+        .with_tooltip(tooltip(state));
+    if attach_menu {
+        builder = builder.with_menu(Box::new(menu));
+    }
     if let Ok(placeholder) = tray_icon::Icon::from_rgba(vec![0, 0, 0, 0], 1, 1) {
         builder = builder.with_icon(placeholder);
     }

@@ -74,6 +74,10 @@ pub enum ControlRequest {
     Preview {
         plugin: String,
     },
+    /// Open the webview menu popup for a plugin, for inspection.
+    PopupMenu {
+        plugin: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

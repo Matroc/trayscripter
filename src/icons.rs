@@ -233,23 +233,39 @@ fn phosphor_font(filled: bool) -> &'static Font {
 /// Rasterise a symbol into a cropped, theme-coloured RGBA image.
 pub fn symbol_image(name: &str, px: f32, theme: Theme) -> Option<RgbaImage> {
     let resolved = resolve(name)?;
-    symbol_image_resolved(resolved.icon, resolved.filled, px, theme)
+    symbol_image_resolved(resolved.icon, resolved.filled, px, theme.text_color())
 }
 
 /// Rasterise a symbol with an explicit fill variant.
 pub fn symbol_image_filled(name: &str, filled: bool, px: f32, theme: Theme) -> Option<RgbaImage> {
     let resolved = resolve(name)?;
-    symbol_image_resolved(resolved.icon, resolved.filled || filled, px, theme)
+    symbol_image_resolved(
+        resolved.icon,
+        resolved.filled || filled,
+        px,
+        theme.text_color(),
+    )
 }
 
-fn symbol_image_resolved(icon: &str, filled: bool, px: f32, theme: Theme) -> Option<RgbaImage> {
+/// Rasterise a symbol as a white mask: the webview renderer colours it with CSS,
+/// so the image itself must not carry a theme colour.
+pub fn symbol_image_white(name: &str, filled: bool, px: f32) -> Option<RgbaImage> {
+    let resolved = resolve(name)?;
+    symbol_image_resolved(
+        resolved.icon,
+        resolved.filled || filled,
+        px,
+        [255, 255, 255],
+    )
+}
+
+fn symbol_image_resolved(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> Option<RgbaImage> {
     let resolved = lookup(icon, filled)?;
     let font = phosphor_font(filled);
     let (metrics, bitmap) = font.rasterize(resolved.ch, px);
     if metrics.width == 0 || metrics.height == 0 {
         return None;
     }
-    let color = theme.text_color();
     let width = metrics.width as u32 + 2;
     let height = metrics.height as u32 + 2;
     let mut image = RgbaImage::new(width, height);
@@ -288,8 +304,11 @@ pub fn decode_image(
     let (source_width, source_height) = reader
         .into_dimensions()
         .map_err(|e| format!("cannot read image dimensions: {e}"))?;
-    const MAX_DIMENSION: u32 = 8192;
-    const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+    // A menu icon is drawn at 18-22 px, so a huge source image is only a way
+    // to make the tray process allocate and decode for seconds. The cap is well
+    // above what a retina asset needs.
+    const MAX_DIMENSION: u32 = 1024;
+    const MAX_PIXELS: u64 = 4 * 1024 * 1024;
     if source_width > MAX_DIMENSION
         || source_height > MAX_DIMENSION
         || u64::from(source_width) * u64::from(source_height) > MAX_PIXELS

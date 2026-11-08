@@ -11,6 +11,7 @@ use crate::scheduler::PluginState;
 use crate::theme::Theme;
 
 pub mod action;
+pub mod html;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickAction {
@@ -55,6 +56,7 @@ pub(crate) struct BuiltMenu {
 /// what the menu contains lives here as plain data: tests can build a model on
 /// any thread of any platform, and `to_native` turns it into widgets on the
 /// main thread.
+#[derive(Clone)]
 pub struct MenuModel {
     pub nodes: Vec<MenuNode>,
     pub actions: HashMap<String, ClickAction>,
@@ -62,12 +64,51 @@ pub struct MenuModel {
     pub shortcuts: BTreeMap<String, String>,
 }
 
+#[derive(Clone)]
 pub enum MenuNode {
     Entry(MenuEntry),
     Separator,
     Submenu(MenuSubmenu),
 }
 
+impl MenuModel {
+    /// True when any row or submenu needs the webview renderer.
+    pub fn needs_webview(&self) -> bool {
+        nodes_need_webview(&self.nodes)
+    }
+}
+
+fn nodes_need_webview(nodes: &[MenuNode]) -> bool {
+    nodes.iter().any(|node| match node {
+        MenuNode::Entry(entry) => entry.style.rich,
+        MenuNode::Submenu(submenu) => submenu.style.rich || nodes_need_webview(&submenu.children),
+        MenuNode::Separator => false,
+    })
+}
+
+/// Styling a row carries for the webview renderer. Native menus ignore it.
+#[derive(Debug, Clone, Default)]
+pub struct EntryStyle {
+    pub spans: Vec<crate::model::Span>,
+    pub color: Option<String>,
+    pub font: Option<String>,
+    pub size: Option<f32>,
+    pub badge: Option<String>,
+    pub tooltip: Option<String>,
+    pub sfcolor: Option<String>,
+    /// Colour for inline symbol *i+1* (`sfcolor1`, `sfcolor2`, …).
+    pub sfcolor_inline: Vec<Option<String>>,
+    /// `key=` as the row displays it. Native menus hand a parsed `Accelerator`
+    /// to `muda` instead; that type has no cross-platform text form.
+    pub shortcut: Option<String>,
+    /// The line's leading symbol, when it has one and no `image=` overrides it:
+    /// the webview draws it as a mask so `sfcolor` can tint it.
+    pub symbol: Option<(String, bool)>,
+    /// True when any rich parameter is present; drives `needs_webview`.
+    pub rich: bool,
+}
+
+#[derive(Clone)]
 pub struct MenuEntry {
     /// `None` for a row that only displays text.
     pub id: Option<String>,
@@ -76,14 +117,17 @@ pub struct MenuEntry {
     pub checked: bool,
     pub icon: Option<image::RgbaImage>,
     pub accelerator: Option<Accelerator>,
+    pub style: EntryStyle,
 }
 
+#[derive(Clone)]
 pub struct MenuSubmenu {
     pub id: Option<String>,
     pub text: String,
     pub enabled: bool,
     pub icon: Option<image::RgbaImage>,
     pub children: Vec<MenuNode>,
+    pub style: EntryStyle,
 }
 
 impl MenuEntry {
@@ -96,6 +140,7 @@ impl MenuEntry {
             checked: false,
             icon: None,
             accelerator: None,
+            style: EntryStyle::default(),
         }
     }
 
@@ -108,6 +153,7 @@ impl MenuEntry {
             checked: false,
             icon: None,
             accelerator: None,
+            style: EntryStyle::default(),
         }
     }
 }
@@ -165,6 +211,7 @@ fn trayscripter_items(
             text: escape_text(&state.plugin.name, false),
             enabled: true,
             icon: None,
+            style: EntryStyle::default(),
             children: entries,
         }));
     }
@@ -194,6 +241,7 @@ fn trayscripter_items(
         text: "Plugins".to_string(),
         enabled: true,
         icon: None,
+        style: EntryStyle::default(),
         children: plugin_items,
     }));
 
@@ -330,6 +378,7 @@ pub fn model(
             text: "Variables".to_string(),
             enabled: true,
             icon: None,
+            style: EntryStyle::default(),
             children,
         }));
     }
@@ -400,6 +449,7 @@ pub fn model(
         text: "trayscripter".to_string(),
         enabled: true,
         icon: None,
+        style: EntryStyle::default(),
         children: app_items,
     }));
 
@@ -506,6 +556,9 @@ pub(crate) fn build_app_menu(
 
 fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
     line.title.hash(hasher);
+    // Styling lives only in the spans: an ANSI colour or an emphasis change
+    // flattens to the same title, and an open menu must still be repainted.
+    line.spans.hash(hasher);
     line.icon.hash(hasher);
     line.icon_filled.hash(hasher);
     for (key, value) in line.params.iter() {
@@ -669,6 +722,7 @@ impl Builder {
                 enabled,
                 icon,
                 children,
+                style: self.style(&item.line),
             });
         }
 
@@ -712,6 +766,61 @@ impl Builder {
             checked: params.bool("checked", false),
             icon,
             accelerator: accelerator(params),
+            style: self.style(line),
+        }
+    }
+
+    /// The styling a row carries for the webview renderer.
+    fn style(&self, line: &MenuLine) -> EntryStyle {
+        let params = &line.params;
+        let sfcolor = params.get("sfcolor").map(str::to_string);
+        let sfcolor_inline: Vec<Option<String>> = line
+            .inline
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                params
+                    .get(&format!("sfcolor{}", index + 1))
+                    .map(str::to_string)
+            })
+            .collect();
+        let color = params.get("color").map(str::to_string);
+        let font = params.get("font").map(str::to_string);
+        let size = params.f32("size");
+        let badge = params.get("badge").map(str::to_string);
+        let tooltip = params.get("tooltip").map(str::to_string);
+        let shortcut = params
+            .get("key")
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
+        let has_image = params.get("image").is_some() || params.get("templateimage").is_some();
+        let symbol = if has_image {
+            None
+        } else {
+            line.icon.clone().map(|name| (name, line.icon_filled))
+        };
+        let rich = color.is_some()
+            || font.is_some()
+            || size.is_some()
+            || badge.is_some()
+            || tooltip.is_some()
+            || sfcolor.is_some()
+            || sfcolor_inline.iter().any(Option::is_some)
+            || params.bool("md", false)
+            || params.bool("ansi", false);
+        EntryStyle {
+            spans: line.spans.clone(),
+            color,
+            font,
+            size,
+            badge,
+            tooltip,
+            sfcolor,
+            sfcolor_inline,
+            shortcut,
+            symbol,
+            rich,
         }
     }
 

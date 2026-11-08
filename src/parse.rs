@@ -1,6 +1,8 @@
 use anstyle_parse::{Parser, Perform};
 
-use crate::model::{Diagnostic, DiagnosticSeverity, InlineSymbol, Item, MenuLine, Output, Params};
+use crate::model::{
+    Diagnostic, DiagnosticSeverity, InlineSymbol, Item, MenuLine, Output, Params, Span,
+};
 
 fn warning(line: usize, message: impl Into<String>) -> Diagnostic {
     Diagnostic {
@@ -259,76 +261,523 @@ fn parse_params_with_diagnostics(input: &str, line_number: usize) -> (Params, Ve
 }
 
 fn render_line(title: &str, mut params: Params) -> MenuLine {
-    let mut text = title.to_string();
-    if params.bool("ansi", false) {
-        text = strip_ansi(&text);
-    }
-    if params.bool("md", false) {
-        text = strip_markdown(&text);
-    }
-    let (icon, inline) = if params.bool("symbolize", true) {
-        let (rendered, icon, inline) = symbolize(&text);
-        text = rendered;
-        (icon, inline)
-    } else {
-        (None, Vec::new())
-    };
-    let mut inline = inline;
-    if params.bool("emojize", true) {
-        text = emojize(&text, &mut inline);
-    }
-    if params.bool("trim", true) {
-        let leading = text.chars().count() - text.trim_start().chars().count();
-        text = text.trim().to_string();
-        for symbol in &mut inline {
-            symbol.index = symbol.index.saturating_sub(leading);
-        }
-    }
+    let (icon, mut spans) = render_spans(title, &params);
     if let Some(length) = params.int("length") {
         if length >= 0 {
-            let length = length as usize;
-            if text.chars().count() > length {
-                let tooltip = text.clone();
-                text = text.chars().take(length).collect::<String>() + "\u{2026}";
-                inline.retain(|symbol| symbol.index < length);
-                if params.get("tooltip").is_none() {
-                    params.insert("tooltip", tooltip);
+            truncate_spans(&mut spans, length as usize, &mut params);
+        }
+    }
+    let icon_filled = icon.as_ref().is_some_and(|(_, filled)| *filled);
+    MenuLine {
+        title: span_text(&spans),
+        icon: icon.map(|(name, _)| name),
+        icon_filled,
+        inline: span_inline(&spans),
+        spans,
+        params,
+    }
+}
+
+/// Styled spans for one line: ANSI colours, markdown emphasis, `:symbol:`
+/// tokens and emoji. The first resolvable symbol becomes the line icon and is
+/// removed from the spans.
+fn render_spans(input: &str, params: &Params) -> (Option<(String, bool)>, Vec<Span>) {
+    let mut spans = if params.bool("ansi", false) {
+        ansi_spans(input)
+    } else {
+        vec![Span::text(input)]
+    };
+    if params.bool("md", false) {
+        spans = spans.into_iter().flat_map(markdown_spans).collect();
+    }
+    let mut icon = None;
+    if params.bool("symbolize", true) {
+        let (resolved, next) = symbolize_spans(spans);
+        icon = resolved;
+        spans = next;
+    }
+    if params.bool("emojize", true) {
+        spans = emojize_spans(spans);
+    }
+    spans = merge_spans(spans);
+    if params.bool("trim", true) {
+        trim_spans(&mut spans);
+    }
+    spans.retain(|span| !matches!(span, Span::Text { text, .. } if text.is_empty()));
+    (icon, spans)
+}
+
+/// The flattened text of a span list, as the native menu shows it.
+pub(crate) fn span_text(spans: &[Span]) -> String {
+    let mut text = String::new();
+    for span in spans {
+        if let Span::Text { text: body, .. } = span {
+            text.push_str(body);
+        }
+    }
+    text
+}
+
+/// Inline symbols of a span list; `index` is the flattened character offset.
+fn span_inline(spans: &[Span]) -> Vec<InlineSymbol> {
+    let mut inline = Vec::new();
+    let mut offset = 0;
+    for span in spans {
+        match span {
+            Span::Text { text, .. } => offset += text.chars().count(),
+            Span::Symbol { name, filled } => inline.push(InlineSymbol {
+                index: offset,
+                icon: name.clone(),
+                filled: *filled,
+            }),
+        }
+    }
+    inline
+}
+
+/// Join neighbouring text runs that share their styling, so a line renders as
+/// the fewest spans that describe it.
+fn merge_spans(spans: Vec<Span>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = out.last_mut() {
+            if merge_text(last, &span) {
+                continue;
+            }
+        }
+        out.push(span);
+    }
+    out
+}
+
+fn merge_text(last: &mut Span, span: &Span) -> bool {
+    let (
+        Span::Text {
+            text: previous,
+            color: previous_color,
+            bold: previous_bold,
+            italic: previous_italic,
+            underline: previous_underline,
+            code: previous_code,
+        },
+        Span::Text {
+            text,
+            color,
+            bold,
+            italic,
+            underline,
+            code,
+        },
+    ) = (last, span)
+    else {
+        return false;
+    };
+    if previous_color != color
+        || previous_bold != bold
+        || previous_italic != italic
+        || previous_underline != underline
+        || previous_code != code
+    {
+        return false;
+    }
+    previous.push_str(text);
+    true
+}
+
+/// Trim leading whitespace of the flattened text and trailing whitespace of it,
+/// so the result matches a plain `trim()` on the plain title.
+///
+/// A symbol contributes no characters, so the walk continues past symbols and
+/// past runs that were only whitespace, exactly as the character-level `trim()`
+/// did before the text was split into runs.
+fn trim_spans(spans: &mut [Span]) {
+    for span in spans.iter_mut() {
+        let Span::Text { text, .. } = span else {
+            continue;
+        };
+        let trimmed = text.trim_start();
+        let emptied = trimmed.is_empty();
+        *text = trimmed.to_string();
+        if !emptied {
+            break;
+        }
+    }
+    for span in spans.iter_mut().rev() {
+        let Span::Text { text, .. } = span else {
+            continue;
+        };
+        let trimmed = text.trim_end();
+        let emptied = trimmed.is_empty();
+        *text = trimmed.to_string();
+        if !emptied {
+            break;
+        }
+    }
+}
+
+/// Keep `length` text characters, then append an ellipsis. A symbol consumes no
+/// character, as in the native menu, and a symbol at or past the cut is dropped.
+fn truncate_spans(spans: &mut Vec<Span>, length: usize, params: &mut Params) {
+    let total: usize = spans.iter().map(Span::chars).sum();
+    if total <= length {
+        return;
+    }
+    let full = span_text(spans);
+    if params.get("tooltip").is_none() {
+        params.insert("tooltip", full);
+    }
+    let mut kept: Vec<Span> = Vec::new();
+    let mut remaining = length;
+    let mut cut = false;
+    for span in spans.drain(..) {
+        if cut {
+            continue;
+        }
+        match span {
+            Span::Symbol { .. } if remaining == 0 => cut = true,
+            Span::Symbol { .. } => kept.push(span),
+            Span::Text {
+                text,
+                color,
+                bold,
+                italic,
+                underline,
+                code,
+            } => {
+                let available = text.chars().count();
+                if available <= remaining {
+                    remaining -= available;
+                    kept.push(Span::Text {
+                        text,
+                        color,
+                        bold,
+                        italic,
+                        underline,
+                        code,
+                    });
+                    continue;
+                }
+                let clipped: String = text.chars().take(remaining).collect();
+                remaining = 0;
+                cut = true;
+                if !clipped.is_empty() {
+                    kept.push(Span::Text {
+                        text: clipped,
+                        color,
+                        bold,
+                        italic,
+                        underline,
+                        code,
+                    });
                 }
             }
         }
     }
-    let icon_filled = icon.as_ref().is_some_and(|(_, filled)| *filled);
-    let icon = icon.map(|(name, _)| name);
-    MenuLine {
-        title: text,
-        params,
-        icon,
-        icon_filled,
-        inline,
+    match kept.last_mut() {
+        Some(Span::Text { text, .. }) => text.push('\u{2026}'),
+        _ => kept.push(Span::text("\u{2026}")),
+    }
+    *spans = kept;
+}
+
+/// SGR state carried across one ANSI run.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AnsiStyle {
+    color: Option<String>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+struct AnsiSpans {
+    spans: Vec<Span>,
+    style: AnsiStyle,
+    buffer: String,
+}
+
+impl AnsiSpans {
+    fn flush(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.buffer);
+        self.spans.push(Span::Text {
+            text,
+            color: self.style.color.clone(),
+            bold: self.style.bold,
+            italic: self.style.italic,
+            underline: self.style.underline,
+            code: false,
+        });
+    }
+
+    fn apply_sgr(&mut self, params: &anstyle_parse::Params) {
+        // The text printed so far carries the style that is about to change.
+        self.flush();
+        let groups: Vec<&[u16]> = params.iter().collect();
+        let mut index = 0;
+        while index < groups.len() {
+            let group = groups[index];
+            index += 1;
+            let Some(&code) = group.first() else {
+                continue;
+            };
+            match code {
+                0 => self.style = AnsiStyle::default(),
+                1 => self.style.bold = true,
+                3 => self.style.italic = true,
+                4 => self.style.underline = true,
+                22 => self.style.bold = false,
+                23 => self.style.italic = false,
+                24 => self.style.underline = false,
+                30..=37 => self.style.color = palette_color(code - 30),
+                90..=97 => self.style.color = palette_color(code - 90 + 8),
+                39 => self.style.color = None,
+                38 => {
+                    // `38;5;n` and `38;2;r;g;b` arrive as separate parameters,
+                    // the colon form as one group with subparameters.
+                    let sub: Vec<u16> = if group.len() > 1 {
+                        group[1..].to_vec()
+                    } else {
+                        let mut sub = Vec::new();
+                        let need = match groups.get(index).and_then(|g| g.first()) {
+                            Some(5) => 2,
+                            Some(2) => 4,
+                            _ => 0,
+                        };
+                        while sub.len() < need && index < groups.len() {
+                            if let Some(&value) = groups[index].first() {
+                                sub.push(value);
+                            }
+                            index += 1;
+                        }
+                        sub
+                    };
+                    self.style.color = extended_color(&sub);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
-fn strip_markdown(input: &str) -> String {
-    input.replace("**", "").replace(['*', '`'], "")
-}
-
-struct AnsiStrip {
-    out: String,
-}
-
-impl Perform for AnsiStrip {
+impl Perform for AnsiSpans {
     fn print(&mut self, c: char) {
-        self.out.push(c);
+        self.buffer.push(c);
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &anstyle_parse::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: u8,
+    ) {
+        if action != b'm' || ignore || !intermediates.is_empty() {
+            return;
+        }
+        self.apply_sgr(params);
     }
 }
 
-fn strip_ansi(input: &str) -> String {
-    let mut performer = AnsiStrip { out: String::new() };
+fn ansi_spans(input: &str) -> Vec<Span> {
+    let mut performer = AnsiSpans {
+        spans: Vec::new(),
+        style: AnsiStyle::default(),
+        buffer: String::new(),
+    };
     let mut parser = Parser::<anstyle_parse::DefaultCharAccumulator>::new();
     for byte in input.bytes() {
         parser.advance(&mut performer, byte);
     }
-    performer.out
+    performer.flush();
+    performer.spans
+}
+
+/// `[5, n]` or `[2, r, g, b]`, the parameters that follow `38`.
+fn extended_color(sub: &[u16]) -> Option<String> {
+    match sub {
+        [5, index] => palette_color(*index),
+        [2, r, g, b] => Some(rgb(*r, *g, *b)),
+        _ => None,
+    }
+}
+
+fn rgb(r: u16, g: u16, b: u16) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        r.min(255) as u8,
+        g.min(255) as u8,
+        b.min(255) as u8
+    )
+}
+
+/// The xterm 256-colour palette: 16 named colours, a 6×6×6 cube and a grey
+/// ramp.
+fn palette_color(index: u16) -> Option<String> {
+    const NAMED: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x00, 0x00),
+        (0x00, 0xcd, 0x00),
+        (0xcd, 0xcd, 0x00),
+        (0x00, 0x00, 0xee),
+        (0xcd, 0x00, 0xcd),
+        (0x00, 0xcd, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x7f, 0x7f, 0x7f),
+        (0xff, 0x00, 0x00),
+        (0x00, 0xff, 0x00),
+        (0xff, 0xff, 0x00),
+        (0x5c, 0x5c, 0xff),
+        (0xff, 0x00, 0xff),
+        (0x00, 0xff, 0xff),
+        (0xff, 0xff, 0xff),
+    ];
+    const LEVELS: [u16; 6] = [0, 95, 135, 175, 215, 255];
+    match index {
+        0..=15 => {
+            let (r, g, b) = NAMED[index as usize];
+            Some(rgb(r as u16, g as u16, b as u16))
+        }
+        16..=231 => {
+            let cube = index - 16;
+            Some(rgb(
+                LEVELS[(cube / 36) as usize],
+                LEVELS[((cube % 36) / 6) as usize],
+                LEVELS[(cube % 6) as usize],
+            ))
+        }
+        232..=255 => {
+            let grey = 8 + 10 * (index - 232);
+            Some(rgb(grey, grey, grey))
+        }
+        _ => None,
+    }
+}
+
+/// Markdown emphasis inside one text run: `**bold**`, `*italic*` and `` `code` ``.
+/// A marker without a partner is dropped, as the plain-text pipeline does.
+fn markdown_spans(span: Span) -> Vec<Span> {
+    let (text, color, was_code, base_bold, base_italic, base_underline) = match span {
+        Span::Text {
+            text,
+            color,
+            code,
+            bold,
+            italic,
+            underline,
+        } => (text, color, code, bold, italic, underline),
+        other => return vec![other],
+    };
+    let mut spans = Vec::new();
+    if was_code {
+        spans.push(Span::Text {
+            text,
+            color,
+            bold: base_bold,
+            italic: base_italic,
+            underline: base_underline,
+            code: true,
+        });
+        return spans;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut buffer = String::new();
+    let mut bold = false;
+    let mut italic = false;
+    let mut in_code = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if in_code {
+            if c == '`' {
+                in_code = false;
+            } else {
+                buffer.push(c);
+            }
+            index += 1;
+            continue;
+        }
+        if c == '`' {
+            flush_text(
+                &mut spans,
+                &mut buffer,
+                &color,
+                bold || base_bold,
+                italic || base_italic,
+                base_underline,
+                in_code,
+            );
+            in_code = !in_code && chars[index + 1..].contains(&'`');
+            index += 1;
+            continue;
+        }
+        if c == '*' {
+            if chars.get(index + 1) == Some(&'*') {
+                let opening = chars[index + 2..].windows(2).any(|pair| pair == ['*', '*']);
+                flush_text(
+                    &mut spans,
+                    &mut buffer,
+                    &color,
+                    bold || base_bold,
+                    italic || base_italic,
+                    base_underline,
+                    in_code,
+                );
+                bold = opening && !bold;
+                index += 2;
+                continue;
+            }
+            let opening = chars[index + 1..].contains(&'*');
+            flush_text(
+                &mut spans,
+                &mut buffer,
+                &color,
+                bold || base_bold,
+                italic || base_italic,
+                base_underline,
+                in_code,
+            );
+            italic = opening && !italic;
+            index += 1;
+            continue;
+        }
+        buffer.push(c);
+        index += 1;
+    }
+    flush_text(
+        &mut spans,
+        &mut buffer,
+        &color,
+        bold || base_bold,
+        italic || base_italic,
+        base_underline,
+        in_code,
+    );
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_text(
+    spans: &mut Vec<Span>,
+    buffer: &mut String,
+    color: &Option<String>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    code: bool,
+) {
+    if buffer.is_empty() {
+        return;
+    }
+    spans.push(Span::Text {
+        text: std::mem::take(buffer),
+        color: color.clone(),
+        bold,
+        italic,
+        underline,
+        code,
+    });
 }
 
 fn symbol_tokens(input: &str) -> Vec<(usize, usize, String)> {
@@ -361,67 +810,99 @@ fn symbol_tokens(input: &str) -> Vec<(usize, usize, String)> {
     tokens
 }
 
-fn symbolize(input: &str) -> (String, Option<(String, bool)>, Vec<InlineSymbol>) {
-    let tokens = symbol_tokens(input);
-    if tokens.is_empty() {
-        return (input.to_string(), None, Vec::new());
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut icon = None;
-    let mut inline = Vec::new();
-    let mut last = 0;
-    for (start, end, name) in tokens {
-        out.push_str(&input[last..start]);
-        if let Some(resolved) = crate::icons::resolve(&name) {
-            if icon.is_none() {
-                icon = Some((resolved.icon.to_string(), resolved.filled));
-            } else {
-                inline.push(InlineSymbol {
-                    index: out.chars().count(),
-                    icon: resolved.icon.to_string(),
-                    filled: resolved.filled,
-                });
-            }
-            // Native menus cannot render inline symbol images.
-        } else {
-            out.push_str(&input[start..end]);
+fn symbolize_spans(spans: Vec<Span>) -> (Option<(String, bool)>, Vec<Span>) {
+    let mut out = Vec::with_capacity(spans.len());
+    let mut icon: Option<(String, bool)> = None;
+    for span in spans {
+        let Span::Text { text, .. } = &span else {
+            out.push(span);
+            continue;
+        };
+        let tokens = symbol_tokens(text);
+        if tokens.is_empty() {
+            out.push(span);
+            continue;
         }
-        last = end;
+        let mut last = 0;
+        for (start, end, name) in tokens {
+            if let Some(resolved) = crate::icons::resolve(&name) {
+                if start > last {
+                    let piece: String = text[last..start].to_string();
+                    out.push(restyle(&span, piece));
+                }
+                let resolved_name = resolved.icon.to_string();
+                if icon.is_none() {
+                    icon = Some((resolved_name, resolved.filled));
+                } else {
+                    out.push(Span::Symbol {
+                        name: resolved_name,
+                        filled: resolved.filled,
+                    });
+                }
+            } else {
+                // An unresolved token stays part of the surrounding text, even
+                // when it starts the run.
+                let mut piece: String = text[last..start].to_string();
+                piece.push_str(&text[start..end]);
+                out.push(restyle(&span, piece));
+            }
+            last = end;
+        }
+        if last < text.len() {
+            let piece: String = text[last..].to_string();
+            out.push(restyle(&span, piece));
+        }
     }
-    out.push_str(&input[last..]);
-    (out, icon, inline)
+    (icon, out)
 }
 
-fn emojize(input: &str, inline: &mut [InlineSymbol]) -> String {
-    let tokens = symbol_tokens(input);
-    if tokens.is_empty() {
-        return input.to_string();
+/// A copy of `span`'s styling with new text.
+fn restyle(span: &Span, text: String) -> Span {
+    match span {
+        Span::Text {
+            color,
+            bold,
+            italic,
+            underline,
+            code,
+            ..
+        } => Span::Text {
+            text,
+            color: color.clone(),
+            bold: *bold,
+            italic: *italic,
+            underline: *underline,
+            code: *code,
+        },
+        Span::Symbol { .. } => Span::text(text),
     }
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0;
-    for (start, end, name) in tokens {
-        out.push_str(&input[last..start]);
-        let original_start = input[..start].chars().count();
-        let original_len = input[start..end].chars().count();
-        match emojis::get_by_shortcode(&name) {
-            Some(emoji) => {
-                let replacement = emoji.as_str();
-                let replacement_len = replacement.chars().count();
-                let delta = replacement_len as isize - original_len as isize;
-                out.push_str(replacement);
-                if delta != 0 {
-                    for symbol in inline.iter_mut() {
-                        if symbol.index > original_start {
-                            symbol.index = (symbol.index as isize + delta).max(0) as usize;
-                        }
-                    }
-                }
-            }
-            None => out.push_str(&input[start..end]),
+}
+
+fn emojize_spans(spans: Vec<Span>) -> Vec<Span> {
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let Span::Text { text, .. } = &span else {
+            out.push(span);
+            continue;
+        };
+        let tokens = symbol_tokens(text);
+        if tokens.is_empty() {
+            out.push(span);
+            continue;
         }
-        last = end;
+        let mut rendered = String::with_capacity(text.len());
+        let mut last = 0;
+        for (start, end, name) in tokens {
+            rendered.push_str(&text[last..start]);
+            match emojis::get_by_shortcode(&name) {
+                Some(emoji) => rendered.push_str(emoji.as_str()),
+                None => rendered.push_str(&text[start..end]),
+            }
+            last = end;
+        }
+        rendered.push_str(&text[last..]);
+        out.push(restyle(&span, rendered));
     }
-    out.push_str(&input[last..]);
     out
 }
 
@@ -463,6 +944,38 @@ mod tests {
         let out = parse_output("seven chars | length=5");
         assert_eq!(out.header[0].title, "seven\u{2026}");
         assert_eq!(out.header[0].params.get("tooltip"), Some("seven chars"));
+    }
+
+    #[test]
+    fn a_leading_emoji_shortcode_survives() {
+        let out = parse_output(":smile: hi");
+        assert_eq!(out.header[0].title, "😄 hi");
+        assert_eq!(out.header[0].icon, None);
+    }
+
+    #[test]
+    fn a_leading_unknown_shortcode_is_kept() {
+        let out = parse_output(":nope: x");
+        assert_eq!(out.header[0].title, ":nope: x");
+    }
+
+    #[test]
+    fn markdown_keeps_the_ansi_emphasis() {
+        let out = parse_output("**bold** and *italic* | md=true ansi=true");
+        let spans = &out.header[0].spans;
+        assert!(spans
+            .iter()
+            .any(|span| matches!(span, Span::Text { text, bold: true, .. } if text == "bold")));
+        assert!(spans
+            .iter()
+            .any(|span| matches!(span, Span::Text { text, italic: true, .. } if text == "italic")));
+    }
+
+    #[test]
+    fn trimming_walks_across_symbols() {
+        let out = parse_output(":bell: :gear: y");
+        assert_eq!(out.header[0].icon.as_deref(), Some("bell"));
+        assert_eq!(out.header[0].title, "y");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 A native system-tray application that runs SwiftBar, xbar and BitBar plugins unchanged on Linux, macOS and Windows. One tray icon per plugin, a native dropdown menu, timers from the plugin filename, metadata and variables, and the usual action pipeline.
 
-Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window, terminal launching, cron schedules, streamable plugins, an editable variables form and global hotkeys are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu: `refreshOnOpen` and `key=` accelerators are unavailable there. Rich formatting, webview dropdowns and the other items in `ARCHITECTURE.md` are planned but unscheduled.
+Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window, terminal launching, cron schedules, streamable plugins, an editable variables form, global hotkeys, rich formatting, rich dropdowns and embedded `webview=true` windows are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu, where `refreshOnOpen` and `key=` accelerators are unavailable; a menu that uses rich formatting is instead drawn on a rich surface there too. The remaining items in `ARCHITECTURE.md` are planned but unscheduled.
 
 ## Install
 
@@ -77,6 +77,12 @@ Declared variables (`<swiftbar.var>`) still appear in the plugin's `Variables` s
 
 `shortcut=` takes the same chord syntax as `key=` (`cmd`/`ctrl`/`alt`/`shift` plus a key, for example `shortcut=CTRL+ALT+T`) and is registered with the OS, performing exactly the same action as clicking the item. It is not shown as a menu accelerator. A chord that cannot be parsed or registered — for example one already taken by another application — is logged once and skipped. On Linux the registration uses X11, so a session without an X11 display, and a Wayland session, logs `global hotkeys unavailable` once at startup and registers nothing. When two menus declare the same chord, the later plugin's item wins, and a chord on a hidden or disabled item is not registered at all.
 
+### Rich formatting and embedded webviews
+
+A menu row can style its text. `color=#ff0000` and `sfcolor=` colour the label and its symbol, `font=` and `size=` change the typeface, `md=true` renders `**bold**`, `*italic*` and backticked code, `ansi=true` renders ANSI colour escapes, `badge=` adds a pill and `tooltip=` is shown on hover; `sfcolor1`, `sfcolor2`, … colour the inline symbols in order. These parameters are rendered by the rich surface and ignored by the platform menus, which still show the plain text.
+
+A line with `webview=true` opens its `href` in an embedded window instead of the browser. `webvieww` and `webviewh` set the window size (500×400 by default), `zoom` scales the page (`50%`, `1.25`) and a plugin with `<swiftbar.persistentWebView>true</swiftbar.persistentWebView>` keeps one window per plugin, raising it instead of reloading. `bash`, `stdin` and `refresh` on the same line still run, so a row can act and open a window. Pressing Escape, clicking a row and clicking outside the menu all close it; the menu also closes when it loses focus to another application.
+
 ## Configuration
 
 Config path: `--config`, else `$XDG_CONFIG_HOME/trayscripter/config.toml`, `~/Library/Application Support/trayscripter/config.toml` on macOS, or `%APPDATA%\trayscripter\config.toml` on Windows.
@@ -91,12 +97,19 @@ always_show_app_tray = false
 shell = ""
 windows_bash = ""
 terminal = "x-terminal-emulator -e {script}"
+menu_renderer = "auto"
+menu_backdrop = "auto"
+webview_devtools = false
 overrides = [
   { path = "**/disabled.*", enabled = false },
 ]
 ```
 
 `always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
+
+`menu_renderer` is `auto` (the default) or `native`. With `auto`, a menu that carries formatting the platform menus cannot draw (`color`, `sfcolor*`, `font`, `size`, `md`, `ansi`, `badge`, `tooltip`, a styled span) is drawn on a rich surface instead, and submenus open beside the row they belong to. `native` always uses the platform menu, which drops that formatting.
+
+`menu_backdrop` decides what the rich surface puts behind the menu. `auto` (the default) uses a transparent window on macOS and Windows, where the desktop shows through live, and a screenshot on Linux, where the window is opaque and the page paints a grab of the screen instead — that grab does not move while the menu is open. `screenshot` forces the grab everywhere, and `transparent` forces the transparent window. On macOS the screenshot mode needs the Screen Recording permission; without it the menu falls back to a plain surface. `webview_devtools = true` opens the web engine's developer tools in every embedded webview, the menu included.
 
 Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh` and `Disable {name}`, and lists `Enable {name}` for each disabled plugin.
 
@@ -141,7 +154,7 @@ trayscripter --plugin-dir testdata/plugins --log-level debug
 trayscripter --ui --endpoint /path/to/ui-endpoint.json [--ui-tab plugins|settings|logs]
 ```
 
-`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at the 2× preview scale. `--ui` runs the configuration window against the endpoint file written by a running tray app; it is normally started by the `Settings` menu entry, which also selects the initial tab.
+`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at the 2× preview scale. `--render-menu` prints the HTML a rich menu would draw for that plugin, or writes it to `--out`, which is useful without a display. `--webview <url>` opens one embedded window for inspection, honouring `--webvieww`, `--webviewh` and `--zoom`. `--ui` runs the configuration window against the endpoint file written by a running tray app; it is normally started by the `Settings` menu entry, which also selects the initial tab.
 
 ## Development
 

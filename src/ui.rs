@@ -219,6 +219,9 @@ struct Form {
     shell: String,
     windows_bash: String,
     terminal: String,
+    menu_renderer: String,
+    menu_backdrop: String,
+    webview_devtools: bool,
     overrides: Vec<OverrideForm>,
 }
 
@@ -238,6 +241,9 @@ impl Form {
             shell: config.shell.clone(),
             windows_bash: config.windows_bash.clone(),
             terminal: config.terminal.clone(),
+            menu_renderer: config.menu_renderer.clone(),
+            menu_backdrop: config.menu_backdrop.clone(),
+            webview_devtools: config.webview_devtools,
             overrides: config
                 .overrides
                 .iter()
@@ -278,6 +284,9 @@ impl Form {
             shell: self.shell.clone(),
             windows_bash: self.windows_bash.clone(),
             terminal: self.terminal.clone(),
+            menu_renderer: self.menu_renderer.clone(),
+            menu_backdrop: self.menu_backdrop.clone(),
+            webview_devtools: self.webview_devtools,
             terminal_defaulted: false,
             overrides: self
                 .overrides
@@ -835,6 +844,38 @@ impl ConfigUi {
                             &mut form.always_show_app_tray,
                             "always show the app tray icon",
                         );
+                        ui.end_row();
+
+                        ui.label("menu_renderer");
+                        egui::ComboBox::from_id_salt("menu-renderer")
+                            .selected_text(form.menu_renderer.clone())
+                            .show_ui(ui, |ui| {
+                                for renderer in ["auto", "native"] {
+                                    ui.selectable_value(
+                                        &mut form.menu_renderer,
+                                        renderer.to_string(),
+                                        renderer,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("menu_backdrop");
+                        egui::ComboBox::from_id_salt("menu-backdrop")
+                            .selected_text(form.menu_backdrop.clone())
+                            .show_ui(ui, |ui| {
+                                for backdrop in ["auto", "screenshot", "transparent"] {
+                                    ui.selectable_value(
+                                        &mut form.menu_backdrop,
+                                        backdrop.to_string(),
+                                        backdrop,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("webview_devtools");
+                        ui.checkbox(&mut form.webview_devtools, "open developer tools");
                         ui.end_row();
 
                         ui.label("shell");
@@ -1811,6 +1852,9 @@ mod tests {
             shell: "/bin/zsh".into(),
             windows_bash: "bash.exe".into(),
             terminal: "kitty -e {script}".into(),
+            menu_renderer: "native".into(),
+            menu_backdrop: "screenshot".into(),
+            webview_devtools: true,
             terminal_defaulted: false,
             overrides: vec![
                 Override {
@@ -1833,6 +1877,9 @@ mod tests {
         assert_eq!(parsed.shell, config.shell);
         assert_eq!(parsed.windows_bash, config.windows_bash);
         assert_eq!(parsed.terminal, config.terminal);
+        assert_eq!(parsed.menu_renderer, config.menu_renderer);
+        assert_eq!(parsed.menu_backdrop, config.menu_backdrop);
+        assert_eq!(parsed.webview_devtools, config.webview_devtools);
         let round_trip: Vec<_> = parsed
             .overrides
             .iter()

@@ -401,6 +401,16 @@ fn menu_signature_tracks_rendered_content_only() {
     let changed = state("H\n---\nB | bash=/bin/true");
     assert_ne!(baseline, signature(std::slice::from_ref(&changed)));
 
+    // Styling-only changes are content: the open menu must be repainted.
+    let restyled = state("H\n---\nA | bash=/bin/true ansi=true");
+    assert_ne!(baseline, signature(std::slice::from_ref(&restyled)));
+    let recoloured = state("H\n---\n\\e[31mA\\e[0m | bash=/bin/true ansi=true");
+    let greener = state("H\n---\n\\e[32mA\\e[0m | bash=/bin/true ansi=true");
+    assert_ne!(
+        signature(std::slice::from_ref(&recoloured)),
+        signature(std::slice::from_ref(&greener))
+    );
+
     // Rebuilding the same state yields the same signature.
     let rebuilt = state("H\n---\nA | bash=/bin/true");
     assert_eq!(baseline, signature(std::slice::from_ref(&rebuilt)));
@@ -543,4 +553,46 @@ fn a_child_of_a_disabled_submenu_does_not_register_its_shortcut() {
         menu.shortcuts.get("ctrl+alt+l"),
         Some(&format!("{prefix}:1.0"))
     );
+}
+
+#[test]
+fn rich_rows_ask_for_the_webview_renderer() {
+    let plain = state("H\n---\nPlain | bash=/bin/true");
+    let model = build(&plain);
+    assert!(!model.needs_webview(), "plain rows need no webview");
+
+    let colored = state("H\n---\nColored | color=red");
+    assert!(build(&colored).needs_webview());
+
+    let md = state("H\n---\n**Bold** | md=true");
+    assert!(build(&md).needs_webview());
+
+    // A tooltip has no native rendering at all, so it alone selects the popup.
+    let tooltip = state("H\n---\nPlain | tooltip=hover me");
+    assert!(build(&tooltip).needs_webview());
+
+    let nested = state("H\n---\nParent\n-- Child | badge=3");
+    assert!(build(&nested).needs_webview(), "nested rows count");
+
+    let builtins = trayscripter::menu::app_model(std::slice::from_ref(&plain), &[], true);
+    assert!(!builtins.needs_webview(), "built-in rows are never rich");
+}
+
+#[test]
+fn row_style_carries_the_rich_parameters() {
+    let state =
+        state("H\n---\nRow | color=#ff0000 font=Menlo size=15 badge=3 tooltip=why key=ctrl+k");
+    let model = build(&state);
+    let entries = entries(&model.nodes);
+    let row = entry(&model.nodes, "Row");
+    assert!(row.style.rich);
+    assert_eq!(row.style.color.as_deref(), Some("#ff0000"));
+    assert_eq!(row.style.font.as_deref(), Some("Menlo"));
+    assert_eq!(row.style.size, Some(15.0));
+    assert_eq!(row.style.badge.as_deref(), Some("3"));
+    assert_eq!(row.style.tooltip.as_deref(), Some("why"));
+    assert_eq!(row.style.shortcut.as_deref(), Some("ctrl+k"));
+    assert_eq!(row.style.spans[0], trayscripter::model::Span::text("Row"));
+    assert!(entries.iter().any(|entry| !entry.style.rich));
+    let _ = entries;
 }

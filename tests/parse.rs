@@ -179,3 +179,111 @@ fn many_symbol_tokens_stay_parseable() {
         out.header[0].inline.len()
     );
 }
+
+#[test]
+fn ansi_colours_become_styled_spans() {
+    use trayscripter::model::Span;
+
+    let out = parse_output("\u{1b}[31mred\u{1b}[0m plain | ansi=true");
+    let line = &out.header[0];
+    assert_eq!(line.title, "red plain");
+    assert_eq!(line.spans.len(), 2, "{:?}", line.spans);
+    assert!(
+        matches!(
+            &line.spans[0],
+            Span::Text {
+                text,
+                color: Some(color),
+                ..
+            } if text == "red" && color == "#cd0000"
+        ),
+        "{:?}",
+        line.spans
+    );
+    assert!(
+        matches!(
+            &line.spans[1],
+            Span::Text {
+                text,
+                color: None,
+                ..
+            } if text == " plain"
+        ),
+        "{:?}",
+        line.spans
+    );
+
+    let truecolor = parse_output("\u{1b}[38;2;1;2;3mrgb\u{1b}[0m | ansi=true");
+    assert!(
+        matches!(
+            &truecolor.header[0].spans[0],
+            Span::Text { color: Some(color), .. } if color == "#010203"
+        ),
+        "{:?}",
+        truecolor.header[0].spans
+    );
+
+    let cube = parse_output("\u{1b}[38;5;196mred\u{1b}[0m | ansi=true");
+    assert!(
+        matches!(
+            &cube.header[0].spans[0],
+            Span::Text { color: Some(color), .. } if color == "#ff0000"
+        ),
+        "{:?}",
+        cube.header[0].spans
+    );
+}
+
+#[test]
+fn markdown_emphasis_becomes_a_bold_span() {
+    use trayscripter::model::Span;
+
+    let out = parse_output("**Hi** :sun.max: there | md=true");
+    let line = &out.header[0];
+    assert_eq!(line.icon.as_deref(), Some("sun"));
+    assert_eq!(line.title, "Hi  there");
+    assert!(line.inline.is_empty(), "{:?}", line.inline);
+    assert!(
+        matches!(
+            &line.spans[0],
+            Span::Text { text, bold: true, .. } if text == "Hi"
+        ),
+        "{:?}",
+        line.spans
+    );
+    assert!(
+        matches!(&line.spans.last(), Some(Span::Text { bold: false, .. })),
+        "emphasis ends at the closing marker: {:?}",
+        line.spans
+    );
+}
+
+#[test]
+fn inline_symbols_are_spans_with_flattened_offsets() {
+    use trayscripter::model::Span;
+
+    let out = parse_output("a :bell: :gear: b");
+    let line = &out.header[0];
+    assert_eq!(line.icon.as_deref(), Some("bell"));
+    assert_eq!(line.title, "a   b");
+    assert_eq!(line.inline.len(), 1);
+    assert_eq!(line.inline[0].index, 3);
+    assert!(
+        matches!(
+            &line.spans[1],
+            Span::Symbol { name, filled: false } if name == "gear"
+        ),
+        "{:?}",
+        line.spans
+    );
+}
+
+#[test]
+fn truncation_keeps_spans_and_tooltips_the_full_text() {
+    let out = parse_output("a :bell: :gear: bcdef | length=4");
+    let line = &out.header[0];
+    assert_eq!(line.title, "a   \u{2026}");
+    assert_eq!(line.params.get("tooltip"), Some("a   bcdef"));
+    assert_eq!(line.inline.len(), 1);
+    assert_eq!(line.inline[0].index, 3);
+}

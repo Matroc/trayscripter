@@ -91,6 +91,39 @@ fn log_level_validation() {
 }
 
 #[test]
+fn menu_renderer_is_normalised_and_validated() {
+    let dir = common::temp_dir("config-renderer");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_renderer = \"NATIVE\"\n");
+    assert_eq!(Config::load(Some(&path)).unwrap().menu_renderer, "native");
+
+    let dir = common::temp_dir("config-renderer-bogus");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_renderer = \"bogus\"\n");
+    assert_eq!(Config::load(Some(&path)).unwrap().menu_renderer, "auto");
+    assert!(config::valid_menu_renderer("AUTO"));
+    assert!(!config::valid_menu_renderer("webview"));
+}
+
+#[test]
+fn menu_backdrop_is_normalised_and_validated() {
+    let dir = common::temp_dir("config-backdrop");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_backdrop = \"SCREENSHOT\"\n");
+    assert_eq!(
+        Config::load(Some(&path)).unwrap().menu_backdrop,
+        "screenshot"
+    );
+
+    let dir = common::temp_dir("config-backdrop-bogus");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_backdrop = \"blur\"\n");
+    assert_eq!(Config::load(Some(&path)).unwrap().menu_backdrop, "auto");
+    assert!(config::valid_menu_backdrop("TRANSPARENT"));
+    assert!(!config::valid_menu_backdrop("opaque"));
+}
+
+#[test]
 fn invalid_scale_is_clamped() {
     let dir = common::temp_dir("config-scale");
     let path = dir.join("config.toml");

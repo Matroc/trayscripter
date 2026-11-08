@@ -49,5 +49,20 @@ dependencies that are linked into the shipped binary.
 | `image` | MIT or Apache-2.0 |
 | `emojis` | `(MIT OR Apache-2.0) AND Unicode-3.0`; the Unicode data terms are available from the crate distribution |
 
+| `wry` | MIT or Apache-2.0 (per crate metadata) |
+| `xcap` | Apache-2.0 |
+
 Run `cargo metadata` (or a licence bundler such as `cargo-about`) for the
 authoritative list with the exact versions in `Cargo.lock`.
+
+## Platform webview runtimes
+
+The `webview` feature links a platform web engine. None of them is vendored or
+redistributed with trayscripter's sources.
+
+| Component | Platform | Licence | Linked how |
+|---|---|---|---|
+| WebKitGTK 4.1 (`webkit2gtk-4.1`, `javascriptcoregtk-4.1`) | Linux | LGPL-2.1 | dynamically linked system library |
+| libsoup 3 | Linux | LGPL-2.1 | dynamically linked system library |
+| WKWebView | macOS | part of the operating system | system framework |
+| WebView2 runtime | Windows | Microsoft, proprietary | runtime component installed on the machine, not redistributed |

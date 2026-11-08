@@ -13,6 +13,7 @@ trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their
 | M1 — native tray app | Discovery, parser, metadata, variables, runner, scheduler, tray, native menus, actions, packaging, process documents | accepted |
 | M2 — configuration UI and terminal launching | Native egui window, control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | accepted |
 | M3 — plugin runtime, variables form, hotkeys | Cron schedules, streamable plugins, editable variables form, global hotkeys | in progress |
+| M4 — webview windows and the rich menu renderer | Styled text spans, rich menu surface, embedded `webview=true` windows, `menu_renderer`/`menu_backdrop` configuration, inspection commands | awaiting review |
 | Later milestones | Not defined or scheduled | — |
 
 Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. A milestone moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside the current milestone are `planned (unscheduled)` and carry no milestone.
@@ -43,9 +44,10 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, plugin Disable list and Manage window entry | implemented | M1 | `cargo test --test menu`; manual desktop run |
 | Phosphor symbol table, SF-name aliases, image/templateImage decoding | implemented | M1 | `cargo test --test icons` |
 | Packaging: Nix flake, home-manager module, GitHub release workflow | implemented | M1 | file inspection; user-run Nix checks |
-| `color`, `sfcolor*`, `font`, `size`, `md`, `tooltip`, `badge` | planned | unscheduled | parsed and preserved; not rendered by native menus |
-| Rich dropdown / webview | planned | unscheduled | — |
-| Embedded `webview=true` windows (`webvieww`, `webviewh`, `zoom`) | planned | unscheduled | M1 opens the external browser |
+| Styled text spans: ANSI colours, markdown emphasis, symbol and emoji tokens, `length` truncation | implemented | M4 | `cargo test --test parse --test dump` |
+| `color`, `sfcolor*`, `font`, `size`, `md`, `tooltip`, `badge` | implemented | M4 | rendered by the webview popup; native menus ignore them |
+| Rich dropdown / webview popup (`menu_renderer = "auto"`) | implemented | M4 | `cargo test --test menu --lib`; `--render-menu`; X11 harness in `docs/development-environment.md` |
+| Embedded `webview=true` windows (`webvieww`, `webviewh`, `zoom`, `persistentWebView`) | implemented | M4 | `cargo test --lib`; `--webview` harness in `docs/development-environment.md` |
 | Variables editing form: one control per declared variable (string, number, boolean, select), inline validation, `Save variables` writes the vars file through the control protocol and reruns the plugin | implemented | M3 | `cargo test`; manual desktop run |
 | Cron scheduling: `<swiftbar.schedule>` five-field expressions with `\|` alternatives, next occurrence in local time, filename interval as fallback | implemented | M3 | `cargo test --lib --test scheduler` |
 | Configuration UI | implemented | M2 | native egui window in a separate process |
@@ -53,8 +55,8 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Terminal launching (`terminal=true`) | implemented | M2 | command template with `{script}`/`{cwd}`; falls back to headless |
 | Global hotkeys: `shortcut=` registered through `global-hotkey`, performing the same action as a click | implemented | M3 | `cargo test --lib --test menu`; manual desktop run |
 | URL scheme, ephemeral plugins, notifications API | planned | unscheduled | none in M1 |
-| Native-menu badge and ANSI colours | deferred | — | badge not rendered; ANSI is stripped and the original text is not exposed through native menus |
-| `fold`, `alternate`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes`, `alwaysVisible` | deferred | — | parsed or ignored |
+| Native-menu badge and ANSI colours | deferred | — | native menus render none of it; the webview popup does |
+| `fold`, `alternate`, `sfconfig`, `sfvalue`, `dropTypes`, `alwaysVisible` | deferred | — | parsed or ignored |
 | Sleep/wake timestamps, preferences UI, plugin repository, translations | deferred | — | none |
 | Shortcuts plugins, binary-plugin xattrs | not supported | — | outside the compatibility target |
 
@@ -82,6 +84,8 @@ discovery ──► Plugin { file, metadata, vars, interval }
                     │
         menu::model ──► menu::to_native ──► TrayIcon::set_menu
                     │
+                    └──► menu::html ──► webview popup (rich rows)
+                    │
               action ids ──► menu::action
 ```
 
@@ -100,8 +104,8 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `main.rs` | Logging initialisation, CLI dispatch, event-loop start. |
 | `cli.rs` | Hand-parsed flags and one-shot subcommands. |
 | `config.rs` | `Config`, defaults, platform paths, path expansion, overrides. |
-| `model.rs` | `Params`, `MenuLine`, `Item`, `Output` and action helpers. |
-| `parse.rs` | Output splitting, parameter tokeniser, body tree, text transforms. |
+| `model.rs` | `Params`, `MenuLine`, `Span`, `Item`, `Output` and action helpers. |
+| `parse.rs` | Output splitting, parameter tokeniser, body tree, span pipeline. |
 | `metadata.rs` | `<xbar.*>`/`<swiftbar.*>` metadata, variable declarations, vars files. |
 | `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, legacy state migration. |
 | `fsutil.rs` | Private directory/file creation helpers. |
@@ -113,8 +117,10 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `icons.rs` | Phosphor map, alias table, glyph rasterisation, image decoding. |
 | `tray/mod.rs` | `TrayIcon` lifecycle, cycling, tooltip, visibility. |
 | `tray/render.rs` | Header line to RGBA tray icon. |
-| `menu/mod.rs` | Menu model (pure data) and its native conversion, plus id mapping. |
+| `menu/mod.rs` | Menu model (pure data), row styling and its native conversion, plus id mapping. |
+| `menu/html.rs` | Menu model to the transparent surface's HTML: panels, rows, page script. |
 | `menu/action.rs` | Action pipeline. |
+| `webview.rs` | `webview=true` document requests, menu popup windows, `tao`/`wry` plumbing, placement arithmetic. |
 | `hotkey.rs` | Global `shortcut=` chord parsing, registration and lookup. |
 | `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
 | `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
@@ -311,6 +317,34 @@ Signatures avoid needless work in both modes: `App::app_menu_signature` covers t
 
 `Last updated` shows a fixed wall-clock time (`HH:MM:SS` in the user's timezone) taken from `last_run.finished_ms` rather than a relative age. An age would change on every tick and force periodic menu replacement; a stamp stays true without one. The configuration window shows relative ages live in the plugin `Status` tab. No menu currently carries time-relative content, so nothing on a timer closes a menu.
 
+### Rich menus: the webview renderer
+
+A menu that carries formatting the native widgets cannot draw (`color`, `sfcolor*`, `font`, `size`, `md`, `ansi`, `badge`, `tooltip`, a styled span) is rendered as HTML and shown in a borderless `wry` popup instead, when `menu_renderer = "auto"` (the default), the build has the `webview` feature, and the platform can place a window: macOS and Windows, or a Linux session with `DISPLAY` set and `WAYLAND_DISPLAY` unset (an X11 session or an XWayland-hosted client). `menu_renderer = "native"`, a Wayland session and a build without the feature keep the native menu, and that decision is re-evaluated on every presentation, not at startup.
+
+`menu::MenuModel` carries the styling alongside the widget fields in `EntryStyle`: the line's spans, `color`, `font`, `size`, `badge`, `tooltip`, `sfcolor`, one colour per inline symbol, and the `key=` text. `MenuModel::needs_webview` is true when any row or submenu is rich. Native widgets continue to use text, icon, enabled, checked and accelerator only, so a native menu is byte-for-byte what it was; the styling simply reaches no widget there.
+
+`menu::html` turns the model into a self-contained document: theme colours from `Theme`, one `.row` per entry with a check column, the icon as an inline PNG, the text as spans, then the badge and the shortcut; separators become `.sep`. `color`/`sfcolor` values of the form `light,dark` pick one by theme. An inline symbol is drawn as a CSS mask over its colour, so `sfcolorN` applies to symbol *N*. Popup size is `(widest label × 7.2 + 72).clamp(200, 560)` by `(8 + Σ row heights).min(0.7 × monitor height)`, where a row is 28 pixels high, a separator 9, and the 8 is the padding above and below. There is no height floor: the window is exactly as tall as its rows, so no empty band is left at the bottom. Content past the cap scrolls. A long label ellipsises instead of widening the window.
+
+A rich menu is **one monitor-sized surface**, not a window per menu level. The window covers the monitor that holds the anchor, is borderless, always on top and takes focus; the page paints only its panels, so the rest of the screen shows whatever the window puts behind them. How that is done is `menu_backdrop`:
+
+- `auto` (default) — transparent where the platform composites one (macOS `NSWindow` `opaque = false`, a DWM-composited layered window on Windows), and a **screenshot** on Linux, where GTK could not be made to hand alpha to the window here.
+- `transparent` — always the transparent window, for a Linux session whose compositor is known to work.
+- `screenshot` — always grab the monitor when the menu opens and paint that behind the panels. The backdrop then no longer moves while the menu is open, which is the price of needing no compositor. The grab is in-process on every platform: GDK reads the X11 screen, `xcap` covers macOS (CoreGraphics, which needs the Screen Recording permission) and Windows (GDI). When the grab fails the page paints a neutral surface, so the panels are never left on black.
+
+The capture is downscaled to 640 pixels wide before it is embedded, because it travels into the page as a data URI, and it is re-taken every time the menu is presented so the backdrop reflects the screen as it is then.
+
+The document holds the whole tree. A submenu is a `.panel` nested inside its parent row (`data-panel="panel3"`, `hidden` until opened), so a chain is one subtree: the pointer moving from a row into its submenu never leaves the menu, and no cross-window enter/leave exists to lose. The page script does the interaction: hovering a `.row.sub` for 150 ms or clicking it positions that panel from the row's own `getBoundingClientRect` (to the row's right, flipped to its left when it would leave the viewport, clamped inside it), closes any panel opened at that level, and marks the row `.open`; hovering a row that opens nothing closes the panels of that level. The root panel is placed once from the anchor the app writes into the document (`data-anchor="tray"`/`"click"` plus its position), centred under the icon and flipped above it when there is no room below.
+
+Because the panels are content-sized by CSS there is no window sizing, no resize race, and no empty band under a short menu. A click outside every panel asks the app to close the menu and is consumed, as a menu grab does; Escape and an item click close it too, and an item click runs its action first.
+
+The page talks to the app through its navigation policy: it sets `location.href` to `trayscripter://message/<percent-encoded JSON>`, the handler decodes it with `webview::message_from_url`, feeds it to `webview::parse_ipc` and cancels the navigation, so nothing leaves the process. Only two messages exist — `{"activate":"<id>"}` (run the action, then close) and `{"close":true}` (a backdrop click or Escape) — because everything about submenus happens inside the page. The page's own document load is the only navigation allowed; every later one is refused. `wry`'s script-message bridge (`window.ipc.postMessage`) and `WebViewBuilder::with_html` were both tried first: on WebKitGTK 4.1 here the bridge never reaches the host and `with_html` renders an empty page, so the popup loads a percent-encoded `data:` URL and speaks through navigation instead (recorded in `PROBLEMS.md`). The menu itself is dismissed by a backdrop click, by Escape, by running an item, or by losing focus to another application; the pointer leaving it does not close it, as with a native menu. Open submenus are part of the same document, so they are drawn, positioned and highlighted without the app's involvement.
+
+On macOS a borderless window of an accessory app may not become key, so Escape may not reach the page there; the backdrop click, an item click and the focus loss remain. That is recorded in `PROBLEMS.md` rather than worked around with a global event tap. Mapping or re-placing one of our own windows briefly takes the focus away from the menu, and a focus-follows-mouse setup moves it to whichever window the pointer is over, so a focus loss is ignored — and the focus taken back — while it is within 400 ms of placing a window, or when the window that took the focus is one of the menu's own. Any other focus loss dismisses the menu: `tao` exposes no cursor query, so the rule asks who took the focus rather than where the pointer is. The renderer trades native arrow-key navigation for rich text: rows are not focusable and there is no keyboard traversal. An open popup is updated in place — `document.getElementById('menu').innerHTML` — so a stream frame or a theme change does not dismiss it; a new popup is only created when none is open. Placement is `webview::place`: a `Tray` anchor centres on the reported icon rect and prefers the side away from the monitor's nearest edge; a `Click` anchor puts the top-left at the click. Everything is clamped inside the monitor.
+
+On macOS and Windows the popup replaces `TrayIcon::show_menu` for rich menus and the native menu stays attached but is never shown by the platform, because the app presents menus itself. On a Linux X11 session the StatusNotifier host would show its own menu first, so a rich plugin's tray icon is created with no menu at all (`tray::create`'s `attach_menu` false, re-applied on every rebuild) and both clicks reach the app; a rich plugin whose popup could not be created is logged once, falls back to the native menu and is not retried until the next reload. On Wayland the host keeps the native menu.
+
+When the `webview` feature is off, both renderers fall back: documents open in the system browser and rich menus stay native, each reported once per plugin.
+
 Deferring a replacement until an open menu closes is not possible with `tray-icon`/`muda`: neither exposes an open/closed notification on any platform, and replacing an installed menu dismisses it. Lazy updates remove the need to know: the installed menu is only ever replaced from the click handler that is about to present it.
 
 The `Variables` submenu shows one disabled `NAME = value` row per declared variable (vars-file value, else default), an error row when the vars file cannot be parsed, and an `Edit variables file` row that creates the file when absent and opens it with the OS opener. All user-derived text is `&`-escaped.
@@ -323,12 +357,14 @@ Click routing: a header click runs the header line's actions; an item click runs
 
 Actions run in order:
 
-1. `href` when non-empty and not `"."`: opened detached with `open` (macOS), `xdg-open` (Linux) or `rundll32 url.dll,FileProtocolHandler` (Windows). With `webview=true` and no `bash`/`stdin` action the URL opens in the system browser and `webview=true opens the external browser (no embedded webview)` is logged once per plugin.
+1. `href` when non-empty and not `"."`. With `webview=true` and an `http`/`https`/`data`/`file` URL the pipeline yields `Action::WebView` instead, and the app opens an embedded window (see below); `bash`, `stdin` and `refresh` are planned independently, so a line can run a command and open a window. Any other URL is opened detached with `open` (macOS), `xdg-open` (Linux) or `rundll32 url.dll,FileProtocolHandler` (Windows).
 2. `bash`/`shell` with `args()`: spawned with the plugin directory or bundle as working directory and the plugin environment, in its own process group on Unix, then awaited on a worker thread up to `timeout_secs`; stdout/stderr are capped and logged. The app tracks action PIDs and kills them on Quit.
 3. `stdin=<text>`: writes `text` plus a trailing newline to the stdin of the plugin's running streamable child and flushes; a one-shot plugin has no stream and logs `stdin action ignored: plugin is not streaming`.
 4. `refresh=true`: after steps 1–3, waiting 500 ms if an external step ran, a `Manual` refresh is triggered.
 
 When `terminal=true`, step 2 writes an action script into `dirs::cache_dir()/trayscripter/terminal/` and renders `config.terminal` with the quoted `{script}` and `{cwd}` paths. The script changes directory, exports the plugin environment and variables, and replaces itself with the command. The rendered template runs through `/bin/sh -c` on Unix and `cmd /C` on Windows, detached with null stdio; the terminal owns the process, so it is not tracked or killed on quit. A template without `{script}` is rejected. On any failure the action logs `action {command}: cannot open terminal: {error}; running headless` and continues headless. Scripts stay in the cache for inspection.
+
+A `webview=true` document is a resizable `tao` window titled `{plugin name} — trayscripter`, holding a `wry` webview: WKWebView on macOS, WebView2 on Windows, WebKitGTK 4.1 inside the window's GTK vbox on Linux. `webvieww`/`webviewh` set the logical size (default 500×400) and `zoom` scales the page with SwiftBar's `transform: scale(…)` plus a compensating width, re-applied whenever the page finishes loading; values outside `0.1..=5.0` clamp into it and an unparsable one means 1. Documents navigate freely, unlike the popup. `persistentWebView=true` keeps an open window for the same plugin and URL, raises it instead of reloading; otherwise a new request replaces the previous window. Closing the window drops it, `webview_devtools = true` opens the engine's developer tools, and a creation failure — WebView2 missing, WebKitGTK unavailable — logs once per plugin and opens the URL in the system browser instead.
 
 A header line with an action sets `show_menu_on_left_click(false)` and `show_menu_on_right_click(true)`; the left click runs the actions and the right click opens the menu. Without an action both clicks open the menu.
 
@@ -338,29 +374,17 @@ With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click 
 
 None of these is scheduled. The set, priority and order are decided by the user after M1. Mechanisms marked open must not be assumed.
 
-### Rich formatting in the dropdown
-
-`color`, `sfcolor*`, `font`, `size`, `md`, `tooltip` and `badge` are parsed and preserved but native `muda` menus cannot render them on any platform. Rendering requires a non-native dropdown or platform-specific attributed/owner-drawn menus. Mechanism open. Not in M1 because it replaces the native menu stack.
-
-### Rich dropdown / webview
-
-An alternative dropdown that can render rich formatting. Constraints: WebKitGTK 4.1 on Linux, WebView2 on Windows, WKWebView on macOS. A tray-anchored popup cannot be positioned with standard Wayland protocols; candidates are XWayland positioning, wlr-layer-shell where supported, or a compositor-placed window. Mechanism open.
-
-### Embedded `webview=true` windows
-
-M1 opens the URL in the system browser. A later implementation opens it in an embedded webview with `webvieww`, `webviewh` and `zoom`. Depends on the webview stack above.
-
 ### URL scheme, ephemeral plugins, notifications API
 
 None in M1. Requires per-OS scheme registration and an ephemeral plugin store.
 
 ### Native-menu badge and ANSI colour
 
-Badge is not rendered in M1; ANSI is stripped and native menus cannot show the original attributed text. Requires platform-specific menu-item rendering.
+Native menus render neither; the webview renderer does. Only a platform-specific attributed or owner-drawn native menu item would change that.
 
 ### Long tail
 
-`fold`, `alternate`, `persistentWebView`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
+`fold`, `alternate`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
 
 ## 14. Configuration and data locations
 
@@ -376,8 +400,13 @@ always_show_app_tray = false
 shell = ""
 windows_bash = ""
 terminal = "open -a Terminal {script}"
+menu_renderer = "auto"
+menu_backdrop = "auto"
+webview_devtools = false
 overrides = []
 ```
+
+`menu_renderer` is `auto` or `native`: `auto` draws a rich menu in the webview popup where the platform allows it, `native` always uses the platform menu. Any other value logs a warning and means `auto`. `menu_backdrop` is `auto`, `screenshot` or `transparent` and chooses what a rich menu puts behind its panels; `auto` means transparent on macOS and Windows and a screenshot on Linux. `webview_devtools` opens the web engine's developer tools in every embedded webview, the menu included.
 
 `always_show_app_tray` defaults to `false` (sentinel only when no plugin tray is visible); `true` keeps the app-level tray visible permanently. `plugin_dirs` defaults to the platform plugin directory: `~/Library/Application Support/trayscripter/Plugins` on macOS, `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows. An override is `{ path = "<glob>", enabled = <bool> }`; the glob is matched against the canonical plugin path and against the path relative to its plugin root.
 
@@ -393,9 +422,9 @@ The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS,
 
 | OS | Tray backend | Menu backend | Execution | Known limitations |
 |---|---|---|---|---|
-| Linux | StatusNotifierItem via `tray-icon` feature `ksni` | `muda` snapshot exported as ksni DBusMenu (no GTK) | login shell | `refreshOnOpen` and accelerators are unsupported; tray popup position depends on the StatusNotifier host |
-| macOS | `NSStatusItem` via `tray-icon` | `muda` (AppKit) | login shell | title and image are native; rich formatting unavailable |
-| Windows | `Shell_NotifyIcon` via `tray-icon` | `muda` (Win32) | shebang, else `windows_bash` | requires a configured `windows_bash` for scripts without a runnable shebang; batch shebang interpreters run through `cmd /C` |
+| Linux | StatusNotifierItem via `tray-icon` feature `ksni` | `muda` snapshot exported as ksni DBusMenu (no GTK); rich menus on one monitor-sized `wry`/WebKitGTK surface with a screenshot backdrop | login shell | `refreshOnOpen` and accelerators are unsupported; native tray popup position depends on the StatusNotifier host; the backdrop is a still image, so nothing behind the menu animates while it is open |
+| macOS | `NSStatusItem` via `tray-icon` | `muda` (AppKit); rich menus on one transparent monitor-sized `wry`/WKWebView surface | login shell | title and image are native; a borderless accessory-app window may not take key focus, so Escape may not reach the page (backdrop click, item click and focus loss still close it) |
+| Windows | `Shell_NotifyIcon` via `tray-icon` | `muda` (Win32); rich menus on one transparent `wry`/WebView2 surface | shebang, else `windows_bash` | requires a configured `windows_bash` for scripts without a runnable shebang; batch shebang interpreters run through `cmd /C`; WebView2 is a runtime component, without it documents open in the browser and rich menus stay native |
 
 No libappindicator or GTK tray dependency is used. Phosphor fonts are bundled on all platforms.
 
@@ -415,7 +444,7 @@ Testing policy: there is no fixed coverage target. Non-trivial behaviour is test
 
 ## 17. Known limitations and deferred features
 
-See the feature-status table in section 3. In summary: rich formatting, rich/webview dropdowns, embedded webview windows, URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported.
+See the feature-status table in section 3. In summary: URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported. Nothing is planned for the rich formatting, the rich dropdown or the embedded windows any more: they are implemented.
 
 ## 18. Decision log
 
@@ -431,6 +460,9 @@ See the feature-status table in section 3. In summary: rich formatting, rich/web
 | 2026-11-04 | Windows plugin data/state use `%LOCALAPPDATA%` | Matches the default plugin folder and plan | user approval (fix pass) |
 | 2026-11-04 | About is an actionable normal menu item; Linux accelerators documented as unsupported | Predefined About and accelerators were inert under the ksni snapshot; user selected actionable About and documentation | user approval (fix pass) |
 | 2026-11-04 | M1 accepted; feature rows moved to `implemented` | User accepted the milestone after implementation, tests, adversarial reviews and a headless Linux tray run | user acceptance |
+| 2026-11-08 | `tooltip=` is a rich trigger: a menu that carries any tooltip is drawn by the popup | A tooltip has no native rendering at all, so the parameter would otherwise reach no surface | user decision |
+| 2026-11-08 | Focus-loss dismissal asks who took the focus, not where the pointer is | `tao` exposes no cursor query; the alternative was three platform cursor calls no test here can exercise | user decision |
+| 2026-11-08 | CI and release follow the `stable` toolchain instead of a pinned version | The pin (`1.90.0`) was older than the crate's own `rust-version` (`1.95`), so the workflows could not build | user decision |
 | 2026-11-05 | Configuration UI is a separate egui process driven by a loopback JSON control server | `eframe` cannot share the `tao` event loop; a separate process needs no webview or HTTP framework | plan approval |
 | 2026-11-05 | Plugin disable is a `.disabled` file-name suffix; `state.json` is migrated once and removed | Keeps disabled plugins visible in the file system and removes a second source of truth | plan approval |
 | 2026-11-05 | One append-only central log file on every platform, written by a small custom `log` backend | `env_logger` cannot write two targets; the custom sink is the only place a later rotation policy touches | plan approval |

@@ -17,6 +17,15 @@ pub struct Config {
     /// Command template used for `terminal=true` actions. Must contain
     /// `{script}`; `{cwd}` is optional.
     pub terminal: String,
+    /// Which renderer presents plugin menus: `auto` uses the webview popup
+    /// where it is available and a menu needs it, `native` always uses the
+    /// platform menu.
+    pub menu_renderer: String,
+    /// How a rich menu shows the desktop behind it: `auto`, `screenshot` or
+    /// `transparent`.
+    pub menu_backdrop: String,
+    /// Open the webview developer tools in embedded webviews.
+    pub webview_devtools: bool,
     /// True when `terminal` came from the platform default rather than the
     /// configuration file.
     #[serde(skip)]
@@ -36,6 +45,9 @@ impl Default for Config {
             shell: String::new(),
             windows_bash: String::new(),
             terminal: crate::platform::default_terminal_command(),
+            menu_renderer: "auto".to_string(),
+            menu_backdrop: "auto".to_string(),
+            webview_devtools: false,
             terminal_defaulted: true,
             overrides: Vec::new(),
         }
@@ -169,6 +181,22 @@ impl Config {
             log::warn!("timeout_secs is too large; using 86400");
             self.timeout_secs = 86_400;
         }
+        self.menu_backdrop = self.menu_backdrop.trim().to_ascii_lowercase();
+        if !valid_menu_backdrop(&self.menu_backdrop) {
+            log::warn!(
+                "menu_backdrop must be auto, screenshot or transparent, got {:?}; using auto",
+                self.menu_backdrop
+            );
+            self.menu_backdrop = "auto".to_string();
+        }
+        self.menu_renderer = self.menu_renderer.trim().to_ascii_lowercase();
+        if !valid_menu_renderer(&self.menu_renderer) {
+            log::warn!(
+                "menu_renderer must be auto or native, got {:?}; using auto",
+                self.menu_renderer
+            );
+            self.menu_renderer = "auto".to_string();
+        }
         for over in &self.overrides {
             if let Err(e) = globset::Glob::new(&over.path) {
                 log::warn!("invalid override glob {}: {e}; ignored", over.path);
@@ -188,6 +216,20 @@ pub fn valid_log_level(level: &str) -> bool {
     matches!(
         level.trim().to_ascii_lowercase().as_str(),
         "trace" | "debug" | "info" | "warn" | "error"
+    )
+}
+
+pub fn valid_menu_backdrop(backdrop: &str) -> bool {
+    matches!(
+        backdrop.trim().to_ascii_lowercase().as_str(),
+        "auto" | "screenshot" | "transparent"
+    )
+}
+
+pub fn valid_menu_renderer(renderer: &str) -> bool {
+    matches!(
+        renderer.trim().to_ascii_lowercase().as_str(),
+        "auto" | "native"
     )
 }
 

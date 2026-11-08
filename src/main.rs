@@ -63,7 +63,11 @@ fn run(args: &cli::Args, config: &config::Config) -> Result<()> {
     effective.set_plugin_dirs(args.plugin_dirs.clone());
     effective.normalize();
     cli::run(args, &effective)?;
-    if args.dump.is_some() || args.render_tray.is_some() {
+    if args.dump.is_some()
+        || args.render_tray.is_some()
+        || args.render_menu.is_some()
+        || args.webview.is_some()
+    {
         return Ok(());
     }
     app::run(

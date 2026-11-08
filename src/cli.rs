@@ -17,7 +17,12 @@ pub struct Args {
     pub log_level: Option<String>,
     pub dump: Option<PathBuf>,
     pub render_tray: Option<PathBuf>,
+    pub render_menu: Option<PathBuf>,
     pub out: Option<PathBuf>,
+    pub webview: Option<String>,
+    pub webvieww: Option<f64>,
+    pub webviewh: Option<f64>,
+    pub zoom: Option<f64>,
     pub ui: bool,
     pub endpoint: Option<PathBuf>,
     pub ui_tab: Option<String>,
@@ -36,7 +41,12 @@ Options:
   --log-level <level>      trace|debug|info|warn|error
   --dump <plugin>          Print parsed plugin output as JSON and exit
   --render-tray <plugin>   Render the first tray icon line to PNG and exit
-  --out <png>              Output path for --render-tray
+  --render-menu <plugin>   Print the webview menu HTML for a plugin and exit
+  --out <path>             Output path for --render-tray or --render-menu
+  --webview <url>          Open one embedded webview window and exit
+  --webvieww <px>          Width of the --webview window (default 500)
+  --webviewh <px>          Height of the --webview window (default 400)
+  --zoom <factor>          Zoom of the --webview window (default 1)
   --ui                     Run the configuration UI window
   --endpoint <path>        Endpoint file written by the running tray app
   --ui-tab <name>          Initial tab: plugins, settings or logs
@@ -51,7 +61,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         log_level: None,
         dump: None,
         render_tray: None,
+        render_menu: None,
         out: None,
+        webview: None,
+        webvieww: None,
+        webviewh: None,
+        zoom: None,
         ui: false,
         endpoint: None,
         ui_tab: None,
@@ -70,7 +85,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
             "--render-tray" => {
                 parsed.render_tray = Some(PathBuf::from(value(&mut args, "--render-tray")?))
             }
+            "--render-menu" => {
+                parsed.render_menu = Some(PathBuf::from(value(&mut args, "--render-menu")?))
+            }
             "--out" => parsed.out = Some(PathBuf::from(value(&mut args, "--out")?)),
+            "--webview" => parsed.webview = Some(value(&mut args, "--webview")?),
+            "--webvieww" => {
+                parsed.webvieww = Some(number(&mut args, "--webvieww")?);
+            }
+            "--webviewh" => {
+                parsed.webviewh = Some(number(&mut args, "--webviewh")?);
+            }
+            "--zoom" => parsed.zoom = Some(number(&mut args, "--zoom")?),
             "--ui" => parsed.ui = true,
             "--endpoint" => parsed.endpoint = Some(PathBuf::from(value(&mut args, "--endpoint")?)),
             "--ui-tab" => parsed.ui_tab = Some(value(&mut args, "--ui-tab")?),
@@ -82,6 +108,34 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     if parsed.render_tray.is_some() && parsed.out.is_none() {
         bail!("--render-tray requires --out <png>");
     }
+    if parsed.webview.is_none()
+        && (parsed.webvieww.is_some() || parsed.webviewh.is_some() || parsed.zoom.is_some())
+    {
+        bail!("--webvieww, --webviewh and --zoom require --webview <url>");
+    }
+    for (flag, value) in [
+        ("--webvieww", parsed.webvieww),
+        ("--webviewh", parsed.webviewh),
+        ("--zoom", parsed.zoom),
+    ] {
+        if let Some(value) = value {
+            if !value.is_finite() || value <= 0.0 {
+                bail!("{flag} must be a positive number, not {value}");
+            }
+        }
+    }
+    let one_shots: Vec<&str> = [
+        ("--dump", parsed.dump.is_some()),
+        ("--render-tray", parsed.render_tray.is_some()),
+        ("--render-menu", parsed.render_menu.is_some()),
+        ("--webview", parsed.webview.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, set)| set.then_some(flag))
+    .collect();
+    if one_shots.len() > 1 {
+        bail!("{} cannot be combined", one_shots.join(" and "));
+    }
     if parsed.endpoint.is_some() && !parsed.ui {
         bail!("--endpoint requires --ui");
     }
@@ -89,8 +143,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         if parsed.endpoint.is_none() {
             bail!("--ui requires --endpoint <path>");
         }
-        if parsed.dump.is_some() || parsed.render_tray.is_some() || parsed.out.is_some() {
-            bail!("--ui cannot be combined with --dump, --render-tray or --out");
+        if parsed.dump.is_some()
+            || parsed.render_tray.is_some()
+            || parsed.render_menu.is_some()
+            || parsed.webview.is_some()
+            || parsed.out.is_some()
+        {
+            bail!("--ui cannot be combined with --dump, --render-tray, --render-menu, --webview or --out");
         }
         if let Some(tab) = &parsed.ui_tab {
             let tab = tab.trim().to_ascii_lowercase();
@@ -109,7 +168,58 @@ fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
 }
 
+fn number(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<f64> {
+    let raw = value(args, flag)?;
+    raw.trim()
+        .parse::<f64>()
+        .map_err(|_| anyhow::anyhow!("{flag} needs a number, not {raw:?}"))
+}
+
 pub fn run(args: &Args, config: &Config) -> Result<()> {
+    if let Some(url) = &args.webview {
+        return crate::webview::run_standalone(
+            url,
+            (
+                args.webvieww.unwrap_or(500.0),
+                args.webviewh.unwrap_or(400.0),
+            ),
+            crate::webview::parse_zoom(&args.zoom.unwrap_or(1.0).to_string()),
+            config.webview_devtools,
+        );
+    }
+    if let Some(path) = &args.render_menu {
+        let plugin = plugin::load_one(path, config)?;
+        let (result, output) = execute(&plugin, config);
+        let output = output.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: no output to render ({})",
+                plugin.name,
+                if result.timed_out {
+                    "timed out".to_string()
+                } else {
+                    format!("status {:?}", result.status)
+                }
+            )
+        })?;
+        let mut state = crate::scheduler::PluginState::new(plugin.clone(), true);
+        state.output = Some(output);
+        let theme = theme::current();
+        let model = crate::menu::model(0, std::slice::from_ref(&state), &[], false, theme, 2.0)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", plugin.name))?;
+        let html = crate::menu::html::document(
+            &plugin,
+            &model.nodes,
+            crate::menu::html::MenuAnchor::Click { x: 8.0, y: 8.0 },
+            theme,
+            2.0,
+        );
+        match &args.out {
+            Some(out) => std::fs::write(out, html)
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", out.display()))?,
+            None => print!("{html}"),
+        }
+        return Ok(());
+    }
     if let Some(path) = &args.dump {
         let plugin = plugin::load_one(path, config)?;
         let (result, output) = execute(&plugin, config);
@@ -176,13 +286,11 @@ fn actions_for(params: &Params) -> Vec<&'static str> {
     for action in crate::menu::action::plan(params) {
         match action {
             crate::menu::action::Action::OpenUrl(_) => actions.push("href"),
+            crate::menu::action::Action::WebView(_) => actions.push("webview"),
             crate::menu::action::Action::RunBash { .. } => actions.push("bash"),
             crate::menu::action::Action::Stdin(_) => actions.push("stdin"),
             crate::menu::action::Action::Refresh => actions.push("refresh"),
         }
-    }
-    if crate::menu::action::webview_fallback(params) {
-        actions.push("webview");
     }
     actions
 }
@@ -208,6 +316,7 @@ fn line_json(line: &MenuLine) -> serde_json::Value {
         .collect();
     json!({
         "title": line.title,
+        "spans": line.spans,
         "params": params,
         "icon": line.icon,
         "icon_filled": line.icon_filled,
@@ -220,6 +329,7 @@ fn item_json(item: &Item) -> serde_json::Value {
     if item.separator {
         return json!({
             "title": "",
+            "spans": [],
             "params": {},
             "separator": true,
             "disabled": false,
@@ -242,6 +352,7 @@ fn item_json(item: &Item) -> serde_json::Value {
         || (!has_action(&item.line.params) && item.children.is_empty());
     json!({
         "title": item.line.title,
+        "spans": item.line.spans,
         "params": params,
         "separator": false,
         "disabled": disabled,
@@ -374,6 +485,62 @@ mod tests {
     #[test]
     fn unknown_flag_is_an_error() {
         assert!(parse(["--nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn webview_flags_are_validated() {
+        assert!(parse(["--webvieww".to_string(), "640".to_string(),]).is_err());
+        assert!(parse([
+            "--webview".to_string(),
+            "https://example.com".to_string(),
+            "--webvieww".to_string(),
+            "640".to_string(),
+            "--webviewh".to_string(),
+            "480".to_string(),
+            "--zoom".to_string(),
+            "1.5".to_string(),
+        ])
+        .is_ok());
+        assert!(parse([
+            "--webview".to_string(),
+            "https://example.com".to_string(),
+            "--zoom".to_string(),
+            "-1".to_string(),
+        ])
+        .is_err());
+        assert!(parse([
+            "--webview".to_string(),
+            "https://example.com".to_string(),
+            "--zoom".to_string(),
+            "wide".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn one_shot_commands_are_exclusive() {
+        assert!(parse([
+            "--dump".to_string(),
+            "/p".to_string(),
+            "--render-menu".to_string(),
+            "/p".to_string(),
+        ])
+        .is_err());
+        assert!(parse([
+            "--render-menu".to_string(),
+            "/p".to_string(),
+            "--out".to_string(),
+            "/tmp/menu.html".to_string(),
+        ])
+        .is_ok());
+        assert!(parse([
+            "--render-menu".to_string(),
+            "/p".to_string(),
+            "--ui".to_string(),
+            "--endpoint".to_string(),
+            "/tmp/x".to_string(),
+        ])
+        .is_err());
     }
 
     #[test]

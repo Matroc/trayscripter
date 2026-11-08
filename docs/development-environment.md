@@ -34,15 +34,22 @@
 | `xorg-server-xvfb` | `21.1.14-1` | `pacman -S --noconfirm xorg-server-xvfb` | X11 display for the global-hotkey verification; `global-hotkey` registers hotkeys through X11 on Linux | yes (`pacman`) |
 | `xdotool` | `3.20211022.1-2` | `pacman -S --noconfirm xdotool` | Injects the `shortcut=` chord and window clicks/typing into the Xvfb display | yes (`pacman`) |
 | `libxkbcommon-x11` | `1.6.0-1` | `pacman -S --noconfirm libxkbcommon-x11` | X11 keyboard support for `winit`; without it the configuration window panics with `Library libxkbcommon-x11.so could not be loaded` | yes (`pacman`) |
-| `scrot` | `1.7-1` | `pacman -S --noconfirm scrot` | Screenshots of the configuration window under Xvfb | yes (`pacman`) |
+| `scrot` | `1.7-1` | `pacman -S --noconfirm scrot` | Screenshots of the configuration window and the webview popup under Xvfb | yes (`pacman`) |
+| `webkit2gtk-4.1` | `2.42.5-1` | `pacman -S --noconfirm webkit2gtk-4.1` | WebKitGTK 4.1 headers and runtime required by `wry`'s `build_gtk`; also pulls `libsoup3`. A Linux build fails without it | yes (`pacman`) |
 
 ## Notes
 
 - The default `rustup` toolchain in this VM is still `1.90.0`, which cannot build `eframe` 0.37. Every command in this document therefore pins the toolchain with `cargo +1.99.1` / `rustc +1.99.1`.
 - `libglvnd` provides `libGL.so.1` and `libEGL.so.1` but no `libGL.pc`, so `pkg-config --exists libGL` fails while linking succeeds.
 - There is no Vulkan driver in this VM. The configuration window is `egui` through `eframe` on `winit`; the GTK 3 dependency comes from `tao` and `rfd`, not from the window itself. Both `eframe` and `tao` log renderer noise, and the window still opens and renders under `sway` with `WLR_RENDERER=pixman`.
-- No WebKitGTK or other dependency used only by planned features is installed.
+- WebKitGTK 4.1 is required by the default `webview` feature, not only by planned work: `pkg-config --modversion webkit2gtk-4.1` must print `2.42.5` or a Linux build stops in `webkit2gtk-sys`'s build script. `cargo build --no-default-features` builds without it.
 - The installed `sway` binary carries `cap_sys_nice`, which the container's bounding set lacks; Linux tray verification runs a capability-free copy from `/tmp`. The packaged executable itself is not modified.
+- The environment exports `LC_ALL=C.UTF-8`, but after a container restart only
+  `C`, `POSIX` and `en_US.utf8` may exist; every `/bin/sh` then prints
+  `warning: setlocale: LC_ALL: cannot change locale (C.UTF-8)` on stderr, which
+  a test asserting exact stderr sees. Run the suites with
+  `LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 cargo +1.99.1 test`, or regenerate the
+  `C.UTF-8` locale.
 - Nix 2.35.4 is installed in this VM. Flake checks are still blocked by repository ownership/evaluation state and are reported as unverified until run from a normal checkout.
 
 ## Headless verification harness
@@ -110,3 +117,54 @@ DISPLAY=:99 scrot -o /tmp/ver/ui.png
 ```
 
 There is no window manager under a bare Xvfb, so the window opens at the origin without decorations and the clicks above are absolute screen coordinates taken from a screenshot. Give the window input focus with `xdotool windowfocus` before typing; without it key events never reach the text fields. Under Wayland, `swaymsg 'seat - cursor set <x> <y>'` reports success but delivers nothing when the seat has no pointer (`WLR_LIBINPUT_NO_DEVICES=1`), so the window is exercised under Xvfb instead.
+
+## Webview verification harness
+
+The embedded window and the rich menu popup are checked on two sessions, because they behave differently: a Wayland session keeps native menus and can still open document windows, while an X11 session is the one that draws the popup itself.
+
+Wayland (the block above already provides sway, waybar and a tray app). A document window is a normal `xdg_toplevel`, so `swaymsg` and `grim` see it:
+
+```sh
+./target/debug/trayscripter --webview 'data:text/html,<body style="background:%23c00"><h1>hi</h1></body>' &
+sleep 3
+swaymsg -t get_tree | grep -c 'trayscripter webview'   # expect 1
+grim /tmp/ver/webview.png                              # inspect: a red page, not a blank bar
+swaymsg '[title="trayscripter webview"] kill'          # the process exits 0
+```
+
+X11. The popup is drawn by the app, so no StatusNotifier host is involved; `Xvfb`, `xdotool` and `scrot` drive and prove it. `menu_renderer = "auto"` is the default:
+
+```sh
+printf 'log_level = "debug"\nmenu_renderer = "auto"\n' > /tmp/ver/config3/trayscripter.toml
+Xvfb :99 -screen 0 1280x720x24 > /tmp/ver/xvfb.log 2>&1 &
+DISPLAY=:99 XDG_DATA_HOME=/tmp/ver/data3 XDG_CONFIG_HOME=/tmp/ver/config3 \
+  XDG_CACHE_HOME=/tmp/ver/cache3 ./target/debug/trayscripter --config /tmp/ver/config3/trayscripter.toml \
+  --plugin-dir /tmp/ver/plugins > /tmp/ver/app-popup.log 2>&1 &
+sleep 3
+# `popup_menu` opens the popup on request; use the control protocol snippet above with
+# {"type":"popup_menu","plugin":"<id>"} and expect {"type":"ok"}.
+DISPLAY=:99 scrot -o /tmp/ver/popup.png
+DISPLAY=:99 xdotool key Escape                       # the popup closes
+```
+
+Escape, a click on a row and focus loss all close the popup; the HTML renderer trades native arrow-key navigation for rich text. The header line is not a row, and `#menu` pads 4 px, so with `Anchor::Click((0, 0))` the first body row spans y 4–32 and the second y 32–60; a click at `(60, 46)` hits the second row.
+
+A rich menu is one transparent, monitor-sized window on macOS and Windows; on
+Linux the renderer stays off (see `PROBLEMS.md`), so an X11 harness can only
+inspect the generated document, not the rendered surface:
+
+```sh
+./target/debug/trayscripter --render-menu /tmp/ver/plugins/nested.1m.sh | grep -o 'data-panel="[^"]*"'
+```
+
+The document carries one `.panel` per submenu, each nested inside its row and
+`hidden` until the page opens it, and the page script positions panels from the
+row's own rect, so the app never computes menu geometry. Verify the generated
+document, the nesting and the dismissal script that way; verify the rendered
+surface on macOS or Windows, where the window is transparent natively.
+
+```sh
+mkdir -p /tmp/ver/plugins
+printf '#!/bin/sh\nprintf "# H\n---\nOne\nGroup\n-- Child A | bash=/bin/touch param1=/tmp/ver/child terminal=false\n-- Deep\n---- Deepest\n"\n' > /tmp/ver/plugins/c.1m.sh
+chmod +x /tmp/ver/plugins/c.1m.sh
+```

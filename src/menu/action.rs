@@ -8,9 +8,11 @@ use crate::config::Config;
 use crate::model::Params;
 use crate::plugin::Plugin;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     OpenUrl(String),
+    /// `webview=true`: show the URL in an embedded window.
+    WebView(crate::webview::DocumentRequest),
     RunBash {
         command: String,
         args: Vec<String>,
@@ -24,7 +26,9 @@ pub enum Action {
 /// The action pipeline for a line, in execution order.
 pub fn plan(params: &Params) -> Vec<Action> {
     let mut actions = Vec::new();
-    if let Some(href) = params.get("href").map(str::trim) {
+    if let Some(request) = crate::webview::DocumentRequest::from_params(params) {
+        actions.push(Action::WebView(request));
+    } else if let Some(href) = params.get("href").map(str::trim) {
         if !href.is_empty() && href != "." {
             actions.push(Action::OpenUrl(href.to_string()));
         }
@@ -48,22 +52,6 @@ pub fn plan(params: &Params) -> Vec<Action> {
         actions.push(Action::Refresh);
     }
     actions
-}
-
-pub fn webview_fallback(params: &Params) -> bool {
-    let has_bash = params
-        .get("bash")
-        .or_else(|| params.get("shell"))
-        .is_some_and(|value| !value.trim().is_empty());
-    let has_stdin = params
-        .get("stdin")
-        .is_some_and(|value| !value.trim().is_empty());
-    params.bool("webview", false)
-        && !has_bash
-        && !has_stdin
-        && params
-            .get("href")
-            .is_some_and(|href| !href.trim().is_empty() && href.trim() != ".")
 }
 
 #[derive(Default)]
@@ -100,6 +88,8 @@ pub(crate) struct ActionContext<'a> {
     pub registry: &'a ActionRegistry,
     /// stdin of the plugin's running stream, empty for one-shot plugins.
     pub stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
+    /// Where an embedded webview request goes; `None` outside the tray app.
+    pub webview: Option<crate::webview::Sink>,
 }
 
 /// Execute actions synchronously. Intended to run on a worker thread.
@@ -111,6 +101,24 @@ pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut
                 ran_external = true;
                 if let Err(e) = crate::platform::open_url(url) {
                     log::warn!("cannot open {url}: {e}");
+                }
+            }
+            Action::WebView(request) => {
+                ran_external = true;
+                match &context.webview {
+                    Some(sink) => sink(request.clone()),
+                    None => {
+                        crate::logging::plugin_log(
+                            &context.plugin.id,
+                            log::Level::Warn,
+                            format_args!(
+                                "webview support is not compiled in; opening in the browser"
+                            ),
+                        );
+                        if let Err(e) = crate::platform::open_url(&request.url) {
+                            log::warn!("cannot open {}: {e}", request.url);
+                        }
+                    }
                 }
             }
             Action::RunBash {
@@ -339,6 +347,7 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
 }
 
 /// Execute actions on a background thread and trigger a refresh through the callback.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     actions: Vec<Action>,
     plugin: Plugin,
@@ -347,6 +356,7 @@ pub fn spawn(
     refresh: Arc<dyn Fn() + Send + Sync>,
     registry: Arc<ActionRegistry>,
     stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
+    webview: Option<crate::webview::Sink>,
 ) {
     std::thread::spawn(move || {
         let context = ActionContext {
@@ -355,6 +365,7 @@ pub fn spawn(
             theme,
             registry: &registry,
             stream,
+            webview,
         };
         let mut callback = || refresh();
         execute(&actions, &context, &mut callback);
@@ -393,6 +404,24 @@ mod tests {
         let actions = plan(&params);
         assert!(!actions.iter().any(|a| matches!(a, Action::OpenUrl(_))));
 
+        // `webview=true` replaces the browser action and leaves the rest of the
+        // pipeline in place.
+        params.insert("href", "https://example.com");
+        params.insert("webview", "true");
+        params.insert("webvieww", "640");
+        params.insert("bash", "/bin/true");
+        let actions = plan(&params);
+        assert_eq!(
+            actions.first(),
+            Some(&Action::WebView(crate::webview::DocumentRequest {
+                url: "https://example.com".into(),
+                width: 640.0,
+                height: 400.0,
+                zoom: 1.0,
+            }))
+        );
+        assert!(matches!(actions.get(1), Some(Action::RunBash { .. })));
+
         params.insert("stdin", "   ");
         assert!(!plan(&params).iter().any(|a| matches!(a, Action::Stdin(_))));
     }
@@ -422,6 +451,7 @@ mod tests {
             theme: crate::theme::Theme::Light,
             registry: &registry,
             stream: Some(Arc::clone(&slot)),
+            webview: None,
         };
         let mut refreshed = false;
         execute(&[Action::Stdin("ping".into())], &context, &mut || {
@@ -463,6 +493,7 @@ mod tests {
             theme: crate::theme::Theme::Light,
             registry: &registry,
             stream: None,
+            webview: None,
         };
         let started = Instant::now();
         run_bash(
@@ -473,15 +504,5 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(registry.pids.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn webview_fallback_only_without_bash() {
-        let mut params = Params::new();
-        params.insert("href", "https://example.com");
-        params.insert("webview", "true");
-        assert!(webview_fallback(&params));
-        params.insert("bash", "/bin/true");
-        assert!(!webview_fallback(&params));
     }
 }

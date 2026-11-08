@@ -69,6 +69,51 @@ pub struct InlineSymbol {
     pub filled: bool,
 }
 
+/// One run of the styled text a line carries.
+///
+/// `MenuLine.title` and `MenuLine.inline` are derived from these spans, so the
+/// native menu text and a webview rendering of the same line cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Span {
+    Text {
+        text: String,
+        /// `#rrggbb` from an ANSI colour or a `color`-style parameter.
+        color: Option<String>,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        /// Markdown code span.
+        code: bool,
+    },
+    Symbol {
+        name: String,
+        filled: bool,
+    },
+}
+
+impl Span {
+    /// An unstyled text run.
+    pub fn text(text: impl Into<String>) -> Self {
+        Span::Text {
+            text: text.into(),
+            color: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            code: false,
+        }
+    }
+
+    /// Number of characters this span contributes to the flattened text.
+    pub fn chars(&self) -> usize {
+        match self {
+            Span::Text { text, .. } => text.chars().count(),
+            Span::Symbol { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuLine {
     pub title: String,
@@ -76,6 +121,9 @@ pub struct MenuLine {
     pub icon: Option<String>,
     pub icon_filled: bool,
     pub inline: Vec<InlineSymbol>,
+    /// Styled text after the leading icon: `title` and `inline` are derived
+    /// from it.
+    pub spans: Vec<Span>,
 }
 
 impl MenuLine {
@@ -86,6 +134,7 @@ impl MenuLine {
             icon: None,
             icon_filled: false,
             inline: Vec::new(),
+            spans: Vec::new(),
         }
     }
 

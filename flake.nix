@@ -21,6 +21,8 @@
           ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.wrapGAppsHook3;
         buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.gtk3
+          pkgs.webkitgtk_4_1
+          pkgs.libsoup_3
           pkgs.libxkbcommon
           pkgs.libx11
           pkgs.libGL

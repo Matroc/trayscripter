@@ -173,3 +173,19 @@ fn render_tray_writes_an_rgba_png() {
     assert!(image.pixels().any(|p| p[3] > 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn markdown_emphasis_is_dumped_as_spans() {
+    let dir = common::temp_dir("dump-spans");
+    let path = dir.join("md.1m.sh");
+    common::write(
+        &path,
+        "#!/bin/sh\nprintf '**Bold** plain | md=true\\n---\\nRow | color=red\\n'\n",
+    );
+    let json = dump_path(&path);
+    assert_eq!(json["header"][0]["spans"][0]["kind"], "text");
+    assert_eq!(json["header"][0]["spans"][0]["text"], "Bold");
+    assert_eq!(json["header"][0]["spans"][0]["bold"], true);
+    assert_eq!(json["header"][0]["spans"][1]["bold"], false);
+    assert_eq!(json["menu"][0]["spans"][0]["text"], "Row");
+}
