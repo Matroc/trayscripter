@@ -247,7 +247,7 @@ pub fn symbol_image_filled(name: &str, filled: bool, px: f32, theme: Theme) -> O
     )
 }
 
-/// Rasterise a symbol as a white mask: the webview renderer colours it with CSS,
+/// Rasterise a symbol as a white mask: the rich renderer colours it with CSS,
 /// so the image itself must not carry a theme colour.
 pub fn symbol_image_white(name: &str, filled: bool, px: f32) -> Option<RgbaImage> {
     let resolved = resolve(name)?;

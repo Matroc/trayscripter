@@ -18,7 +18,7 @@
 - `docs/` contains deeper developer/operations material.
 - `AGENTS.md` (this file) defines how AI agents work in and around the project.
 - `PROBLEMS.md` contains only known problems for the current milestone. It is empty at milestone completion.
-- Reviews are a process step, not a repository artifact. Do not create a `reviews/` directory or milestone review reports.
+- Reviews are a process step, not a repository artifact. Do not create a `reviews/` directory or milestone review reports, and do not keep a legacy one as history: a review report found in the tree is removed, because its findings belong in `PROBLEMS.md` while open and in `ARCHITECTURE.md` once they become constraints.
 
 ## Milestones
 

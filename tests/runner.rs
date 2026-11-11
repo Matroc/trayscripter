@@ -51,7 +51,16 @@ fn captures_stderr_and_nonzero_status() {
         RefreshReason::Manual,
     );
     assert_eq!(result.status, Some(3));
-    assert_eq!(result.stderr.trim(), "boom");
+    // The plugin runs through the login shell, and a host without the caller's
+    // locale makes that shell print its own warning first: what this test
+    // measures is that the plugin's stderr reaches the result, not the shell's
+    // opinion of the environment.
+    assert!(
+        result.stderr.lines().any(|line| line.trim() == "boom"),
+        "{:?}",
+        result.stderr
+    );
+    assert!(result.stdout.is_empty(), "{:?}", result.stdout);
 }
 
 #[test]
@@ -113,6 +122,32 @@ fn background_descendant_holding_stdout_does_not_block() {
     );
     assert_eq!(result.stdout.trim(), "ok");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// A descendant that keeps *writing* is the case a per-message timeout misses:
+/// every chunk restarts the wait, so the run never ends. The 500 ms budget is
+/// for the whole join, so the run finishes and the reader is detached.
+#[test]
+fn a_descendant_that_keeps_writing_does_not_hold_the_run() {
+    let root = common::temp_dir("runner-trickle");
+    common::write(
+        &root.join("trickle.sh"),
+        "#!/bin/sh\n(sh -c 'while :; do echo .; sleep 0.1; done' &) ; echo ok\n",
+    );
+    let started = Instant::now();
+    let result = run(
+        &common::load(&root, "trickle.sh"),
+        &common::config_for(&root),
+        RefreshReason::Manual,
+    );
+    // The descendant writes into the same pipe, so its dots arrive too; what
+    // matters is that the run ends and the plugin's own output is complete.
+    assert!(result.stdout.starts_with("ok"), "{:?}", result.stdout);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the run took {:?}; a writing descendant must not hold it",
+        started.elapsed()
+    );
 }
 
 #[test]

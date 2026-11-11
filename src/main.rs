@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use trayscripter::{app, cli, config, logging, ui};
+use trayscripter::{app, cli, config, logging};
 
 fn main() {
     let args = match cli::parse(std::env::args().skip(1)) {
@@ -20,10 +20,39 @@ fn main() {
         println!("trayscripter {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if args.ui {
+    if args.settings_window {
         logging::init("info");
-        let endpoint = args.endpoint.clone().unwrap_or_default();
-        if let Err(e) = ui::run(&endpoint, args.ui_tab.as_deref()) {
+        if let Err(e) = trayscripter::webview::run_settings_window() {
+            log::error!("{e:#}");
+            eprintln!("trayscripter: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(spec) = &args.menu_window {
+        logging::init("info");
+        let spec: trayscripter::control::MenuWindowSpec = match std::fs::read(spec)
+            .map_err(|e| anyhow::anyhow!("cannot read the menu spec: {e}"))
+            .and_then(|body| {
+                serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("invalid spec: {e}"))
+            }) {
+            Ok(spec) => spec,
+            Err(e) => {
+                eprintln!("trayscripter: {e:#}");
+                std::process::exit(1);
+            }
+        };
+        // The same level the tray logs at, so both halves of one menu are in
+        // the same place with the same detail. The logger is already installed
+        // by the read above, so only the level can change.
+        if !logging::set_level(&spec.log_level) {
+            log::warn!(
+                "menu spec asks for log level {:?}, which is not one; keeping info",
+                spec.log_level
+            );
+        }
+        if let Err(e) = trayscripter::webview::run_menu_window(&spec) {
             log::error!("{e:#}");
             eprintln!("trayscripter: {e:#}");
             std::process::exit(1);
@@ -63,9 +92,46 @@ fn run(args: &cli::Args, config: &config::Config) -> Result<()> {
     effective.set_plugin_dirs(args.plugin_dirs.clone());
     effective.normalize();
     cli::run(args, &effective)?;
+    if let Some(action) = &args.trigger {
+        // A compositor's key binding runs this: the chords a Wayland session
+        // cannot grant natively live in the compositor's own configuration.
+        let endpoint = trayscripter::control::read_endpoint()
+            .map_err(|e| anyhow::anyhow!("no running instance: {e}"))?;
+        return match trayscripter::control::send(
+            &endpoint,
+            &trayscripter::control::ControlRequest::Trigger {
+                action: action.clone(),
+            },
+        ) {
+            Ok(trayscripter::control::ControlResponse::Ok) => Ok(()),
+            Ok(trayscripter::control::ControlResponse::Error { message }) => {
+                anyhow::bail!("{message}")
+            }
+            Ok(other) => anyhow::bail!("unexpected answer: {other:?}"),
+            Err(e) => Err(anyhow::anyhow!("cannot reach the running tray: {e}")),
+        };
+    }
+    if args.open_settings {
+        // The menu is what usually reaches the configuration; a session where it
+        // cannot open still needs a way in.
+        let endpoint = trayscripter::control::read_endpoint()
+            .map_err(|e| anyhow::anyhow!("no running instance: {e}"))?;
+        return match trayscripter::control::send(
+            &endpoint,
+            &trayscripter::control::ControlRequest::OpenSettings,
+        ) {
+            Ok(trayscripter::control::ControlResponse::Ok) => Ok(()),
+            Ok(trayscripter::control::ControlResponse::Error { message }) => {
+                anyhow::bail!("{message}")
+            }
+            Ok(other) => anyhow::bail!("unexpected reply: {other:?}"),
+            Err(e) => anyhow::bail!("{e}"),
+        };
+    }
     if args.dump.is_some()
         || args.render_tray.is_some()
         || args.render_menu.is_some()
+        || args.render_settings
         || args.webview.is_some()
     {
         return Ok(());

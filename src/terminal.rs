@@ -241,6 +241,10 @@ pub fn launch(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::hide_console(&mut process);
+    // A terminal window needs the session's display, which a tray started
+    // outside the graphical session's environment cannot pass on by itself.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    process.envs(crate::platform::display_env());
     let mut child = process
         .spawn()
         .map_err(|e| format!("cannot start the terminal: {e}"))?;

@@ -23,9 +23,17 @@ pub struct Args {
     pub webvieww: Option<f64>,
     pub webviewh: Option<f64>,
     pub zoom: Option<f64>,
-    pub ui: bool,
-    pub endpoint: Option<PathBuf>,
-    pub ui_tab: Option<String>,
+    pub render_settings: bool,
+    /// Ask the running instance to open its configuration window.
+    pub open_settings: bool,
+    /// Run a menu action of the running tray and exit: an action id, or
+    /// `<plugin>:<row title>`. This is what a compositor's key binding runs.
+    pub trigger: Option<String>,
+    /// Run the configuration window in its own process (internal: the tray
+    /// starts it, and it asks for its page URL over the control protocol).
+    pub settings_window: bool,
+    /// A menu process: the spec file the tray wrote.
+    pub menu_window: Option<std::path::PathBuf>,
     pub version: bool,
     pub help: bool,
 }
@@ -41,15 +49,18 @@ Options:
   --log-level <level>      trace|debug|info|warn|error
   --dump <plugin>          Print parsed plugin output as JSON and exit
   --render-tray <plugin>   Render the first tray icon line to PNG and exit
-  --render-menu <plugin>   Print the webview menu HTML for a plugin and exit
-  --out <path>             Output path for --render-tray or --render-menu
+  --render-menu <plugin>   Print the rich menu HTML for a plugin and exit
+  --out <path>             Output path for --render-tray, --render-menu or
+                           --render-settings
   --webview <url>          Open one embedded webview window and exit
   --webvieww <px>          Width of the --webview window (default 500)
   --webviewh <px>          Height of the --webview window (default 400)
   --zoom <factor>          Zoom of the --webview window (default 1)
-  --ui                     Run the configuration UI window
-  --endpoint <path>        Endpoint file written by the running tray app
-  --ui-tab <name>          Initial tab: plugins, settings or logs
+  --render-settings        Print the configuration page HTML and exit
+  --open-settings          Open the configuration window of the running tray
+  --trigger <action>       Run a menu action of the running tray and exit:
+                           an action id, or <plugin>:<row title>. Point a
+                           compositor's key binding at this.
   --version                Print version
   --help                   Print this help
 ";
@@ -67,9 +78,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         webvieww: None,
         webviewh: None,
         zoom: None,
-        ui: false,
-        endpoint: None,
-        ui_tab: None,
+        render_settings: false,
+        open_settings: false,
+        trigger: None,
+        settings_window: false,
+        menu_window: None,
         version: false,
         help: false,
     };
@@ -97,9 +110,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 parsed.webviewh = Some(number(&mut args, "--webviewh")?);
             }
             "--zoom" => parsed.zoom = Some(number(&mut args, "--zoom")?),
-            "--ui" => parsed.ui = true,
-            "--endpoint" => parsed.endpoint = Some(PathBuf::from(value(&mut args, "--endpoint")?)),
-            "--ui-tab" => parsed.ui_tab = Some(value(&mut args, "--ui-tab")?),
+            "--render-settings" => parsed.render_settings = true,
+            "--open-settings" => parsed.open_settings = true,
+            "--trigger" => parsed.trigger = Some(value(&mut args, "--trigger")?),
+            "--settings-window" => parsed.settings_window = true,
+            "--menu-window" => {
+                parsed.menu_window =
+                    Some(std::path::PathBuf::from(value(&mut args, "--menu-window")?))
+            }
             "--version" => parsed.version = true,
             "--help" | "-h" => parsed.help = true,
             other => bail!("unknown argument: {other}"),
@@ -136,29 +154,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     if one_shots.len() > 1 {
         bail!("{} cannot be combined", one_shots.join(" and "));
     }
-    if parsed.endpoint.is_some() && !parsed.ui {
-        bail!("--endpoint requires --ui");
-    }
-    if parsed.ui {
-        if parsed.endpoint.is_none() {
-            bail!("--ui requires --endpoint <path>");
-        }
-        if parsed.dump.is_some()
+    if (parsed.open_settings || parsed.trigger.is_some())
+        && (parsed.dump.is_some()
             || parsed.render_tray.is_some()
             || parsed.render_menu.is_some()
             || parsed.webview.is_some()
-            || parsed.out.is_some()
-        {
-            bail!("--ui cannot be combined with --dump, --render-tray, --render-menu, --webview or --out");
-        }
-        if let Some(tab) = &parsed.ui_tab {
-            let tab = tab.trim().to_ascii_lowercase();
-            if !matches!(tab.as_str(), "plugins" | "settings" | "logs") {
-                bail!("--ui-tab must be plugins, settings or logs, not {tab:?}");
-            }
-        }
-    } else if parsed.ui_tab.is_some() {
-        bail!("--ui-tab requires --ui");
+            || parsed.render_settings)
+    {
+        bail!(
+            "--open-settings and --trigger talk to the running tray and cannot be combined with an output command"
+        );
+    }
+    if parsed.render_settings
+        && (parsed.dump.is_some()
+            || parsed.render_tray.is_some()
+            || parsed.render_menu.is_some()
+            || parsed.webview.is_some())
+    {
+        bail!("--render-settings cannot be combined with --dump, --render-tray, --render-menu or --webview");
     }
     Ok(parsed)
 }
@@ -176,6 +189,15 @@ fn number(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<f64> {
 }
 
 pub fn run(args: &Args, config: &Config) -> Result<()> {
+    if args.render_settings {
+        let page = crate::settings::page();
+        match &args.out {
+            Some(out) => std::fs::write(out, page)
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", out.display()))?,
+            None => print!("{page}"),
+        }
+        return Ok(());
+    }
     if let Some(url) = &args.webview {
         return crate::webview::run_standalone(
             url,
@@ -212,6 +234,11 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             crate::menu::html::MenuAnchor::Click { x: 8.0, y: 8.0 },
             theme,
             2.0,
+            config.menu_scale,
+            // The inspection command writes a document, not a surface.
+            false,
+            crate::webview::system_font_px(),
+            false,
         );
         match &args.out {
             Some(out) => std::fs::write(out, html)
@@ -536,35 +563,24 @@ mod tests {
         assert!(parse([
             "--render-menu".to_string(),
             "/p".to_string(),
-            "--ui".to_string(),
-            "--endpoint".to_string(),
-            "/tmp/x".to_string(),
+            "--render-settings".to_string(),
         ])
         .is_err());
+        assert!(parse(["--render-settings".to_string()]).is_ok());
+        assert!(parse([
+            "--render-settings".to_string(),
+            "--out".to_string(),
+            "/tmp/settings.html".to_string(),
+        ])
+        .is_ok());
     }
 
     #[test]
-    fn ui_flags_require_each_other() {
-        let error = parse(["--ui".to_string()]).unwrap_err().to_string();
-        assert!(error.contains("--endpoint"), "{error}");
-        let error = parse(["--endpoint".to_string(), "/tmp/x".to_string()])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--ui"), "{error}");
-        let args = parse([
-            "--ui".to_string(),
-            "--endpoint".to_string(),
-            "/tmp/x".to_string(),
-        ])
-        .unwrap();
-        assert!(args.ui);
-        assert_eq!(args.endpoint, Some(PathBuf::from("/tmp/x")));
+    fn render_settings_is_exclusive() {
         assert!(parse([
-            "--ui".to_string(),
-            "--endpoint".to_string(),
-            "/tmp/x".to_string(),
+            "--render-settings".to_string(),
             "--dump".to_string(),
-            "/p".to_string()
+            "/p".to_string(),
         ])
         .is_err());
     }

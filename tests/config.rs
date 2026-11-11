@@ -97,12 +97,37 @@ fn menu_renderer_is_normalised_and_validated() {
     common::write_raw(&path, "menu_renderer = \"NATIVE\"\n");
     assert_eq!(Config::load(Some(&path)).unwrap().menu_renderer, "native");
 
+    let dir = common::temp_dir("config-renderer-rich");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_renderer = \" RICH \"\n");
+    assert_eq!(Config::load(Some(&path)).unwrap().menu_renderer, "rich");
+
     let dir = common::temp_dir("config-renderer-bogus");
     let path = dir.join("config.toml");
     common::write_raw(&path, "menu_renderer = \"bogus\"\n");
     assert_eq!(Config::load(Some(&path)).unwrap().menu_renderer, "auto");
     assert!(config::valid_menu_renderer("AUTO"));
+    assert!(config::valid_menu_renderer("rich"));
     assert!(!config::valid_menu_renderer("webview"));
+}
+
+#[test]
+fn menu_surface_is_normalised_and_validated() {
+    let dir = common::temp_dir("config-surface");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_surface = \" Layer-Shell \"\n");
+    assert_eq!(
+        Config::load(Some(&path)).unwrap().menu_surface,
+        "layer-shell"
+    );
+
+    let dir = common::temp_dir("config-surface-bogus");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_surface = \"wayland\"\n");
+    assert_eq!(Config::load(Some(&path)).unwrap().menu_surface, "auto");
+    assert!(config::valid_menu_surface("FULLSCREEN"));
+    assert!(config::valid_menu_surface("x11"));
+    assert!(!config::valid_menu_surface("popup"));
 }
 
 #[test]

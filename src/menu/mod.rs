@@ -78,7 +78,7 @@ pub struct MenuModel {
     pub nodes: Vec<MenuNode>,
     pub actions: HashMap<String, ClickAction>,
     /// `shortcut=` values of this menu, mapped to the item they trigger.
-    pub shortcuts: BTreeMap<String, String>,
+    pub shortcuts: BTreeMap<String, crate::hotkey::Shortcut>,
 }
 
 #[derive(Clone)]
@@ -90,20 +90,68 @@ pub enum MenuNode {
 
 impl MenuModel {
     /// True when any row or submenu needs the webview renderer.
-    pub fn needs_webview(&self) -> bool {
-        nodes_need_webview(&self.nodes)
+    pub fn needs_rich(&self) -> bool {
+        nodes_need_rich(&self.nodes)
     }
 }
 
-fn nodes_need_webview(nodes: &[MenuNode]) -> bool {
+fn nodes_need_rich(nodes: &[MenuNode]) -> bool {
     nodes.iter().any(|node| match node {
         MenuNode::Entry(entry) => entry.style.rich,
-        MenuNode::Submenu(submenu) => submenu.style.rich || nodes_need_webview(&submenu.children),
+        MenuNode::Submenu(submenu) => submenu.style.rich || nodes_need_rich(&submenu.children),
         MenuNode::Separator => false,
     })
 }
 
-/// Styling a row carries for the webview renderer. Native menus ignore it.
+/// Which renderer draws a menu, and why.
+///
+/// `setting` is the configured `menu_renderer`, `unavailable` carries the
+/// session's reason for lacking the rich renderer (if it does), `rich_failed`
+/// and `native_failed` whether that renderer has already failed for this
+/// plugin, and `needs_rich` whether the menu carries styling only the rich
+/// renderer draws.
+///
+/// Each renderer is tried once: a failure moves to the other one, and a
+/// failure of both ends the attempts instead of bouncing between them.
+pub fn renderer_choice(
+    setting: &str,
+    unavailable: Option<&'static str>,
+    rich_failed: bool,
+    native_failed: bool,
+    needs_rich: bool,
+) -> (bool, &'static str) {
+    if rich_failed && native_failed {
+        return (false, "neither renderer worked here before");
+    }
+    if rich_failed {
+        return (false, "the rich menu failed here before, so native is used");
+    }
+    // A renderer that failed here outranks the setting: a menu that opens with
+    // the other renderer beats a menu that cannot open at all, and the reason
+    // says which happened.
+    if native_failed {
+        return (
+            true,
+            "the native menu failed here before, so the rich one is used",
+        );
+    }
+    if setting == "native" {
+        return (false, "the Menu renderer is set to native");
+    }
+    if let Some(reason) = unavailable {
+        return (false, reason);
+    }
+    if setting == "rich" {
+        return (true, "the Menu renderer is set to rich");
+    }
+    if needs_rich {
+        (true, "the menu uses styling only the rich renderer draws")
+    } else {
+        (false, "the menu is plain text, so native is enough")
+    }
+}
+
+/// Styling a row carries for the rich renderer. Native menus ignore it.
 #[derive(Debug, Clone, Default)]
 pub struct EntryStyle {
     pub spans: Vec<crate::model::Span>,
@@ -121,7 +169,7 @@ pub struct EntryStyle {
     /// The line's leading symbol, when it has one and no `image=` overrides it:
     /// the webview draws it as a mask so `sfcolor` can tint it.
     pub symbol: Option<(String, bool)>,
-    /// True when any rich parameter is present; drives `needs_webview`.
+    /// True when any rich parameter is present; drives `needs_rich`.
     pub rich: bool,
 }
 
@@ -219,13 +267,13 @@ fn trayscripter_items(
             );
             entries.push(MenuNode::Entry(MenuEntry::action(
                 disable_id,
-                escape_text(&format!("Disable {}", state.plugin.name), false),
+                format!("Disable {}", state.plugin.name),
             )));
         }
 
         plugin_items.push(MenuNode::Submenu(MenuSubmenu {
             id: None,
-            text: escape_text(&state.plugin.name, false),
+            text: state.plugin.name.clone(),
             enabled: true,
             icon: None,
             style: EntryStyle::default(),
@@ -246,7 +294,7 @@ fn trayscripter_items(
             );
             plugin_items.push(MenuNode::Entry(MenuEntry::action(
                 id,
-                escape_text(&format!("Enable {}", plugin.name), false),
+                format!("Enable {}", plugin.name),
             )));
         }
     }
@@ -311,6 +359,7 @@ pub fn model(
         .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
     let mut builder = Builder {
         plugin_index,
+        plugin_name: state.plugin.name.clone(),
         theme,
         actions: HashMap::new(),
         shortcuts: BTreeMap::new(),
@@ -329,7 +378,11 @@ pub fn model(
             }
             let id = format!("{}:h{}", builder.prefix, index);
             let entry = (index > 0).then(|| builder.entry(line, &id));
-            builder.shortcut(&line.params, id.clone());
+            builder.shortcut(
+                &line.params,
+                id.clone(),
+                plugin_label(&state.plugin.name, &line.title),
+            );
             builder.actions.insert(
                 id,
                 ClickAction::Header {
@@ -364,9 +417,8 @@ pub fn model(
         let variables = crate::plugin::effective_variables(&state.plugin);
         let mut children: Vec<MenuNode> = Vec::new();
         if let Err(e) = crate::metadata::read_vars(&state.plugin.vars_path()) {
-            children.push(MenuNode::Entry(MenuEntry::label(escape_text(
-                &format!("Vars file error: {e}"),
-                false,
+            children.push(MenuNode::Entry(MenuEntry::label(format!(
+                "Vars file error: {e}"
             ))));
         }
         for variable in &state.plugin.metadata.variables {
@@ -374,9 +426,9 @@ pub fn model(
                 .get(&variable.name)
                 .cloned()
                 .unwrap_or_else(|| variable.default.clone());
-            children.push(MenuNode::Entry(MenuEntry::label(escape_text(
-                &format!("{} = {}", variable.name, value),
-                false,
+            children.push(MenuNode::Entry(MenuEntry::label(format!(
+                "{} = {}",
+                variable.name, value
             ))));
         }
         let edit_id = format!("{}:edit-vars", builder.prefix);
@@ -405,7 +457,7 @@ pub fn model(
         if text.chars().count() > 120 {
             text = text.chars().take(120).collect::<String>() + "\u{2026}";
         }
-        nodes.push(MenuNode::Entry(MenuEntry::label(escape_text(&text, false))));
+        nodes.push(MenuNode::Entry(MenuEntry::label(text.clone())));
         if !error.detail.trim().is_empty() {
             let detail: String = error.detail.lines().take(3).collect::<Vec<_>>().join(" ");
             let detail = if detail.chars().count() > 200 {
@@ -413,9 +465,7 @@ pub fn model(
             } else {
                 detail
             };
-            nodes.push(MenuNode::Entry(MenuEntry::label(escape_text(
-                &detail, false,
-            ))));
+            nodes.push(MenuNode::Entry(MenuEntry::label(detail)));
         }
     }
 
@@ -435,7 +485,7 @@ pub fn model(
         );
         nodes.push(MenuNode::Entry(MenuEntry::action(
             id,
-            escape_text(&format!("About {title}"), false),
+            format!("About {title}"),
         )));
     }
 
@@ -449,7 +499,7 @@ pub fn model(
         );
         nodes.push(MenuNode::Entry(MenuEntry::action(
             id,
-            escape_text(&format!("Disable {}", state.plugin.name), false),
+            format!("Disable {}", state.plugin.name),
         )));
     }
 
@@ -475,6 +525,17 @@ pub fn model(
         actions: builder.actions,
         shortcuts: builder.shortcuts,
     })
+}
+
+/// What a shortcut's description says in the portal's binding dialog: the
+/// plugin it belongs to and the row that carries it.
+fn plugin_label(plugin_name: &str, title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() {
+        plugin_name.to_string()
+    } else {
+        format!("{plugin_name}: {title}")
+    }
 }
 
 /// Create the native widgets for a model. Must run on the main thread.
@@ -573,12 +634,15 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
                 Some(image) => Some(native_icon(image)?),
                 None => None,
             };
+            // `muda` reads `&&` as a literal `&`; the model holds the text as
+            // the plugin wrote it.
+            let text = muda_text(&entry.text, icon.is_some());
             let Some(id) = &entry.id else {
                 if icon.is_some() {
                     return Err("an icon entry needs an id".to_string());
                 }
                 return Ok(Box::new(MenuItem::new(
-                    &entry.text,
+                    &text,
                     entry.enabled,
                     entry.accelerator,
                 )));
@@ -586,7 +650,7 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
             if let Some(icon) = icon {
                 return Ok(Box::new(IconMenuItem::with_id(
                     id,
-                    &entry.text,
+                    &text,
                     entry.enabled,
                     Some(icon),
                     entry.accelerator,
@@ -595,7 +659,7 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
             if entry.checked {
                 return Ok(Box::new(CheckMenuItem::with_id(
                     id,
-                    &entry.text,
+                    &text,
                     entry.enabled,
                     true,
                     entry.accelerator,
@@ -603,7 +667,7 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
             }
             Ok(Box::new(MenuItem::with_id(
                 id,
-                &entry.text,
+                &text,
                 entry.enabled,
                 entry.accelerator,
             )))
@@ -612,9 +676,10 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
             let children = to_native_nodes(&submenu.children)?;
             let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
                 children.iter().map(|item| item.as_ref()).collect();
+            let text = muda_text(&submenu.text, submenu.icon.is_some());
             let native = match &submenu.id {
-                Some(id) => Submenu::with_id_and_items(id, &submenu.text, submenu.enabled, &refs),
-                None => Submenu::with_items(&submenu.text, submenu.enabled, &refs),
+                Some(id) => Submenu::with_id_and_items(id, &text, submenu.enabled, &refs),
+                None => Submenu::with_items(&text, submenu.enabled, &refs),
             }
             .map_err(|e| format!("submenu: {e}"))?;
             if let Some(image) = &submenu.icon {
@@ -770,9 +835,12 @@ fn format_stamp(moment: time::OffsetDateTime) -> String {
 
 struct Builder {
     plugin_index: usize,
+    /// The plugin's name, for the text a shortcut shows when it asks the
+    /// desktop for a key.
+    plugin_name: String,
     theme: Theme,
     actions: HashMap<String, ClickAction>,
-    shortcuts: BTreeMap<String, String>,
+    shortcuts: BTreeMap<String, crate::hotkey::Shortcut>,
     prefix: String,
     icon_size: u32,
 }
@@ -792,10 +860,7 @@ impl Builder {
         );
         if !item.children.is_empty() {
             let icon = self.icon(&item.line, &item.line.params);
-            let mut text = escape_text(&item.line.title, icon.is_some());
-            if text.is_empty() {
-                text = " ".to_string();
-            }
+            let text = item.line.title.clone();
             let enabled = !item.line.params.bool("disabled", false);
             let mut children: Vec<MenuNode> = Vec::new();
             for (index, child) in item.children.iter().enumerate() {
@@ -815,7 +880,11 @@ impl Builder {
 
         if has_action(&item.line.params) {
             if actionable && !item.line.params.bool("disabled", false) {
-                self.shortcut(&item.line.params, id.clone());
+                self.shortcut(
+                    &item.line.params,
+                    id.clone(),
+                    plugin_label(&self.plugin_name, &item.line.title),
+                );
             }
             self.actions.insert(
                 id.clone(),
@@ -831,15 +900,23 @@ impl Builder {
 
     /// Record the global shortcut a line declares, if any. Chords are stored
     /// canonically, so `CTRL+ALT+T` and `alt+ctrl+t` collide.
-    fn shortcut(&mut self, params: &Params, id: String) {
+    fn shortcut(&mut self, params: &Params, id: String, description: String) {
         let Some(shortcut) = params.get("shortcut").map(crate::hotkey::normalize) else {
             return;
         };
         if shortcut.is_empty() {
             return;
         }
-        if let Some(previous) = self.shortcuts.insert(shortcut.clone(), id.clone()) {
-            log::warn!("duplicate shortcut {shortcut}: {id} replaces {previous}");
+        let entry = crate::hotkey::Shortcut {
+            action: id,
+            description,
+        };
+        let action = entry.action.clone();
+        if let Some(previous) = self.shortcuts.insert(shortcut.clone(), entry) {
+            log::warn!(
+                "duplicate shortcut {shortcut}: {action} replaces {}",
+                previous.action
+            );
         }
     }
 
@@ -848,7 +925,7 @@ impl Builder {
         let icon = self.icon(line, params);
         MenuEntry {
             id: Some(id.to_string()),
-            text: escape_text(&line.title, icon.is_some()),
+            text: line.title.clone(),
             enabled: !params.bool("disabled", false) && has_action(params),
             checked: params.bool("checked", false),
             icon,
@@ -931,7 +1008,14 @@ impl Builder {
     }
 }
 
-pub(crate) fn escape_text(text: &str, has_icon: bool) -> String {
+/// The text as `muda` wants it: `&` doubled, and a space where a row would
+/// otherwise be blank.
+///
+/// Widgets on macOS and Windows interpret `&&` as a literal `&`, so this belongs
+/// at that boundary and nowhere else — `DBusMenu` labels and the rich page take
+/// the text as the plugin wrote it.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn muda_text(text: &str, has_icon: bool) -> String {
     let escaped = text.replace('&', "&&");
     if escaped.is_empty() && !has_icon {
         " ".to_string()
@@ -993,10 +1077,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_renderer_decision_names_its_reason() {
+        // Native is the setting, so nothing else is consulted.
+        assert_eq!(
+            renderer_choice("native", None, false, false, true),
+            (false, "the Menu renderer is set to native")
+        );
+        // Rich is asked for and possible.
+        assert_eq!(
+            renderer_choice("rich", None, false, false, false),
+            (true, "the Menu renderer is set to rich")
+        );
+        // Asking for rich cannot conjure a renderer this session lacks, and the
+        // session's own reason is what the page shows.
+        assert_eq!(
+            renderer_choice("rich", Some("no layer shell"), false, false, true),
+            (false, "no layer shell")
+        );
+        // Auto follows the menu, and a past failure outranks it.
+        assert!(renderer_choice("auto", None, false, false, true).0);
+        assert!(!renderer_choice("auto", None, false, false, false).0);
+        // Each renderer is tried once, in both directions, and then it stops.
+        assert_eq!(
+            renderer_choice("auto", None, true, false, true),
+            (false, "the rich menu failed here before, so native is used")
+        );
+        assert_eq!(
+            renderer_choice("native", None, false, true, false),
+            (
+                true,
+                "the native menu failed here before, so the rich one is used"
+            )
+        );
+        assert_eq!(
+            renderer_choice("auto", None, true, true, true),
+            (false, "neither renderer worked here before")
+        );
+        assert_eq!(
+            renderer_choice("auto", Some("no display"), false, false, true),
+            (false, "no display")
+        );
+    }
+
+    #[test]
     fn escapes_ampersands() {
-        assert_eq!(escape_text("A & B", false), "A && B");
-        assert_eq!(escape_text("", false), " ");
-        assert_eq!(escape_text("", true), "");
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(muda_text("A & B", false), "A && B");
+            assert_eq!(muda_text("", false), " ");
+            assert_eq!(muda_text("", true), "");
+        }
     }
 
     #[test]

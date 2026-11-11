@@ -45,8 +45,9 @@ dependencies that are linked into the shipped binary.
 
 | Crate | Licence |
 |---|---|
-| `ksni`, `tray-icon`, `tao`, `muda`, `eframe`, `egui`, `winit`, `wgpu`, `rfd`, `getrandom`, `dark-light`, `anyhow`, `log`, `dirs`, `globset`, `base64`, `fontdb`, `fontdue`, `time`, `serde`, `serde_json`, `toml`, `anstyle-parse` | MIT or Apache-2.0 (per crate metadata); `ksni` is Unlicense |
+| `ksni`, `tray-icon`, `tao`, `muda`, `getrandom`, `dark-light`, `anyhow`, `log`, `dirs`, `globset`, `base64`, `fontdb`, `fontdue`, `time`, `serde`, `serde_json`, `toml`, `anstyle-parse`, `global-hotkey`, `libc` | MIT or Apache-2.0 (per crate metadata); `ksni` is Unlicense |
 | `image` | MIT or Apache-2.0 |
+| `zbus`, `tokio`, `rfd` | MIT |
 | `emojis` | `(MIT OR Apache-2.0) AND Unicode-3.0`; the Unicode data terms are available from the crate distribution |
 
 | `wry` | MIT or Apache-2.0 (per crate metadata) |

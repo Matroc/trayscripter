@@ -177,7 +177,6 @@ impl<const MENU_ON_LEFT: bool> Notify<MENU_ON_LEFT> {
 /// What the tray module needs from a running item.
 pub trait Handle: Send {
     fn update_view(&self, f: Box<dyn FnOnce(&mut View) + Send>);
-    fn is_closed(&self) -> bool;
     /// Unregister the item. Dropping a `ksni` handle alone leaves the item on
     /// the bus, so a replaced or removed tray would stay visible.
     fn shutdown(&self);
@@ -249,10 +248,6 @@ impl<const MENU_ON_LEFT: bool> Handle for Item<MENU_ON_LEFT> {
                 f(&mut view);
             }
         }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.handle.is_closed()
     }
 
     fn shutdown(&self) {

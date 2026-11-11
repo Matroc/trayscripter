@@ -110,7 +110,10 @@ pub struct MenuItemSpec {
 /// The tray icon of one plugin or of the app.
 pub struct Tray {
     inner: Inner,
-    pub visible: bool,
+    /// What the icon is doing, kept in step by [`Tray::set_visible`]: the
+    /// sentinel decision reads it, and a flag that only the creator wrote would
+    /// describe the moment of creation forever.
+    visible: std::cell::Cell<bool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -120,6 +123,10 @@ struct Inner {
     /// does; the item declares itself accordingly and is replaced on a change.
     host_menu: std::cell::Cell<bool>,
     item: std::cell::RefCell<Box<dyn sni::Handle>>,
+    /// The last view pushed to the item. A respawn starts from it instead of
+    /// from an empty view: a host that registers an item with no pixmap may
+    /// never draw that item, even once the icon arrives.
+    view: std::cell::RefCell<sni::View>,
     events: Sink,
     activate: Activate,
 }
@@ -139,10 +146,11 @@ impl Inner {
             item: std::cell::RefCell::new(spawn_item(
                 id,
                 host_menu,
-                view,
+                view.clone(),
                 Arc::clone(events),
                 Arc::clone(activate),
             )?),
+            view: std::cell::RefCell::new(view),
             events: Arc::clone(events),
             activate: Arc::clone(activate),
         })
@@ -155,12 +163,13 @@ impl Inner {
             return;
         }
         self.host_menu.set(host_menu);
-        // The respawned item starts empty and is filled by the update that
-        // follows the next model install.
+        // The respawned item starts from what the old one showed: registering an
+        // item with no pixmap is the case that leaves it undrawn for good.
+        let view = self.view.borrow().clone();
         match spawn_item(
             &self.id,
             host_menu,
-            sni::View::default(),
+            view,
             Arc::clone(&self.events),
             Arc::clone(&self.activate),
         ) {
@@ -172,7 +181,12 @@ impl Inner {
         }
     }
 
-    fn update(&self, f: impl FnOnce(&mut sni::View) + Send + 'static) {
+    /// Apply a change to the view: to this copy first, then to the live item,
+    /// so a respawn can start from what the item was showing.
+    fn update(&self, f: impl Fn(&mut sni::View) + Send + Sync + 'static) {
+        if let Ok(mut view) = self.view.try_borrow_mut() {
+            f(&mut view);
+        }
         self.item.borrow().update_view(Box::new(f));
     }
 }
@@ -217,7 +231,12 @@ impl Tray {
         }
     }
 
+    pub fn visible(&self) -> bool {
+        self.visible.get()
+    }
+
     pub fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
         #[cfg(target_os = "linux")]
         {
             self.inner.update(move |view| view.set_visible(visible));
@@ -232,7 +251,8 @@ impl Tray {
         #[cfg(target_os = "linux")]
         {
             let text = text.to_string();
-            self.inner.update(move |view| view.set_tooltip(text));
+            self.inner
+                .update(move |view| view.set_tooltip(text.clone()));
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -266,7 +286,8 @@ impl Tray {
             // so a change of owner replaces the item.
             self.inner.ensure_owner(menu.is_some());
             let entries = menu.map(|built| built.menu).unwrap_or_default();
-            self.inner.update(move |view| view.set_menu(entries));
+            self.inner
+                .update(move |view| view.set_menu(entries.clone()));
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -314,9 +335,10 @@ pub(crate) fn create(
                 return None;
             }
         };
+        // The first update corrects this from the plugin's actual content.
         Some(Tray {
             inner,
-            visible: true,
+            visible: std::cell::Cell::new(true),
         })
     }
 
@@ -382,7 +404,7 @@ pub(crate) fn create(
             Ok(icon) => {
                 let tray = Tray {
                     inner: Inner { icon },
-                    visible,
+                    visible: std::cell::Cell::new(visible),
                 };
                 if !visible {
                     tray.set_visible(false);
@@ -457,7 +479,7 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32) {
             return;
         }
         let icons = sni::icons(&images);
-        tray.inner.update(move |view| view.set_icons(icons));
+        tray.inner.update(move |view| view.set_icons(icons.clone()));
         tray.set_tooltip(&tooltip(state));
         tray_set_visible(tray, true);
     }
@@ -529,7 +551,7 @@ pub(crate) fn create_app(
         };
         Some(Tray {
             inner,
-            visible: true,
+            visible: std::cell::Cell::new(true),
         })
     }
 
@@ -564,7 +586,7 @@ pub(crate) fn create_app(
         match builder.build() {
             Ok(icon) => Some(Tray {
                 inner: Inner { icon },
-                visible: true,
+                visible: std::cell::Cell::new(true),
             }),
             Err(e) => {
                 log::error!("cannot create application tray icon: {e}");

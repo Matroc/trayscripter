@@ -208,14 +208,22 @@ fn run_stream(
     if let Ok(mut slot) = stdin.lock() {
         slot.take();
     }
-    // stderr written just before the exit may still be in flight.
+    // stderr written just before the exit may still be in flight. A drain that
+    // ends on its deadline, rather than at end-of-file, means something still
+    // holds the pipe: that is a descendant to kill, exactly like the stdout
+    // case below.
+    let mut stderr_finished = true;
     if let Some(stderr) = &stderr {
+        stderr_finished = false;
         let deadline = Instant::now() + DRAIN;
         loop {
             match stderr.recv_timeout(POLL) {
                 Ok(event) => push_stderr(event, &mut stderr_bytes),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stderr_finished = true;
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 break;
@@ -236,9 +244,10 @@ fn run_stream(
             }
         }
     }
-    if !reader_finished {
-        // A descendant kept the pipe open: nothing else can reach it once the
-        // child slot is cleared.
+    if !reader_finished || !stderr_finished {
+        // A descendant kept a pipe open: nothing else can reach it once the
+        // child slot is cleared. Both streams count — a helper that redirects
+        // stdout but inherits stderr holds its reader thread just the same.
         crate::logging::plugin_log(
             &plugin_id,
             log::Level::Warn,

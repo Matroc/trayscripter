@@ -29,14 +29,14 @@ emojis = "=0.9.1"
 globset = "=0.4.21"
 dirs = "=7.0.0"
 dark-light = "=3.0.0"
-log = "=0.4.35"
+log = { version = "=0.4.35", features = ["std"] }
 anyhow = "=1.0.100"
 time = { version = "=0.3.44", features = ["formatting", "local-offset"] }
-eframe = "=0.37.0"
-rfd = { version = "=0.17.2", default-features = false, features = ["gtk3", "common-controls-v6"] }
 getrandom = "=0.4.3"
 global-hotkey = "=0.9.0"
 wry = { version = "=0.57.1", default-features = false, features = ["os-webview"], optional = true }
+# Native file and directory pickers for the configuration page, which cannot
+# reach the filesystem itself.
 
 # A screen grab for the menu backdrop on the platforms whose capture API is
 # reachable through a maintained crate. Linux reads the screen through GDK, so
@@ -46,12 +46,26 @@ xcap = "=0.9.8"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false }
+rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+# Linux asks the XDG desktop portal for a chooser, which is the desktop's own
+# dialog and needs no GSettings schema; elsewhere the platform API is used
+# directly. GTK's `FileChooserDialog` is deliberately not linked: it aborts the
+# process when the file chooser settings schema is missing.
+#
+# `zbus` is already in the tree through `ksni`, which brings the tokio backend
+# with it (features are unified), so the screenshot grab is an async call run on
+# a small runtime of its own rather than the blocking API — that one expects a
+# tokio runtime in the calling thread, which the tray does not have.
 [target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+futures-util = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time"] }
 ksni = { version = "=0.3.7", features = ["blocking"] }
+rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 gtk = { version = "=0.18.2", optional = true }
 
 [profile.release]

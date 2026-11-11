@@ -53,16 +53,6 @@ pub fn warn_if_not_private(path: &Path) {
 /// these paths are predictable, and a same-user process could point one at a
 /// file it wants truncated.
 pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    write_private_inner(path, contents, false)
-}
-
-/// Like `write_private`, but fails with `AlreadyExists` when the path exists.
-/// Used for single-instance registrations.
-pub fn create_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    write_private_inner(path, contents, true)
-}
-
-fn write_private_inner(path: &Path, contents: &[u8], exclusive: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
@@ -73,11 +63,7 @@ fn write_private_inner(path: &Path, contents: &[u8], exclusive: bool) -> std::io
         }
     }
     let mut options = fs::OpenOptions::new();
-    options
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .create_new(exclusive);
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

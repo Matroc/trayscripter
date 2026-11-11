@@ -162,3 +162,29 @@ fn a_nested_root_is_listed_once_with_its_own_ignore() {
         .collect();
     assert_eq!(names, ["blocked", "kept"]);
 }
+
+/// Regression: a FIFO named like a plugin must be skipped, not opened.
+///
+/// `open` on a FIFO blocks until a writer appears, and discovery runs on the UI
+/// thread, so one such file used to freeze the tray at startup with no log line.
+/// The metadata guard is the same one vars files already had.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_a_plugin_directory_is_skipped() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = common::temp_dir("discovery-fifo");
+    common::write(&dir.join("real.1m.sh"), "#!/bin/sh\necho ok\n");
+    let fifo = dir.join("fifo.1m.sh");
+    let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+
+    let config = common::config_for(&dir);
+    let plugins = trayscripter::plugin::discover(&config);
+    assert_eq!(plugins.len(), 1, "the FIFO must not become a plugin");
+    assert!(plugins[0].entry.ends_with("real.1m.sh"));
+    let _ = std::fs::remove_file(&fifo);
+}

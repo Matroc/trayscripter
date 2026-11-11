@@ -687,6 +687,21 @@ fn markdown_spans(span: Span) -> Vec<Span> {
     let mut italic = false;
     let mut in_code = false;
     let mut index = 0;
+    // Four identical calls with four consecutive booleans; a swapped pair would
+    // compile, so the call is written once.
+    macro_rules! flush {
+        () => {
+            flush_text(
+                &mut spans,
+                &mut buffer,
+                &color,
+                bold || base_bold,
+                italic || base_italic,
+                base_underline,
+                in_code,
+            )
+        };
+    }
     while index < chars.len() {
         let c = chars[index];
         if in_code {
@@ -699,15 +714,7 @@ fn markdown_spans(span: Span) -> Vec<Span> {
             continue;
         }
         if c == '`' {
-            flush_text(
-                &mut spans,
-                &mut buffer,
-                &color,
-                bold || base_bold,
-                italic || base_italic,
-                base_underline,
-                in_code,
-            );
+            flush!();
             in_code = !in_code && chars[index + 1..].contains(&'`');
             index += 1;
             continue;
@@ -715,29 +722,13 @@ fn markdown_spans(span: Span) -> Vec<Span> {
         if c == '*' {
             if chars.get(index + 1) == Some(&'*') {
                 let opening = chars[index + 2..].windows(2).any(|pair| pair == ['*', '*']);
-                flush_text(
-                    &mut spans,
-                    &mut buffer,
-                    &color,
-                    bold || base_bold,
-                    italic || base_italic,
-                    base_underline,
-                    in_code,
-                );
+                flush!();
                 bold = opening && !bold;
                 index += 2;
                 continue;
             }
             let opening = chars[index + 1..].contains(&'*');
-            flush_text(
-                &mut spans,
-                &mut buffer,
-                &color,
-                bold || base_bold,
-                italic || base_italic,
-                base_underline,
-                in_code,
-            );
+            flush!();
             italic = opening && !italic;
             index += 1;
             continue;
@@ -745,15 +736,7 @@ fn markdown_spans(span: Span) -> Vec<Span> {
         buffer.push(c);
         index += 1;
     }
-    flush_text(
-        &mut spans,
-        &mut buffer,
-        &color,
-        bold || base_bold,
-        italic || base_italic,
-        base_underline,
-        in_code,
-    );
+    flush!();
     spans
 }
 

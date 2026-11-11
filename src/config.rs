@@ -11,6 +11,12 @@ pub struct Config {
     pub auto_chmod: bool,
     pub log_level: String,
     pub tray_scale: f32,
+    /// Scale of the rich menu popups, so a HiDPI session can make the rich
+    /// menu match the tray icons.
+    pub menu_scale: f32,
+    /// Scale of the configuration page itself. A preference, kept here so all
+    /// scales are edited and saved together.
+    pub settings_scale: f32,
     pub always_show_app_tray: bool,
     pub shell: String,
     pub windows_bash: String,
@@ -24,6 +30,10 @@ pub struct Config {
     /// How a rich menu shows the desktop behind it: `auto`, `screenshot` or
     /// `transparent`.
     pub menu_backdrop: String,
+    /// The surface a rich menu is drawn on: `auto` prefers the compositor's
+    /// layer shell, then a fullscreen window, then X11; the named values force
+    /// one of those.
+    pub menu_surface: String,
     /// Open the webview developer tools in embedded webviews.
     pub webview_devtools: bool,
     /// True when `terminal` came from the platform default rather than the
@@ -41,12 +51,15 @@ impl Default for Config {
             auto_chmod: true,
             log_level: "info".to_string(),
             tray_scale: 1.0,
+            menu_scale: 1.0,
+            settings_scale: 1.0,
             always_show_app_tray: false,
             shell: String::new(),
             windows_bash: String::new(),
             terminal: crate::platform::default_terminal_command(),
             menu_renderer: "auto".to_string(),
             menu_backdrop: "auto".to_string(),
+            menu_surface: "auto".to_string(),
             webview_devtools: false,
             terminal_defaulted: true,
             overrides: Vec::new(),
@@ -163,6 +176,20 @@ impl Config {
         if self.plugin_dirs.is_empty() {
             self.plugin_dirs = vec![crate::platform::default_plugin_dir()];
         }
+        if !self.settings_scale.is_finite() || self.settings_scale <= 0.0 {
+            log::warn!(
+                "settings_scale must be positive, got {}; using 1.0",
+                self.settings_scale
+            );
+            self.settings_scale = 1.0;
+        }
+        if !self.menu_scale.is_finite() || self.menu_scale <= 0.0 {
+            log::warn!(
+                "menu_scale must be positive, got {}; using 1.0",
+                self.menu_scale
+            );
+            self.menu_scale = 1.0;
+        }
         if !self.tray_scale.is_finite() || self.tray_scale <= 0.0 {
             log::warn!(
                 "tray_scale must be positive, got {}; using 1.0",
@@ -189,10 +216,27 @@ impl Config {
             );
             self.menu_backdrop = "auto".to_string();
         }
+        self.menu_surface = self.menu_surface.trim().to_ascii_lowercase();
+        if !valid_menu_surface(&self.menu_surface) {
+            log::warn!(
+                "menu_surface must be auto, layer-shell, fullscreen or x11, got {:?}; using auto",
+                self.menu_surface
+            );
+            self.menu_surface = "auto".to_string();
+        }
+        // The surfaces a rich menu can be drawn on are Linux concepts: layer
+        // shell, fullscreen and X11 are what a compositor or an X server offer.
+        // Elsewhere the menu is a window of its own and the choice means nothing.
+        if self.menu_surface != "auto" && !cfg!(target_os = "linux") {
+            log::warn!(
+                "menu_surface = {:?} only applies to Linux; ignored on this platform",
+                self.menu_surface
+            );
+        }
         self.menu_renderer = self.menu_renderer.trim().to_ascii_lowercase();
         if !valid_menu_renderer(&self.menu_renderer) {
             log::warn!(
-                "menu_renderer must be auto or native, got {:?}; using auto",
+                "menu_renderer must be auto, native or rich, got {:?}; using auto",
                 self.menu_renderer
             );
             self.menu_renderer = "auto".to_string();
@@ -226,10 +270,17 @@ pub fn valid_menu_backdrop(backdrop: &str) -> bool {
     )
 }
 
+pub fn valid_menu_surface(surface: &str) -> bool {
+    matches!(
+        surface.trim().to_ascii_lowercase().as_str(),
+        "auto" | "layer-shell" | "fullscreen" | "x11"
+    )
+}
+
 pub fn valid_menu_renderer(renderer: &str) -> bool {
     matches!(
         renderer.trim().to_ascii_lowercase().as_str(),
-        "auto" | "native"
+        "auto" | "native" | "rich"
     )
 }
 

@@ -2,7 +2,7 @@
 
 A native system-tray application that runs SwiftBar, xbar and BitBar plugins unchanged on Linux, macOS and Windows. One tray icon per plugin, a native dropdown menu, timers from the plugin filename, metadata and variables, and the usual action pipeline.
 
-Native menus, native per-plugin tray icons, an app-level sentinel tray, a native configuration window, terminal launching, cron schedules, streamable plugins, an editable variables form, global hotkeys, rich formatting, rich dropdowns and embedded `webview=true` windows are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. Linux uses a muda snapshot exported as a StatusNotifier DBusMenu, where `refreshOnOpen` and `key=` accelerators are unavailable; a menu that uses rich formatting is instead drawn on a rich surface there too. The remaining items in `ARCHITECTURE.md` are planned but unscheduled.
+Native menus, native per-plugin tray icons, an app-level sentinel tray, a configuration window (a web page served over loopback and embedded in a webview), terminal launching, cron schedules, streamable plugins, an editable variables form, global hotkeys, rich formatting, rich dropdowns and embedded `webview=true` windows are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. On Linux the tray icon and its menu are a `StatusNotifierItem` owned directly, published through `ksni`, with the menu exported as a DBusMenu (so `key=` accelerators are not drawn there); a menu that uses rich formatting is drawn on a rich surface instead, on every platform. What `ARCHITECTURE.md` still lists is either planned but unscheduled, deferred, or not supported, and its feature table says which.
 
 ## Install
 
@@ -26,6 +26,8 @@ With Home Manager:
     settings = {
       timeout_secs = 120;
       tray_scale = 1.0;
+      menu_scale = 1.0;
+      settings_scale = 1.0;
     };
   };
 }
@@ -75,7 +77,20 @@ Declared variables (`<swiftbar.var>`) still appear in the plugin's `Variables` s
 
 ### Global hotkeys
 
-`shortcut=` takes the same chord syntax as `key=` (`cmd`/`ctrl`/`alt`/`shift` plus a key, for example `shortcut=CTRL+ALT+T`) and is registered with the OS, performing exactly the same action as clicking the item. It is not shown as a menu accelerator. A chord that cannot be parsed or registered — for example one already taken by another application — is logged once and skipped. On Linux the registration uses X11, so a session without an X11 display, and a Wayland session, logs `global hotkeys unavailable` once at startup and registers nothing. When two menus declare the same chord, the later plugin's item wins, and a chord on a hidden or disabled item is not registered at all.
+`shortcut=` takes the same chord syntax as `key=` (`cmd`/`ctrl`/`alt`/`shift` plus a key, for example `shortcut=CTRL+ALT+T`) and is registered with the OS, performing exactly the same action as clicking the item. It is not shown as a menu accelerator. A chord that cannot be parsed or registered — for example one already taken by another application — is logged once and skipped. When two menus declare the same chord, the later plugin's item wins, and a chord on a hidden or disabled item is not registered at all.
+
+On an X11 session the chord is grabbed directly. A Wayland session cannot grab keys at all — the compositor owns the keyboard and delivers keys only to the focused window, and XWayland is no help: an X11 grab there fires only while an X11 window has focus. So a Wayland session asks the desktop's **global shortcuts portal** instead (`org.freedesktop.portal.GlobalShortcuts`): the chords become a request, the compositor asks once which keys to give the application, and the binding is the person's — they can rebind or revoke it in their own settings, and the shortcut keeps working. GNOME 48+, KDE Plasma and Hyprland provide this; a compositor that does not (sway and the other wlroots ones) has no way to hand out keys, and the log says so.
+
+Where no portal is available, a key binding belongs in the compositor's own configuration and can run the tray directly:
+
+```bash
+# sway: ~/.config/sway/config
+bindsym $mod+Shift+t exec trayscripter --trigger 'hotkeys:Ping'
+# Hyprland: ~/.config/hypr/hyprland.conf
+bind = SUPER SHIFT, T, exec, trayscripter --trigger 'hotkeys:Ping'
+```
+
+`--trigger` takes `<plugin>:<row title>` (the title only has to be a substring, case-insensitively) or a raw action id, and runs that menu item's action in the running tray. The same works for any compositor, and for a key the portal's binding dialog would not accept.
 
 ### Rich formatting and embedded webviews
 
@@ -99,6 +114,7 @@ windows_bash = ""
 terminal = "x-terminal-emulator -e {script}"
 menu_renderer = "auto"
 menu_backdrop = "auto"
+menu_surface = "auto"
 webview_devtools = false
 overrides = [
   { path = "**/disabled.*", enabled = false },
@@ -107,9 +123,15 @@ overrides = [
 
 `always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
 
-`menu_renderer` is `auto` (the default) or `native`. With `auto`, a menu that carries formatting the platform menus cannot draw (`color`, `sfcolor*`, `font`, `size`, `md`, `ansi`, `badge`, `tooltip`, a styled span) is drawn on a rich surface instead, and submenus open beside the row they belong to. `native` always uses the platform menu, which drops that formatting.
+`menu_renderer` is `auto` (the default), `rich` or `native`. With `auto`, a menu that carries formatting the platform menus cannot draw (`color`, `sfcolor*`, `font`, `size`, `md`, `ansi`, `badge`, `tooltip`, a styled span) is drawn on a rich surface instead, and submenus open beside the row they belong to. `rich` draws every menu that way, and `native` always uses the platform menu, which drops that formatting. The plugin's `Info` tab states which renderer draws it and what decided that.
 
-`menu_backdrop` decides what the rich surface puts behind the menu. `auto` (the default) uses a transparent window on macOS and Windows, where the desktop shows through live, and a screenshot on Linux, where the window is opaque and the page paints a grab of the screen instead — that grab does not move while the menu is open. `screenshot` forces the grab everywhere, and `transparent` forces the transparent window. On macOS the screenshot mode needs the Screen Recording permission; without it the menu falls back to a plain surface. `webview_devtools = true` opens the web engine's developer tools in every embedded webview, the menu included.
+If a renderer cannot draw a menu it says so and the other one is tried, once: a rich menu that fails falls back to the native menu for that plugin, and a native menu that cannot be built falls back to the rich one. Both failing ends the attempts with a log line rather than alternating.
+
+The menu is laid out around the desktop's own font size (GTK's `gtk-font-name`, which KDE and GNOME both set), so it is the same size for every user at any resolution and scale; `menu_scale` only adjusts it further. On Linux the surface it is drawn on comes from the session: the compositor's layer shell on a Wayland session (the menu process draws a transparent surface over the desktop), a fullscreen window where the compositor has no layer shell, and an ordinary positioned window on X11. `menu_surface` picks one of those: `auto` (the layer shell, then fullscreen, then X11), `layer-shell`, `fullscreen` or `x11`. It is a Linux setting and is not offered elsewhere — macOS and Windows draw the menu in a window of their own, where the choice means nothing — and a value left in the config file is ignored with a log line.
+
+`menu_backdrop` decides what the rich surface puts behind the menu, and is offered on every platform. `auto` (the default) uses a transparent window on macOS, Windows and Wayland, where the desktop shows through live, and a screenshot on an X11 session, where a compositor is not guaranteed — that grab does not move while the menu is open. `screenshot` asks for a grab everywhere and `transparent` for the transparent window everywhere. Where the screen cannot be read directly — a Wayland session forbids it, and macOS needs Screen Recording to be granted — the grab goes through the desktop's own screenshot portal: the menu is quietly transparent until the first picture lands, the compositor asks once for permission and remembers it, and a refusal is logged once with the reason rather than painted as a flat grey sheet. `webview_devtools = true` opens the web engine's developer tools in every embedded webview, the menu included.
+
+Other settings are gated the same way: the executable-bit row is shown on Linux and macOS only, and the `shell` and `Windows bash` rows replace each other by platform.
 
 Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh` and `Disable {name}`, and lists `Enable {name}` for each disabled plugin.
 
@@ -120,13 +142,13 @@ Plugins can also tune how their menu is refreshed, with a metadata tag using any
 # <trayscripter.refreshDelay>30</trayscripter.refreshDelay>
 ```
 
-`refreshOnOpen` runs the plugin before the menu is presented (macOS and Windows), so the dropdown shows fresh output and the full interval starts again. `refreshDelay` postpones a scheduled refresh that would land within that many seconds of the menu opening, so a refresh does not close the menu right after opening it; the wait never exceeds one interval. The dropdown's `Last updated` row shows the user's local time.
+`refreshOnOpen` runs the plugin before the menu is presented, on every platform, so the dropdown shows fresh output and the full interval starts again. `refreshDelay` postpones a scheduled refresh that would land within that many seconds of the menu opening, so a refresh does not close the menu right after opening it; the wait never exceeds one interval. The dropdown's `Last updated` row shows the user's local time.
 
-`terminal` is the command template used for menu items with `terminal=true` (the default for `bash` actions). It must contain `{script}`, which is replaced with the generated action script; `{cwd}` is optional. The defaults are `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` (or `x-terminal-emulator -e {script}`) on Linux and `wt -d {cwd} cmd /c {script}` (or `cmd /c start "" /k {script}`) on Windows. Any other terminal works, for example `alacritty -e {script}` or `open -a iTerm {script}`. If the terminal cannot be started, the action falls back to headless execution and logs why. `shell` overrides the login shell used on Unix. `windows_bash` must point at Bash (for example Git Bash) for plugins whose shebang names an interpreter that is not available on Windows; without it those plugins fail with `plugin has no runnable interpreter: set windows_bash`. No interpreter shims are added.
+`terminal` is the command template used for menu items with `terminal=true` (the default for `bash` actions). It must contain `{script}`, which is replaced with the generated action script; `{cwd}` is optional. The defaults are `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator`, `gnome-terminal`, `konsole`, `alacritty`, `kitty`, `wezterm`, `foot` or `xterm` in the syntax its program takes, on Linux and `wt -d {cwd} cmd /c {script}` (or `cmd /c start "" /k {script}`) on Windows. Any other terminal works, for example `alacritty -e {script}` or `open -a iTerm {script}`. If the terminal cannot be started, the action falls back to headless execution and logs why. `shell` overrides the login shell used on Unix. `windows_bash` must point at Bash (for example Git Bash) for plugins whose shebang names an interpreter that is not available on Windows; without it those plugins fail with `plugin has no runnable interpreter: set windows_bash`. No interpreter shims are added.
 
 ## Configuration window
 
-Choose `Settings` in any tray menu; a window that is already open is brought to the front instead of opening a second one, and `Quit trayscripter` closes it. The window is a separate process (`trayscripter --ui --endpoint <file>`) that talks to the running tray app over a loopback connection with a random token; nothing listens beyond `127.0.0.1`.
+Choose `Settings` in any tray menu. The window is the configuration page, served by the running tray app on `127.0.0.1` and embedded in a webview; nothing listens beyond loopback. The page is opened with a single-use ticket, and the token reaches that document only — never a URL, a cookie or a command line. A window that is already open is brought to the front instead of opening a second one.
 
 - `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status`, `Output & logs` (raw stdout and stderr, the parsed menu tree and plugin-scoped log lines), `Diagnostics` (parser warnings with line numbers), `Info` and — for plugins that declare variables — `Variables`. Actions: `Restart`, `Disable`/`Enable`, `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`.
 - `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, shell, `windows_bash`, the `terminal` template and the override list. `Save and reload` validates, writes the TOML file atomically and reloads the plugins.
@@ -151,14 +173,14 @@ trayscripter --help
 trayscripter --dump path/to/plugin.1m.sh
 trayscripter --render-tray path/to/plugin.1m.sh --out /tmp/tray.png
 trayscripter --plugin-dir testdata/plugins --log-level debug
-trayscripter --ui --endpoint /path/to/ui-endpoint.json [--ui-tab plugins|settings|logs]
+trayscripter --render-settings [--out settings.html]
 ```
 
-`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at the 2× preview scale. `--render-menu` prints the HTML a rich menu would draw for that plugin, or writes it to `--out`, which is useful without a display. `--webview <url>` opens one embedded window for inspection, honouring `--webvieww`, `--webviewh` and `--zoom`. `--ui` runs the configuration window against the endpoint file written by a running tray app; it is normally started by the `Settings` menu entry, which also selects the initial tab.
+`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at twice the tray scale (2× at the default `tray_scale = 1.0`). `--render-menu` prints the HTML a rich menu would draw for that plugin, or writes it to `--out`, which is useful without a display. `--webview <url>` opens one embedded window for inspection, honouring `--webvieww`, `--webviewh` and `--zoom`. `--render-settings` prints the configuration page HTML, or writes it to `--out`; the tray app serves the same page to its own window.
 
 ## Development
 
-Requires Rust 1.95 or newer; CI pins 1.99.1.
+Requires Rust 1.95 or newer; CI and the release workflow build on the `stable` toolchain.
 
 ```sh
 cargo +1.99.1 fmt --check

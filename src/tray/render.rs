@@ -266,6 +266,13 @@ pub fn pixmaps(line: &MenuLine, theme: Theme, scale: f32) -> Vec<(u32, u32, Vec<
             continue;
         };
         let width = rendered.image.width();
+        // `render_line` clamps its own scale, so a high `tray_scale` can make two
+        // factors render the same size: publishing it twice gains nothing and
+        // costs the host a duplicate entry.
+        if images.iter().any(|(known, _, _)| *known == width) {
+            continue;
+        }
+        let width = rendered.image.width();
         let height = rendered.image.height();
         images.push((width, height, rendered.image.into_raw()));
     }

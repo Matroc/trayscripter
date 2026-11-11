@@ -68,46 +68,84 @@ fn render_tray_requires_out() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--out"));
 }
 
+/// The window process asks the tray for its page URL, so the flag takes no
+/// value; with no tray running it says so instead of failing to parse.
 #[test]
-fn ui_without_endpoint_exits_2() {
-    let output = command().arg("--ui").output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--endpoint"), "{stderr}");
-}
-
-#[test]
-fn endpoint_without_ui_exits_2() {
-    let output = command().args(["--endpoint", "/tmp/x"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--ui"), "{stderr}");
-}
-
-#[test]
-fn ui_cannot_be_combined_with_dump() {
-    let output = command()
-        .args(["--ui", "--endpoint", "/tmp/x", "--dump", "/tmp/p.sh"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--ui"));
-}
-
-#[test]
-fn ui_tab_requires_ui_and_a_known_tab() {
-    let output = command().args(["--ui-tab", "settings"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--ui-tab requires --ui"));
-
-    let output = command()
-        .args(["--ui", "--endpoint", "/tmp/x", "--ui-tab", "nope"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+fn the_settings_window_flag_takes_no_url() {
+    let output = command().arg("--settings-window").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--ui-tab must be plugins, settings or logs"),
+        stderr.contains("no running tray to ask for a page"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn render_settings_prints_the_page() {
+    let output = command().arg("--render-settings").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("settings.js"), "{stdout}");
+    assert!(stdout.contains("id=\"app\""), "{stdout}");
+}
+
+#[test]
+fn render_settings_is_exclusive() {
+    let output = command()
+        .args(["--render-settings", "--dump", "/tmp/p.sh"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--render-settings"), "{stderr}");
+}
+
+#[test]
+fn the_trigger_flag_needs_an_action() {
+    let output = command().arg("--trigger").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--trigger"), "{stderr}");
+}
+
+#[test]
+fn a_trigger_without_a_running_tray_says_so() {
+    // The flag is what a compositor's key binding runs, so it has to fail
+    // loudly when nothing is there to run the action.
+    let output = command()
+        .args(["--trigger", "rich:Toggle"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no running instance"),
+        "expected a clear failure, got {stderr}"
+    );
+}
+
+/// Regression: `--render-menu` printed the rich menu without ever initialising a
+/// toolkit, and the font size lookup panicked on a default Linux build ("GTK has
+/// not been initialized"), so the documented inspection command crashed on every
+/// machine without a display.
+#[test]
+fn render_menu_prints_the_document_without_a_toolkit() {
+    let dir = common::temp_dir("cli-render-menu");
+    common::write(
+        &dir.join("menu.1m.sh"),
+        "#!/bin/sh\necho Title\necho ---\necho Row | color=red\n",
+    );
+    let output = command()
+        .args(["--render-menu", &dir.join("menu.1m.sh").to_string_lossy()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("<html"), "{stdout}");
+    assert!(
+        stdout.contains("settings.js") || stdout.contains("<style"),
+        "{stdout}"
     );
 }

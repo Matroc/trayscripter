@@ -50,99 +50,240 @@ fn key_name(code: Code) -> String {
     debug.to_ascii_lowercase()
 }
 
+/// The key's name as the shortcuts specification writes it (`Return`, `F5`,
+/// `a`), or `None` for a key the specification has no name for.
+///
+/// Chords are our own spelling (`ctrl+alt+t`); the portal wants XKB keysym
+/// names, which differ for the named keys (`Enter` is `Return`, arrows are
+/// `Left`/`Up`, and `F5` keeps its capital).
+pub fn xdg_key_name(code: Code) -> Option<String> {
+    let debug = format!("{code:?}");
+    let named = match debug.as_str() {
+        "Enter" => "Return",
+        "Space" => "space",
+        "Tab" => "Tab",
+        "Escape" => "Escape",
+        "Backspace" => "BackSpace",
+        "Delete" => "Delete",
+        "Insert" => "Insert",
+        "Home" => "Home",
+        "End" => "End",
+        "PageUp" => "Page_Up",
+        "PageDown" => "Page_Down",
+        "ArrowLeft" => "Left",
+        "ArrowRight" => "Right",
+        "ArrowUp" => "Up",
+        "ArrowDown" => "Down",
+        "Minus" => "minus",
+        "Equal" => "equal",
+        "BracketLeft" => "bracketleft",
+        "BracketRight" => "bracketright",
+        "Backslash" => "backslash",
+        "Semicolon" => "semicolon",
+        "Quote" => "apostrophe",
+        "Comma" => "comma",
+        "Period" => "period",
+        "Slash" => "slash",
+        "Backquote" => "grave",
+        "PrintScreen" => "Print",
+        "Pause" => "Pause",
+        "CapsLock" => "Caps_Lock",
+        "NumLock" => "Num_Lock",
+        "ScrollLock" => "Scroll_Lock",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.to_string());
+    }
+    if let Some(rest) = debug.strip_prefix("Key") {
+        if rest.chars().count() == 1 {
+            return Some(rest.to_ascii_lowercase());
+        }
+    }
+    if let Some(rest) = debug.strip_prefix("Digit") {
+        if rest.chars().count() == 1 {
+            return Some(rest.to_string());
+        }
+    }
+    if let Some(rest) = debug.strip_prefix('F') {
+        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+            return Some(debug);
+        }
+    }
+    None
+}
+
 pub fn parse(shortcut: &str) -> Result<HotKey, String> {
     shortcut.trim().parse::<HotKey>().map_err(|e| e.to_string())
 }
 
+/// What a shortcut does, as the portal describes it to the person binding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortcut {
+    /// The menu action the chord runs.
+    pub action: String,
+    /// `"<plugin>: <row>"`, for the binding dialog.
+    pub description: String,
+}
+
+/// Where the chords are registered.
+enum Backend {
+    /// The platform's own grab: X11 on Linux, a system call elsewhere. It does
+    /// not fire on a Wayland session — only while an X11 window has focus —
+    /// which is why a Wayland session takes the portal instead.
+    Native {
+        manager: GlobalHotKeyManager,
+        /// Hotkey id → chord, for dispatching a press.
+        ids: BTreeMap<u32, String>,
+        /// Chord → parsed hotkey, for unregistering.
+        hotkeys: BTreeMap<String, HotKey>,
+    },
+    /// A Wayland session: the compositor owns the keyboard, so the chords are
+    /// asked of it through the desktop portal and the person binding them
+    /// decides what they become.
+    #[cfg(target_os = "linux")]
+    Portal(crate::portal::shortcuts::Bindings),
+}
+
 pub struct Registry {
-    manager: GlobalHotKeyManager,
-    /// Hotkey id → shortcut, for dispatching a press.
-    ids: BTreeMap<u32, String>,
-    /// Shortcut → parsed hotkey, for unregistering.
-    hotkeys: BTreeMap<String, HotKey>,
-    /// Shortcut → menu action id.
-    actions: BTreeMap<String, String>,
-    /// Shortcuts that failed to parse or register, reported once.
+    backend: Backend,
+    /// chord → what it does, for both dispatch paths.
+    actions: BTreeMap<String, Shortcut>,
+    /// Chords that could not be parsed or registered, reported once.
     failed: BTreeSet<String>,
 }
 
 impl Registry {
-    pub fn new() -> Result<Self, String> {
-        // The Linux backend grabs keys on an X11 root window and reports a
-        // successful registration even when that grab can never fire: with no
-        // display at all, and on a Wayland session where native clients never
-        // route keys to the X server. Both are reported instead of trusted.
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
-                return Err("no X11 display; global shortcuts need X11".to_string());
-            }
-            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
-                || std::env::var_os("XDG_SESSION_TYPE")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("wayland"));
-            if wayland {
-                return Err("Wayland session; global shortcuts need an X11 session".to_string());
-            }
-        }
+    /// Start registering shortcuts on this platform.
+    ///
+    /// `notify` receives the chord of every activation on the portal path,
+    /// which is the only path a Wayland session can offer.
+    #[cfg(not(target_os = "linux"))]
+    pub fn new(_notify: impl Fn(&str) + Send + Sync + 'static) -> Result<Self, String> {
         let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
         Ok(Self {
-            manager,
-            ids: BTreeMap::new(),
-            hotkeys: BTreeMap::new(),
+            backend: Backend::Native {
+                manager,
+                ids: BTreeMap::new(),
+                hotkeys: BTreeMap::new(),
+            },
             actions: BTreeMap::new(),
             failed: BTreeSet::new(),
         })
     }
 
-    /// Reconcile registrations with `normalized shortcut -> menu action id`.
-    pub fn sync(&mut self, wanted: &BTreeMap<String, String>) {
-        self.failed.retain(|shortcut| wanted.contains_key(shortcut));
-
-        let stale: Vec<String> = self
-            .hotkeys
-            .keys()
-            .filter(|shortcut| !wanted.contains_key(*shortcut))
-            .cloned()
-            .collect();
-        for shortcut in stale {
-            if let Some(hotkey) = self.hotkeys.remove(&shortcut) {
-                if let Err(e) = self.manager.unregister(hotkey) {
-                    log::warn!("cannot unregister global shortcut {shortcut}: {e}");
-                }
-                self.ids.remove(&hotkey.id);
-            }
-            self.actions.remove(&shortcut);
+    /// Start registering shortcuts on this platform.
+    ///
+    /// An X11 session is grabbed directly. A Wayland session cannot be: the
+    /// compositor owns the keyboard and delivers keys only to the focused
+    /// window, so an X11 grab there never fires. The portal is asked instead,
+    /// which means the chords are a request the person can rebind or refuse.
+    #[cfg(target_os = "linux")]
+    pub fn new(notify: impl Fn(&str) + Send + Sync + 'static) -> Result<Self, String> {
+        let display = std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty());
+        let wayland = crate::webview::session_is_wayland();
+        if wayland || !display {
+            // Nothing to grab on a Wayland session; a session with no display
+            // at all may still be one, and the portal is the only way to know.
+            return Ok(Self {
+                backend: Backend::Portal(crate::portal::shortcuts::Bindings::new(notify)),
+                actions: BTreeMap::new(),
+                failed: BTreeSet::new(),
+            });
         }
+        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
+        Ok(Self {
+            backend: Backend::Native {
+                manager,
+                ids: BTreeMap::new(),
+                hotkeys: BTreeMap::new(),
+            },
+            actions: BTreeMap::new(),
+            failed: BTreeSet::new(),
+        })
+    }
 
-        for (shortcut, action) in wanted {
-            self.actions.insert(shortcut.clone(), action.clone());
-            if self.hotkeys.contains_key(shortcut) || self.failed.contains(shortcut) {
-                continue;
+    /// Reconcile registrations with `chord -> shortcut`.
+    pub fn sync(&mut self, wanted: &BTreeMap<String, Shortcut>) {
+        self.failed.retain(|shortcut| wanted.contains_key(shortcut));
+        self.actions = wanted.clone();
+        match &mut self.backend {
+            Backend::Native {
+                manager,
+                ids,
+                hotkeys,
+            } => {
+                let stale: Vec<String> = hotkeys
+                    .keys()
+                    .filter(|shortcut| !wanted.contains_key(*shortcut))
+                    .cloned()
+                    .collect();
+                for shortcut in stale {
+                    if let Some(hotkey) = hotkeys.remove(&shortcut) {
+                        if let Err(e) = manager.unregister(hotkey) {
+                            log::warn!("cannot unregister global shortcut {shortcut}: {e}");
+                        }
+                        ids.remove(&hotkey.id);
+                    }
+                }
+                for shortcut in wanted.keys() {
+                    if hotkeys.contains_key(shortcut) || self.failed.contains(shortcut) {
+                        continue;
+                    }
+                    let hotkey = match parse(shortcut) {
+                        Ok(hotkey) => hotkey,
+                        Err(e) => {
+                            log::warn!("cannot parse shortcut {shortcut:?}: {e}");
+                            self.failed.insert(shortcut.clone());
+                            continue;
+                        }
+                    };
+                    match manager.register(hotkey) {
+                        Ok(()) => {
+                            log::info!("registered global shortcut {shortcut}");
+                            ids.insert(hotkey.id, shortcut.clone());
+                            hotkeys.insert(shortcut.clone(), hotkey);
+                        }
+                        Err(e) => {
+                            log::warn!("cannot register global shortcut {shortcut}: {e}");
+                            self.failed.insert(shortcut.clone());
+                        }
+                    }
+                }
             }
-            let hotkey = match parse(shortcut) {
-                Ok(hotkey) => hotkey,
-                Err(e) => {
-                    log::warn!("cannot parse shortcut {shortcut:?}: {e}");
-                    self.failed.insert(shortcut.clone());
-                    continue;
-                }
-            };
-            match self.manager.register(hotkey) {
-                Ok(()) => {
-                    log::info!("registered global shortcut {shortcut}");
-                    self.ids.insert(hotkey.id, shortcut.clone());
-                    self.hotkeys.insert(shortcut.clone(), hotkey);
-                }
-                Err(e) => {
-                    log::warn!("cannot register global shortcut {shortcut}: {e}");
-                    self.failed.insert(shortcut.clone());
-                }
+            #[cfg(target_os = "linux")]
+            Backend::Portal(bindings) => {
+                let wanted: Vec<crate::portal::shortcuts::Wanted> = wanted
+                    .iter()
+                    .map(|(chord, shortcut)| crate::portal::shortcuts::Wanted {
+                        chord: chord.clone(),
+                        description: shortcut.description.clone(),
+                    })
+                    .collect();
+                bindings.sync(&wanted);
             }
         }
     }
 
+    /// The action an X11 (or system) hotkey id stands for.
     pub fn action_for(&self, hotkey_id: u32) -> Option<String> {
-        self.actions.get(self.ids.get(&hotkey_id)?).cloned()
+        #[cfg(target_os = "linux")]
+        let ids = match &self.backend {
+            Backend::Native { ids, .. } => ids,
+            // A portal activation names its chord, not an id.
+            Backend::Portal(_) => return None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let Backend::Native { ids, .. } = &self.backend;
+        self.actions
+            .get(ids.get(&hotkey_id)?)
+            .map(|shortcut| shortcut.action.clone())
+    }
+
+    /// The action a portal activation stands for: the portal names the shortcut,
+    /// and the name is the chord it was asked for.
+    pub fn action_for_chord(&self, chord: &str) -> Option<String> {
+        self.actions.get(chord).map(|s| s.action.clone())
     }
 }
 
@@ -150,17 +291,61 @@ impl Registry {
 mod tests {
     use super::*;
 
+    fn shortcut(action: &str) -> Shortcut {
+        Shortcut {
+            action: action.to_string(),
+            description: format!("test: {action}"),
+        }
+    }
+
     #[test]
     fn a_press_resolves_to_the_action_of_its_registered_chord() {
         let registry = Registry {
-            manager: GlobalHotKeyManager::new().expect("manager"),
-            ids: BTreeMap::from([(7u32, "ctrl+alt+t".to_string())]),
-            hotkeys: BTreeMap::new(),
-            actions: BTreeMap::from([("ctrl+alt+t".to_string(), "abcd:h0".to_string())]),
+            backend: Backend::Native {
+                manager: GlobalHotKeyManager::new().expect("manager"),
+                ids: BTreeMap::from([(7u32, "ctrl+alt+t".to_string())]),
+                hotkeys: BTreeMap::new(),
+            },
+            actions: BTreeMap::from([("ctrl+alt+t".to_string(), shortcut("abcd:h0"))]),
             failed: BTreeSet::new(),
         };
         assert_eq!(registry.action_for(7), Some("abcd:h0".to_string()));
         assert_eq!(registry.action_for(8), None);
+        // The portal names a shortcut by the chord it asked for, so the same
+        // table answers both dispatch paths.
+        assert_eq!(
+            registry.action_for_chord("ctrl+alt+t"),
+            Some("abcd:h0".into())
+        );
+        assert_eq!(registry.action_for_chord("ctrl+alt+y"), None);
+    }
+
+    /// The portal wants XKB keysym names, which are not our spelling.
+    #[test]
+    fn chords_travel_to_the_portal_as_the_specification_writes_them() {
+        assert_eq!(
+            crate::portal::xdg_trigger("ctrl+alt+t").as_deref(),
+            Some("CTRL+ALT+t")
+        );
+        assert_eq!(
+            crate::portal::xdg_trigger("cmd+k").as_deref(),
+            Some("LOGO+k")
+        );
+        assert_eq!(
+            crate::portal::xdg_trigger("shift+f5").as_deref(),
+            Some("SHIFT+F5")
+        );
+        assert_eq!(
+            crate::portal::xdg_trigger("ctrl+enter").as_deref(),
+            Some("CTRL+Return")
+        );
+        assert_eq!(
+            crate::portal::xdg_trigger("alt+left").as_deref(),
+            Some("ALT+Left")
+        );
+        // A key the specification has no name for is left to the person
+        // binding it rather than guessed wrong.
+        assert_eq!(crate::portal::xdg_trigger("ctrl+add"), None);
     }
 
     #[test]

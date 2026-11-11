@@ -354,8 +354,22 @@ pub(crate) fn join_reader(
     let mut data = Vec::new();
     let mut truncated = false;
     let mut detached = false;
+    // One budget for the whole join, not per message: a descendant that writes
+    // a byte every few hundred milliseconds keeps restarting a per-message
+    // timeout forever, and the run would never finish.
+    let deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            crate::logging::plugin_log(
+                plugin_id,
+                log::Level::Warn,
+                format_args!("output reader did not finish; detached"),
+            );
+            detached = true;
+            break;
+        }
+        match rx.recv_timeout(remaining) {
             Ok(ReadEvent::Data(chunk)) => {
                 let remaining = cap.saturating_sub(data.len());
                 if chunk.len() > remaining {
@@ -366,12 +380,8 @@ pub(crate) fn join_reader(
                 }
             }
             Ok(ReadEvent::Truncated) => truncated = true,
+            // Unreachable: the deadline above bounds every wait.
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                crate::logging::plugin_log(
-                    plugin_id,
-                    log::Level::Warn,
-                    format_args!("output reader did not finish; detached"),
-                );
                 detached = true;
                 break;
             }

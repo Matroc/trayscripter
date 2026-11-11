@@ -1,4 +1,4 @@
-//! HTML rendering of a `MenuModel` for the webview menu.
+//! HTML rendering of a `MenuModel` for the rich menu.
 //!
 //! The menu is one document on one transparent, monitor-sized surface. Every
 //! submenu is a panel nested inside its parent, so the pointer never crosses a
@@ -56,31 +56,75 @@ pub enum MenuAnchor {
     Click { x: f64, y: f64 },
 }
 
+impl MenuAnchor {
+    /// The same anchor expressed in device pixels, for a surface whose page is
+    /// not laid out in logical ones.
+    pub fn scaled(&self, factor: f64) -> Self {
+        match *self {
+            Self::Tray {
+                x,
+                y,
+                width,
+                height,
+            } => Self::Tray {
+                x: x * factor,
+                y: y * factor,
+                width: width * factor,
+                height: height * factor,
+            },
+            Self::Click { x, y } => Self::Click {
+                x: x * factor,
+                y: y * factor,
+            },
+        }
+    }
+}
+
 /// Full document for a menu: a transparent page, the root panel and the script.
+/// `opaque` says the page must paint a background of its own: the surface
+/// cannot composite the desktop behind it (an X11 window with no compositor),
+/// or it carries a backdrop picture instead of the live desktop.
+#[allow(clippy::too_many_arguments)]
 pub fn document(
     plugin: &Plugin,
     nodes: &[MenuNode],
     anchor: MenuAnchor,
     theme: Theme,
     scale: f32,
+    zoom: f32,
+    opaque: bool,
+    font_px: f32,
+    damage: bool,
 ) -> String {
     let mut html = String::new();
     let mut counter = 0usize;
     render_nodes(nodes, theme, scale, &mut counter, &mut html);
     format!(
         "<html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head>\
-         <body class=\"{}\"><div class=\"panel root\" id=\"menu\"{}>{}</div>\
+         <body class=\"{}\" style=\"{}\"><div class=\"panel root\" id=\"menu\"{}>{}</div>\
          <script>{}</script></body></html>",
         escape(&plugin.name),
-        css(),
+        if opaque {
+            css(font_px).replace(
+                "html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;",
+                "html,body{margin:0;padding:0;width:100%;height:100%;background:var(--bg);",
+            )
+        } else {
+            css(font_px)
+        },
         if theme.is_dark() {
             "trayscripter-dark"
         } else {
             "trayscripter-light"
         },
+        if (zoom - 1.0).abs() < 0.001 {
+            String::new()
+        } else {
+            format!("zoom:{zoom}")
+        },
         anchor_attribute(anchor),
         html,
-        script(),
+        script(damage),
     )
 }
 
@@ -220,7 +264,7 @@ fn push_row_icon(
 fn push_label(text: &str, style: &EntryStyle, theme: Theme, scale: f32, html: &mut String) {
     html.push_str("<span class=\"text\">");
     if style.spans.is_empty() {
-        html.push_str(&escape(&text.replace("&&", "&")));
+        html.push_str(&escape(text));
     } else {
         spans(&style.spans, style, theme, scale, html);
     }
@@ -429,38 +473,41 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn css() -> String {
+fn css(font_px: f32) -> String {
     // The page is transparent: the panel is the only opaque part, so the rest
-    // of the screen keeps showing what is behind it.
-    ":root{--fg:#fff;--bg:#1e1e1e;--accent:#3b82f6;--muted:rgba(255,255,255,.6);\
-     --edge:rgba(255,255,255,.28)}\
-     body.trayscripter-light{--fg:#000;--bg:#f5f5f5;--muted:rgba(0,0,0,.6);\
-     --edge:rgba(0,0,0,.32)}\
-     html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;\
-     overflow:hidden;user-select:none}\
-     body{font:13px/1.4 system-ui;color:var(--fg)}\
-     .panel{position:fixed;min-width:200px;max-width:560px;background:var(--bg);\
-     border:1px solid var(--edge);border-radius:7px;padding:4px 0;\
-     box-shadow:0 14px 38px rgba(0,0,0,.5),0 0 0 1px rgba(0,0,0,.18);\
-     max-height:calc(100vh - 8px);overflow-y:auto;overscroll-behavior:contain}\
-     .panel[hidden]{display:none}\
-     .row{display:flex;align-items:center;gap:8px;min-height:28px;padding:0 10px;\
-     white-space:nowrap;cursor:default}\
-     .row:hover,.row.open{background:var(--accent);color:#fff}\
-     .row.disabled{opacity:.45}\
-     .row.disabled:hover{background:none;color:var(--fg)}\
-     .check{width:14px;flex:none}\
-     .icon{width:16px;height:16px;flex:none;display:inline-block}\
-     .row .text{overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}\
-     .badge{margin-left:auto;padding:0 6px;border-radius:8px;background:var(--accent);\
-     color:#fff;font-size:11px}\
-     .row:hover .badge,.row.open .badge{background:#fff;color:var(--accent)}\
-     .shortcut{margin-left:auto;opacity:.6;font-size:11px}\
-     .arrow{display:inline-block;opacity:.55;font-size:11px;margin-left:4px}\
-     .arrow::before{content:'\\25B8'}\
-     .row.open .arrow::before{content:'\\25BE'}\
-     .sep{height:1px;margin:4px 8px;background:rgba(127,127,127,.35)}"
-        .to_string()
+    // of the screen keeps showing what is behind it. Every metric is in `em`
+    // around the desktop's own font size, so one setting (the user's) decides
+    // how large the whole menu is at any resolution and scale.
+    format!(
+        ":root{{--fg:#fff;--bg:#1e1e1e;--accent:#3b82f6;--muted:rgba(255,255,255,.6);\
+         --edge:rgba(255,255,255,.28)}}\
+         body.trayscripter-light{{--fg:#000;--bg:#f5f5f5;--muted:rgba(0,0,0,.6);\
+         --edge:rgba(0,0,0,.32)}}\
+         html,body{{margin:0;padding:0;width:100%;height:100%;background:transparent;\
+         overflow:hidden;user-select:none}}\
+         body{{font:{font_px}px/1.4 system-ui;color:var(--fg)}}\
+         .panel{{position:fixed;min-width:15em;max-width:43em;background:var(--bg);\
+         border:1px solid var(--edge);border-radius:.54em;padding:.3em 0;\
+         box-shadow:0 1.08em 2.9em rgba(0,0,0,.5),0 0 0 1px rgba(0,0,0,.18);\
+         max-height:calc(100vh - .62em);overflow-y:auto;overscroll-behavior:contain}}\
+         .panel[hidden]{{display:none}}\
+         .row{{display:flex;align-items:center;gap:.62em;min-height:2.15em;\
+         padding:0 .77em;white-space:nowrap;cursor:default}}\
+         .row:hover,.row.open{{background:var(--accent);color:#fff}}\
+         .row.disabled{{opacity:.45}}\
+         .row.disabled:hover{{background:none;color:var(--fg)}}\
+         .check{{width:1.08em;flex:none}}\
+         .icon{{width:1.23em;height:1.23em;flex:none;display:inline-block}}\
+         .row .text{{overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}}\
+         .badge{{margin-left:auto;padding:0 .46em;border-radius:.62em;\
+         background:var(--accent);color:#fff;font-size:.85em}}\
+         .row:hover .badge,.row.open .badge{{background:#fff;color:var(--accent)}}\
+         .shortcut{{margin-left:auto;opacity:.6;font-size:.85em}}\
+         .arrow{{display:inline-block;opacity:.55;font-size:.85em;margin-left:.3em}}\
+         .arrow::before{{content:'\\25B8'}}\
+         .row.open .arrow::before{{content:'\\25BE'}}\
+         .sep{{height:1px;margin:.3em .62em;background:rgba(127,127,127,.35)}}"
+    )
 }
 
 /// The menu page script.
@@ -469,8 +516,8 @@ fn css() -> String {
 /// pointer moving from a row into its panel never leaves the menu, and there is
 /// no cross-window event to lose. Positioning is done here, where the rendered
 /// size is known.
-fn script() -> String {
-    "const post=(m)=>{location.href='trayscripter://message/'+\
+fn script(damage: bool) -> String {
+    let mut base = "const post=(m)=>{location.href='trayscripter://message/'+\
      encodeURIComponent(JSON.stringify(m));};\
      const root=document.getElementById('menu');\
      const MARGIN=4,GAP=0;\
@@ -506,6 +553,10 @@ fn script() -> String {
      const other=document.getElementById(sibling.dataset.panel);if(other)hide(other);}});\
      placePanel(row,panel);row.classList.add('open');};\
      placeRoot();\
+     /* Layout can still settle after the script runs (a surface gets its\
+        size, fonts finish loading): place again rather than showing an\
+        unplaced panel. */\
+     [0,50,150,400,900].forEach((t)=>setTimeout(()=>placeRoot(),t));\
      document.addEventListener('mouseover',(e)=>{clearTimeout(hoverTimer);\
      const row=e.target.closest('.row');\
      if(!row||!row.closest('.panel'))return;\
@@ -521,8 +572,39 @@ fn script() -> String {
      if(row){post({activate:row.getAttribute('data-id')});return;}\
      if(!e.target.closest('.panel'))post({close:true});});\
      document.addEventListener('keydown',(e)=>{if(e.key==='Escape')post({close:true});});\
-     document.addEventListener('contextmenu',(e)=>e.preventDefault());"
-        .to_string()
+     document.addEventListener('contextmenu',(e)=>e.preventDefault());\
+     /* A surface can change size after the page loads (a window going\
+        fullscreen, a panel moving): place the menu again when it does. */\
+     document.addEventListener('resize',()=>placeRoot());"
+        .to_string();
+    if !damage {
+        return base;
+    }
+    // An X11 window under a compositor is shown from the rectangles the engine
+    // damaged, so a hover that repaints two rows hides every row it did not
+    // touch. Damage the whole viewport when the hovered row changes — the
+    // moment it matters — rather than on a timer.
+    base.push_str(
+        "let hoveredRow=null;\
+         const damageViewport=()=>{let d=document.getElementById('trayscripter-repaint');\
+           if(!d){d=document.createElement('div');d.id='trayscripter-repaint';\
+             d.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;\
+             pointer-events:none;opacity:0.001';document.body.appendChild(d);}\
+           d.style.opacity=d.style.opacity==='0.002'?'0.001':'0.002';};\
+         window.trayscripterDamage=damageViewport;\
+         document.addEventListener('mouseover',(e)=>{const row=e.target.closest('.row');\
+           if(row===hoveredRow)return;hoveredRow=row;damageSoon();},true);\
+         document.addEventListener('mousemove',(e)=>{if(e.target.closest('.panel'))damageSoon();},true);\
+         document.addEventListener('mouseleave',(e)=>{if(e.target.closest('.row')){\
+           hoveredRow=null;damageSoon();}},true);\
+         /* A pointer warp can skip a row so fast that only the last position\
+            is delivered; scheduling the damage on the next frame coalesces a\
+            burst of moves into one full repaint instead of one per event. */\
+         let pendingDamage=false;\
+         const damageSoon=()=>{if(pendingDamage)return;pendingDamage=true;\
+           requestAnimationFrame(()=>{pendingDamage=false;damageViewport();});};",
+    );
+    base
 }
 
 #[cfg(test)]
@@ -576,32 +658,120 @@ mod tests {
         assert!(!html.contains("<b>"), "{html}");
     }
 
+    /// The viewport-damaging script is a workaround for X11 compositors; a page
+    /// for a Wayland surface must not carry it.
     #[test]
-    fn the_page_is_transparent_and_the_panel_is_not() {
+    fn only_the_x11_page_damages_its_whole_viewport() {
         let plugin = plugin();
-        let document = document(
+        let without = document(
             &plugin,
             &[],
             MenuAnchor::Click { x: 0.0, y: 0.0 },
             Theme::Light,
             2.0,
+            1.0,
+            false,
+            13.0,
+            false,
         );
-        assert!(document.contains("background:transparent"), "{document}");
-        assert!(document.contains(".panel{"), "{document}");
+        assert!(!without.contains("trayscripter-repaint"), "{without}");
+        let with = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.0,
+            false,
+            13.0,
+            true,
+        );
+        assert!(with.contains("trayscripter-repaint"), "{with}");
+        // It fires when the hovered row changes, not on a clock.
+        assert!(with.contains("mouseover"), "{with}");
+        assert!(!with.contains("setInterval"), "{with}");
+    }
+
+    #[test]
+    fn a_menu_scale_becomes_a_page_zoom() {
+        let plugin = plugin();
+        let plain = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.0,
+            false,
+            13.0,
+            false,
+        );
+        assert!(!plain.contains("zoom:"), "{plain}");
+        let scaled = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.5,
+            false,
+            13.0,
+            false,
+        );
+        assert!(scaled.contains("zoom:1.5"), "{scaled}");
+    }
+
+    #[test]
+    fn the_page_is_transparent_and_the_panel_is_not() {
+        let plugin = plugin();
+        let transparent_page = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.0,
+            false,
+            13.0,
+            false,
+        );
+        assert!(
+            transparent_page.contains("background:transparent"),
+            "{transparent_page}"
+        );
+        // The same document drawn on a surface that cannot composite the
+        // desktop carries the theme background instead.
+        let opaque = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.0,
+            true,
+            13.0,
+            false,
+        );
+        assert!(!opaque.contains("background:transparent"), "{opaque}");
+        assert!(opaque.contains("background:var(--bg)"), "{opaque}");
+        assert!(opaque.contains(".panel{"), "{opaque}");
         // Panels need a visible edge: stacked menus are otherwise hard to tell
         // apart.
         assert!(
-            document.contains("border:1px solid var(--edge)"),
-            "{document}"
+            transparent_page.contains("border:1px solid var(--edge)"),
+            "{transparent_page}"
         );
         assert!(
-            document.contains("--edge:rgba(255,255,255,.28)"),
-            "{document}"
+            transparent_page.contains("--edge:rgba(255,255,255,.28)"),
+            "{transparent_page}"
         );
-        assert!(document.contains("--edge:rgba(0,0,0,.32)"), "{document}");
         assert!(
-            document.contains(&format!("<title>{}</title>", plugin.name)),
-            "{document}"
+            transparent_page.contains("--edge:rgba(0,0,0,.32)"),
+            "{transparent_page}"
+        );
+        assert!(
+            transparent_page.contains(&format!("<title>{}</title>", plugin.name)),
+            "{transparent_page}"
         );
     }
 
@@ -783,7 +953,7 @@ mod tests {
 
     #[test]
     fn the_script_opens_panels_in_the_page_and_dismisses_on_a_backdrop_click() {
-        let script = script();
+        let script = script(false);
         // Opening is in-page: position from the row's own rect.
         assert!(script.contains("getBoundingClientRect"), "{script}");
         assert!(script.contains("innerWidth"), "{script}");

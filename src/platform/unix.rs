@@ -1,10 +1,64 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn default_plugin_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("Plugins")
+}
+
+/// Environment that lets a child join the display this process runs on.
+///
+/// A process started outside the graphical session — a systemd user service, a
+/// supervisor, a login shell that predates the session — has no `DISPLAY` or
+/// `WAYLAND_DISPLAY` to pass on even though the session's sockets are there for
+/// the same user. Those sockets are discovered in that case, so launching a
+/// window does not depend on how the tray itself was started.
+pub fn display_env() -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for name in ["WAYLAND_DISPLAY", "DISPLAY"] {
+        if let Some(value) = std::env::var_os(name) {
+            if !value.is_empty() {
+                pairs.push((name.to_string(), value.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    if !pairs.is_empty() {
+        return pairs;
+    }
+    if let Some(name) = wayland_socket(&dirs::runtime_dir().unwrap_or_default()) {
+        pairs.push(("WAYLAND_DISPLAY".to_string(), name));
+    } else if let Some(display) = x11_socket(Path::new("/tmp/.X11-unix")) {
+        pairs.push(("DISPLAY".to_string(), display));
+    }
+    pairs
+}
+
+/// The first Wayland socket in `dir`, as `WAYLAND_DISPLAY` spells it.
+fn wayland_socket(dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))
+        .collect();
+    names.sort_by_key(|name| (name.len(), name.clone()));
+    names.into_iter().next()
+}
+
+/// The first X11 display socket in `dir`, as `DISPLAY` spells it.
+fn x11_socket(dir: &Path) -> Option<String> {
+    let mut numbers: Vec<u32> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter_map(|name| name.into_string().ok())
+        .filter_map(|name| name.strip_prefix('X')?.parse().ok())
+        .collect();
+    numbers.sort_unstable();
+    numbers
+        .into_iter()
+        .next()
+        .map(|number| format!(":{number}"))
 }
 
 /// Terminal command template that runs a generated script. `x-terminal-emulator`
@@ -45,13 +99,16 @@ fn on_path(program: &str) -> bool {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("xdg-open")
+    let mut command = std::process::Command::new("xdg-open");
+    command
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("xdg-open: {e}"))?;
+        .stderr(std::process::Stdio::null());
+    // The opener hands the URL to a browser, which needs the session's display
+    // just like a window of ours does.
+    command.envs(display_env());
+    let mut child = command.spawn().map_err(|e| format!("xdg-open: {e}"))?;
     let target = url.to_string();
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
@@ -83,6 +140,28 @@ fn parse_unix_version(text: &str) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_display_sockets_by_name() {
+        let dir = std::env::temp_dir().join("trayscripter-display-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(wayland_socket(&dir), None);
+        std::fs::write(dir.join("wayland-1.lock"), b"").unwrap();
+        assert_eq!(wayland_socket(&dir), None, "a lock file is not a socket");
+        std::fs::write(dir.join("wayland-1"), b"").unwrap();
+        assert_eq!(wayland_socket(&dir).as_deref(), Some("wayland-1"));
+        std::fs::write(dir.join("wayland-0"), b"").unwrap();
+        assert_eq!(wayland_socket(&dir).as_deref(), Some("wayland-0"));
+
+        let xdir = dir.join("x11");
+        std::fs::create_dir_all(&xdir).unwrap();
+        assert_eq!(x11_socket(&xdir), None);
+        std::fs::write(xdir.join("X1"), b"").unwrap();
+        std::fs::write(xdir.join("X0"), b"").unwrap();
+        assert_eq!(x11_socket(&xdir).as_deref(), Some(":0"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_kernel_versions_with_suffixes() {

@@ -82,8 +82,17 @@ const MAX_JSON_READ: u64 = 1024 * 1024;
 /// Read at most `limit` bytes from a file, reporting whether it was cut.
 fn read_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
     use std::io::Read;
+    // A FIFO would block `open` until a writer appears, and discovery runs on
+    // the UI thread; only a regular file is a plugin. The check is on the
+    // metadata, before the open, and it follows symlinks like the rest of
+    // discovery does.
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        log::warn!("{}: not a regular file; skipped", path.display());
+        return None;
+    }
     let file = fs::File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
+    let length = metadata.len();
     let mut buffer = Vec::new();
     file.take(limit as u64).read_to_end(&mut buffer).ok()?;
     Some((buffer, length as usize > limit))
@@ -222,6 +231,14 @@ fn walk(
             continue;
         }
         if name_str.ends_with(".vars.json") || name_str.ends_with(".off") {
+            continue;
+        }
+        // Only a regular file is a plugin. A FIFO would block `open` until a
+        // writer appears — discovery runs on the UI thread — a socket never holds
+        // output, and a device file has no business here.
+        let regular = std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file());
+        if !regular {
+            log::warn!("{}: not a regular file; skipped", path.display());
             continue;
         }
         if let Some(plugin) = load_file(&path, discovery) {

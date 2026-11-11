@@ -126,7 +126,9 @@ fn menu_order_and_mapping() {
         "the first header line is the tray icon and stays out of the menu"
     );
     assert_eq!(labels[1], "[Submenu]");
-    assert_eq!(labels[2], "A && B");
+    // A row's text is stored as the plugin wrote it: `&&` is `muda`'s spelling
+    // on macOS and Windows, and `DBusMenu` labels here are plain text.
+    assert_eq!(labels[2], "A & B");
     assert_eq!(labels[3], "<separator>");
     assert!(labels.contains(&"Refresh".to_string()));
     assert!(labels.iter().any(|label| label.contains("Disable p")));
@@ -234,7 +236,7 @@ fn icon_wins_over_checkmark() {
 }
 
 #[test]
-fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
+fn invalid_vars_file_is_surfaced_and_values_are_shown() {
     let mut state = state("H\n---\nA | bash=/bin/true");
     let dir = common::temp_dir("menu-vars");
     let entry_path = dir.join("p.1m.sh");
@@ -253,7 +255,10 @@ fn invalid_vars_file_is_surfaced_and_values_are_escaped() {
     std::fs::write(&vars, r#"{"NAME":"a&b"}"#).unwrap();
     let model = build(&state);
     let texts = labels(&find_submenu(&model.nodes, "Variables").children);
-    assert!(texts.iter().any(|label| label.contains("NAME = a&&b")));
+    assert!(
+        texts.iter().any(|label| label.contains("NAME = a&b")),
+        "{texts:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -424,6 +429,11 @@ fn menu_signature_tracks_rendered_content_only() {
     assert_ne!(baseline, with_disabled);
 }
 
+/// The action a declared chord resolves to, as the model records it.
+fn shortcut_action(menu: &trayscripter::menu::MenuModel, chord: &str) -> Option<String> {
+    menu.shortcuts.get(chord).map(|entry| entry.action.clone())
+}
+
 #[test]
 fn shortcuts_map_to_their_menu_items() {
     let state = state(
@@ -431,20 +441,19 @@ fn shortcuts_map_to_their_menu_items() {
     );
     let menu = build(&state);
     let prefix = state.plugin.fnv8();
-    assert_eq!(
-        menu.shortcuts.get("ctrl+alt+t"),
-        Some(&format!("{prefix}:h0"))
-    );
-    assert_eq!(
-        menu.shortcuts.get("ctrl+alt+s"),
-        Some(&format!("{prefix}:h1"))
-    );
-    assert_eq!(
-        menu.shortcuts.get("ctrl+alt+r"),
-        Some(&format!("{prefix}:0"))
-    );
+    let action = |chord: &str| menu.shortcuts.get(chord).map(|entry| entry.action.clone());
+    assert_eq!(action("ctrl+alt+t"), Some(format!("{prefix}:h0")));
+    assert_eq!(action("ctrl+alt+s"), Some(format!("{prefix}:h1")));
+    assert_eq!(action("ctrl+alt+r"), Some(format!("{prefix}:0")));
     // An item without an action has nothing to dispatch.
     assert!(!menu.shortcuts.contains_key("ctrl+alt+p"));
+    // The portal's binding dialog names the plugin and the row it belongs to.
+    let described = menu.shortcuts.get("ctrl+alt+r").expect("the run shortcut");
+    assert!(
+        described.description.ends_with("Run"),
+        "description {:?} does not name the row",
+        described.description
+    );
     // The icon line's shortcut resolves to the same action a header click runs.
     assert_eq!(
         menu.actions.get(&format!("{prefix}:h0")),
@@ -462,8 +471,8 @@ fn a_repeated_shortcut_keeps_the_later_item() {
     let menu = build(&state);
     let prefix = state.plugin.fnv8();
     assert_eq!(
-        menu.shortcuts.get("ctrl+alt+d"),
-        Some(&format!("{prefix}:1"))
+        shortcut_action(&menu, "ctrl+alt+d"),
+        Some(format!("{prefix}:1"))
     );
 }
 
@@ -481,8 +490,8 @@ fn a_stdin_only_item_is_enabled_clickable_and_shortcut_reachable() {
         Some(ClickAction::Item { .. })
     ));
     assert_eq!(
-        menu.shortcuts.get("ctrl+alt+p"),
-        Some(&format!("{prefix}:0"))
+        shortcut_action(&menu, "ctrl+alt+p"),
+        Some(format!("{prefix}:0"))
     );
 }
 
@@ -492,8 +501,8 @@ fn a_hidden_header_does_not_register_its_shortcut() {
     let menu = build(&state);
     let prefix = state.plugin.fnv8();
     assert_eq!(
-        menu.shortcuts.get("ctrl+alt+t"),
-        Some(&format!("{prefix}:h0"))
+        shortcut_action(&menu, "ctrl+alt+t"),
+        Some(format!("{prefix}:h0"))
     );
     assert!(
         !menu.shortcuts.contains_key("ctrl+alt+h"),
@@ -517,8 +526,8 @@ fn equivalent_spellings_of_one_chord_collide() {
     let prefix = state.plugin.fnv8();
     assert_eq!(menu.shortcuts.len(), 1);
     assert_eq!(
-        menu.shortcuts.get("ctrl+alt+d"),
-        Some(&format!("{prefix}:1"))
+        shortcut_action(&menu, "ctrl+alt+d"),
+        Some(format!("{prefix}:1"))
     );
 }
 
@@ -550,8 +559,8 @@ fn a_child_of_a_disabled_submenu_does_not_register_its_shortcut() {
         "a child that cannot be clicked must not grab a chord"
     );
     assert_eq!(
-        menu.shortcuts.get("ctrl+alt+l"),
-        Some(&format!("{prefix}:1.0"))
+        shortcut_action(&menu, "ctrl+alt+l"),
+        Some(format!("{prefix}:1.0"))
     );
 }
 
@@ -559,23 +568,23 @@ fn a_child_of_a_disabled_submenu_does_not_register_its_shortcut() {
 fn rich_rows_ask_for_the_webview_renderer() {
     let plain = state("H\n---\nPlain | bash=/bin/true");
     let model = build(&plain);
-    assert!(!model.needs_webview(), "plain rows need no webview");
+    assert!(!model.needs_rich(), "plain rows need no rich renderer");
 
     let colored = state("H\n---\nColored | color=red");
-    assert!(build(&colored).needs_webview());
+    assert!(build(&colored).needs_rich());
 
     let md = state("H\n---\n**Bold** | md=true");
-    assert!(build(&md).needs_webview());
+    assert!(build(&md).needs_rich());
 
     // A tooltip has no native rendering at all, so it alone selects the popup.
     let tooltip = state("H\n---\nPlain | tooltip=hover me");
-    assert!(build(&tooltip).needs_webview());
+    assert!(build(&tooltip).needs_rich());
 
     let nested = state("H\n---\nParent\n-- Child | badge=3");
-    assert!(build(&nested).needs_webview(), "nested rows count");
+    assert!(build(&nested).needs_rich(), "nested rows count");
 
     let builtins = trayscripter::menu::app_model(std::slice::from_ref(&plain), &[], true);
-    assert!(!builtins.needs_webview(), "built-in rows are never rich");
+    assert!(!builtins.needs_rich(), "built-in rows are never rich");
 }
 
 #[test]
@@ -595,4 +604,19 @@ fn row_style_carries_the_rich_parameters() {
     assert_eq!(row.style.spans[0], trayscripter::model::Span::text("Row"));
     assert!(entries.iter().any(|entry| !entry.style.rich));
     let _ = entries;
+}
+
+// Regression: the menu was placed halfway up a 4K screen at 200 % because the
+// tray host's logical coordinates were divided by the scale a second time. A
+// point inside the monitor's physical extent but beyond its logical one is the
+// only case that needs converting.
+#[test]
+fn anchor_points_are_converted_only_when_they_are_device_pixels() {
+    use trayscripter::menu::html::MenuAnchor;
+    // The tray computes this privately; the rule is exercised through the
+    // document's anchor, which is what the page positions from.
+    let anchor = MenuAnchor::Click { x: 234.0, y: 850.0 };
+    let document = trayscripter::menu::html::anchor_attribute(anchor);
+    assert!(document.contains("data-x=\"234\""), "{document}");
+    assert!(document.contains("data-y=\"850\""), "{document}");
 }

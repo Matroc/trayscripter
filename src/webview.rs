@@ -107,33 +107,19 @@ pub fn parse_ipc(message: &str) -> Option<IpcMessage> {
 /// The popup's navigation handler sees the request and never lets it through,
 /// so nothing leaves the process. WebKitGTK's script-message bridge is the
 /// alternative and does not deliver to the host here.
+#[cfg(feature = "webview")]
 const MESSAGE_SCHEME: &str = "trayscripter://message/";
 
-/// The popup document as a loadable URL.
-///
-/// `WebViewBuilder::with_html` renders an empty page on this WebKitGTK stack;
-/// a percent-encoded `data:` URL loads the same document and renders it.
-#[cfg(feature = "webview")]
-fn html_url(html: &str) -> String {
-    let mut url = String::from("data:text/html;charset=utf-8,");
-    for byte in html.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
-}
-
 /// The JSON message carried by a `MESSAGE_SCHEME` URL.
-pub fn message_from_url(url: &str) -> Option<String> {
+#[cfg(feature = "webview")]
+pub(crate) fn message_from_url(url: &str) -> Option<String> {
     let rest = url.strip_prefix(MESSAGE_SCHEME)?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     Some(percent_decode(rest))
 }
 
-fn percent_decode(input: &str) -> String {
+/// Decode `%XX` escapes; anything malformed stays literal.
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -165,30 +151,110 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// True where a rich menu can be drawn in our own popup: the `webview` feature
 /// is enabled and the platform can place a window (`macOS`/`Windows`, or a Linux
 /// session with `DISPLAY` set and `WAYLAND_DISPLAY` unset).
-pub fn menu_supported() -> bool {
+pub fn rich_supported() -> bool {
+    rich_unavailable_reason().is_none()
+}
+
+/// Why the rich renderer cannot run in this session, or `None` when it can.
+///
+/// The reason is carried into the log and the configuration page: a rich menu
+/// that silently arrives as a native one is a defect the user cannot diagnose.
+pub fn rich_unavailable_reason() -> Option<&'static str> {
     if !cfg!(feature = "webview") {
-        return false;
+        return Some("this build has no webview feature");
     }
-    // macOS and Windows give a borderless window per-pixel transparency, so the
-    // desktop shows through live. A Linux X11 session needs no compositor at
-    // all: the menu paints a grab of the screen instead, so it only needs a
-    // display to position a window on.
-    if cfg!(any(target_os = "macos", windows)) {
+    // Everything else is decided by trying: on Linux a menu process draws the
+    // menu on whatever display the toolkit actually connected to, whether the
+    // session arrived over ssh, Wayland, X11 or XWayland. The environment is a
+    // poor oracle here — a configuration window opens in sessions whose
+    // variables suggest no display at all — so a failure falls back to the
+    // native menu and says why, instead of being predicted up front.
+    None
+}
+
+/// True where the configuration window must run in its own process.
+///
+/// A WebKitGTK view attached to a `tao` window on a native Wayland session has
+/// taken the whole process down with `Error 71 (Protocol error) dispatching to
+/// Wayland display`. The page needs no `tao`: a plain GTK window in a separate
+/// process is the configuration every WebKitGTK application runs on Wayland, and
+/// a failure there cannot take the tray down with it.
+pub fn settings_window_is_separate() -> bool {
+    // Every Linux session, not only the ones that look like Wayland: a
+    // WebKitGTK view inside the tray's own process has taken the tray down with
+    // a Wayland protocol error, and no environment test predicts that reliably
+    // (a launch over ssh can carry the connection as an fd, a login shell can
+    // disagree with the session). The window costs one process; a dead tray
+    // costs everything. Without the feature there is no window at all, and the
+    // in-process path is what reports that, so the claim stays honest.
+    cfg!(all(target_os = "linux", feature = "webview"))
+}
+
+/// Keep a WebKitGTK view from killing the Wayland connection.
+///
+/// On Wayland, WebKitGTK's accelerated renderer creates its GL context in the
+/// middle of a frame; with the NVIDIA EGL stack that enables explicit sync on the
+/// surface, and the same frame is then committed from shared memory without an
+/// acquire point, so the compositor disconnects the client. GDK turns that into
+/// `Error 71 (Protocol error)` and `_exit(1)`. Upstream: WebKit 280210 and 324551
+/// (fixed in WebKitGTK 2.54.2; not in the ranges most distributions ship).
+///
+/// The recommended mitigation is `__NV_DISABLE_EXPLICIT_SYNC=1`, which keeps
+/// hardware acceleration. It must be set before the first webview exists.
+pub(crate) fn apply_webview_quirks() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() && nvidia_egl_present() {
+        std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        log::info!("webkit quirk: NVIDIA EGL found, explicit sync disabled");
+    }
+}
+
+/// True when the NVIDIA EGL stack is installed, wherever this system keeps it.
+fn nvidia_egl_present() -> bool {
+    if std::path::Path::new("/proc/driver/nvidia/version").exists() {
         return true;
     }
-    if cfg!(target_os = "linux") {
-        return non_empty_env("DISPLAY") && !non_empty_env("WAYLAND_DISPLAY");
-    }
-    false
+    const DIRS: [&str; 6] = [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/run/opengl-driver/lib",
+        "/run/opengl-driver-32/lib",
+        "/run/current-system/sw/lib",
+    ];
+    DIRS.iter().any(|dir| {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.filter_map(|entry| entry.ok()).any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("libEGL_nvidia")
+                })
+            })
+            .unwrap_or(false)
+    })
 }
 
-fn non_empty_env(key: &str) -> bool {
-    std::env::var_os(key).is_some_and(|value| !value.is_empty())
+/// True when the engine could not allocate its accelerated buffer: the page
+/// lays out, but nothing is ever painted, so a menu window stays empty.
+pub fn is_renderer_error(lines: &[String]) -> bool {
+    // Only the allocation failure counts: the engine prints `libEGL warning:
+    // egl: failed to create dri2 screen` routinely and still renders, and
+    // ending the process for it would restart a working menu.
+    lines.iter().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("failed to create gbm buffer")
+    })
 }
 
-/// True where an embedded document window can be created (`webview` feature).
-pub fn document_supported() -> bool {
-    cfg!(feature = "webview")
+pub fn is_wayland_display_error(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error 71") || lower.contains("protocol error") && lower.contains("wayland")
+    })
 }
 
 /// How the window shows what is behind the menu.
@@ -202,7 +268,10 @@ pub enum Backdrop {
 }
 
 /// A menu window: one surface covering a monitor.
-pub struct PopupSpec<'a> {
+// A build without the engine keeps the type so the call sites stay typed; the
+// fields are then never read, which is what the feature flag means.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) struct PopupSpec<'a> {
     pub plugin: &'a crate::plugin::Plugin,
     pub html: String,
     /// The monitor it covers, in physical pixels: x, y, width, height.
@@ -210,7 +279,9 @@ pub struct PopupSpec<'a> {
     /// That monitor's scale factor, which turns its physical size into the
     /// logical size the window is created with.
     pub factor: f64,
-    pub backdrop: Backdrop,
+    /// The backdrop, resolved for this monitor: the window mode and the picture
+    /// behind the panels were decided together, before the window existed.
+    pub plan: BackdropPlan,
     pub devtools: bool,
 }
 
@@ -232,6 +303,9 @@ pub struct MenuPopup {
     /// How this menu shows the desktop behind it, so presenting it again
     /// reflects the screen as it is now.
     pub backdrop: Backdrop,
+    /// True when the window itself is transparent: the desktop shows through it
+    /// and the page has nothing to paint behind the panels.
+    pub transparent: bool,
     pub monitor: (f64, f64, f64, f64),
 }
 
@@ -255,10 +329,7 @@ impl Anchor {
     }
 }
 
-/// The popup document as a loadable URL.
-///
-/// `WebViewBuilder::with_html` renders an empty page on this WebKitGTK stack;
-/// a percent-encoded `data:` URL loads the same document and renders it.
+/// A script that applies an engine zoom, keeping the page's own units.
 #[cfg(feature = "webview")]
 fn zoom_js(zoom: f64) -> String {
     format!(
@@ -267,8 +338,11 @@ fn zoom_js(zoom: f64) -> String {
     )
 }
 
+#[cfg(all(feature = "webview", target_os = "linux"))]
+use wry::WebViewBuilderExtUnix;
+
 #[cfg(feature = "webview")]
-pub use window::{apply_zoom, create_document, run_standalone, show_popup};
+pub(crate) use window::{apply_zoom, create_document, run_standalone, show_popup};
 
 #[cfg(feature = "webview")]
 thread_local! {
@@ -287,13 +361,13 @@ mod window {
     use tao::window::{Window, WindowBuilder};
 
     use super::{
-        html_url, message_from_url, zoom_js, Backdrop, Document, DocumentRequest, MenuPopup,
-        PopupSpec, SHARED_CONTEXT,
+        message_from_url, zoom_js, Backdrop, Document, DocumentRequest, MenuPopup, PopupSpec,
+        SHARED_CONTEXT,
     };
     use crate::app::UserEvent;
     use crate::plugin::Plugin;
 
-    fn build_window(
+    pub(super) fn build_window(
         target: &EventLoopWindowTarget<UserEvent>,
         title: &str,
         size: (f64, f64),
@@ -360,6 +434,14 @@ mod window {
         Ok(window)
     }
 
+    /// What a webview is asked to load.
+    pub(super) enum Page {
+        /// A document fetched from a URL.
+        Url(String),
+        /// A document written for this window.
+        Html(String),
+    }
+
     /// Create the webview for `window`.
     ///
     /// A document window navigates freely. A menu popup loads its document once
@@ -367,9 +449,9 @@ mod window {
     /// `trayscripter://message/…` navigation that `ipc` receives and the policy
     /// handler cancels. `page_load` reports finished document pages, so the app
     /// can re-apply scaling.
-    fn build_webview(
+    pub(super) fn build_webview(
         window: &Window,
-        url: &str,
+        page: Page,
         devtools: bool,
         ipc: Option<Box<dyn Fn(String) + Send>>,
         page_load: Option<Box<dyn Fn() + Send>>,
@@ -379,10 +461,16 @@ mod window {
         SHARED_CONTEXT.with(|slot| {
             let mut slot = slot.borrow_mut();
             let context = slot.get_or_insert_with(wry::WebContext::default);
-            let mut builder = wry::WebViewBuilder::new_with_web_context(context)
+            let builder = wry::WebViewBuilder::new_with_web_context(context)
                 .with_devtools(devtools)
-                .with_transparent(transparent)
-                .with_url(url);
+                .with_transparent(transparent);
+            // The document is handed to the engine, not fetched: the menu
+            // process loads its page the same way, so both paths exercise one
+            // loader.
+            let mut builder = match page {
+                Page::Url(url) => builder.with_url(url),
+                Page::Html(html) => builder.with_html(html),
+            };
             if let Some(script) = init_script {
                 // Runs at document start, so a backdrop or a zoom is in place
                 // before the first paint on every engine.
@@ -463,6 +551,11 @@ mod window {
         request: DocumentRequest,
         devtools: bool,
     ) -> Result<Document, String> {
+        // The engine reads the session's DPI once, when it is created, so it
+        // must be repaired before this window exists — in the tray too, not
+        // only in the menu and settings processes.
+        #[cfg(target_os = "linux")]
+        super::fix_screen_resolution();
         let title = format!("{} — trayscripter", plugin.name);
         let window = build_window(
             target,
@@ -479,7 +572,7 @@ mod window {
         });
         let webview = build_webview(
             &window,
-            &request.url,
+            Page::Url(request.url.clone()),
             devtools,
             None,
             Some(loaded),
@@ -503,15 +596,22 @@ mod window {
 
     /// Create the popup window and its webview, place it and show it.
     #[allow(clippy::too_many_arguments)]
-    pub fn show_popup(
+    pub(crate) fn show_popup(
         target: &EventLoopWindowTarget<UserEvent>,
         proxy: EventLoopProxy<UserEvent>,
         spec: PopupSpec<'_>,
     ) -> Result<MenuPopup, String> {
+        #[cfg(target_os = "linux")]
+        super::fix_screen_resolution();
         let factor = spec.factor.max(0.1);
         let (monitor_x, monitor_y, monitor_width, monitor_height) = spec.monitor;
         let size = (monitor_width / factor, monitor_height / factor);
-        let transparent = spec.backdrop == Backdrop::Transparent;
+        // The backdrop was resolved before this window existed, so the grab
+        // cannot include the menu and the page, the window mode and the picture
+        // behind the panels agree.
+        let transparent = spec.plan.transparent;
+        let init_script = spec.plan.script.clone();
+        let backdrop = spec.plan.backdrop;
         let window = build_window(target, &spec.plugin.name, size, true, transparent)?;
         let id = spec.plugin.id.clone();
         let messages = proxy.clone();
@@ -521,19 +621,9 @@ mod window {
                 message,
             });
         });
-        let url = html_url(&spec.html);
-        // Without a compositor the window cannot be transparent, so it carries
-        // a picture of the screen instead, taken before the window is mapped so
-        // it cannot include the menu itself. It is installed by an initialisation
-        // script, which runs before the first paint.
-        let init_script = if transparent {
-            None
-        } else {
-            Some(backdrop_script(spec.monitor))
-        };
         let webview = build_webview(
             &window,
-            &url,
+            Page::Html(spec.html.clone()),
             spec.devtools,
             Some(handler),
             None,
@@ -547,7 +637,8 @@ mod window {
             window,
             webview,
             plugin: spec.plugin.id.clone(),
-            backdrop: spec.backdrop,
+            backdrop,
+            transparent,
             monitor: spec.monitor,
         })
     }
@@ -558,20 +649,49 @@ mod window {
     /// transparent), so this is what makes the panels sit on the desktop
     /// instead of on black. It runs at document start and again on
     /// `DOMContentLoaded`, because the body may not exist yet.
-    fn backdrop_script(monitor: (f64, f64, f64, f64)) -> String {
-        let Some(uri) = grab_monitor(monitor) else {
-            log::debug!("cannot grab the screen for the menu backdrop");
-            return "document.addEventListener('DOMContentLoaded',()=>{\
-                    document.body.style.background='rgba(32,32,32,.85)';});"
-                .to_string();
-        };
+    pub(super) fn backdrop_script(monitor: (f64, f64, f64, f64)) -> Option<String> {
+        let uri = grab_monitor(monitor)?;
         log::debug!("menu backdrop painted: {} byte image", uri.len());
+        Some(paint_script(&uri))
+    }
+
+    /// The script that paints a picture of the screen behind the panels.
+    ///
+    /// It runs at document start and again on `DOMContentLoaded`, because the
+    /// body may not exist yet.
+    pub(super) fn paint_script(uri: &str) -> String {
         format!(
             "const paint=()=>{{document.body.style.backgroundImage=\"url('{uri}')\";\
              document.body.style.backgroundSize='100% 100%';\
              document.body.style.backgroundRepeat='no-repeat';}};\
              document.addEventListener('DOMContentLoaded',paint);"
         )
+    }
+
+    /// Where a window can be transparent because the platform composites it
+    /// itself: a failed screen grab costs the live desktop there rather than a
+    /// flat colour.
+    pub(super) const NATIVE_TRANSPARENCY: bool = cfg!(any(target_os = "macos", windows));
+
+    /// A backdrop for a surface that can be neither grabbed nor blended: a flat
+    /// dark sheet, so the panels are still legible on it. It is not the theme's
+    /// own `--bg`, because this script runs before the page knows the theme.
+    pub(super) fn flat_backdrop_script() -> String {
+        "document.addEventListener('DOMContentLoaded',()=>{\
+            document.body.style.background='rgba(32,32,32,.85)';});"
+            .to_string()
+    }
+
+    /// True when every pixel of a grab is the same: a monitor of one colour is a
+    /// refusal, not a desktop. The scan stops at the first difference, so a real
+    /// screen costs a few rows of it; only a genuinely flat one is read to the end.
+    pub(super) fn uniform(image: &image::RgbaImage) -> bool {
+        let mut pixels = image.pixels();
+        let Some(first) = pixels.next() else {
+            return true;
+        };
+        let first = *first;
+        !pixels.any(|pixel| *pixel != first)
     }
 
     /// The monitor as a PNG data URI, or `None` where it cannot be read.
@@ -581,7 +701,35 @@ mod window {
     /// be installed.
     fn grab_monitor(monitor: (f64, f64, f64, f64)) -> Option<String> {
         use base64::Engine;
-        let image = capture_monitor(monitor)?;
+        let Some(image) = capture_monitor(monitor) else {
+            // A failed grab is visible as a flat or live backdrop, but the
+            // reason is not: say what the user can do about it.
+            log::warn!(
+                "cannot read the screen for the menu backdrop{}; the menu shows the live desktop where that is possible, and a flat colour where it is not",
+                if cfg!(target_os = "macos") {
+                    " (macOS grants it under System Settings > Privacy & Security > Screen Recording)"
+                } else {
+                    ""
+                }
+            );
+            return None;
+        };
+        // On the platforms where a refusal is answered with an image instead of
+        // an error, one flat colour across a whole monitor is not a desktop:
+        // treating it as one would paint the menu with nothing and say why in no
+        // log line. An X11 screen is not checked this way — it can honestly be
+        // one colour, and there a grab that works returns the pixels.
+        if !cfg!(target_os = "linux") && uniform(&image) {
+            log::warn!(
+                "the screen came back as one flat colour, so it was not really read{}; the menu shows the live desktop instead",
+                if cfg!(target_os = "macos") {
+                    " (macOS grants it under System Settings > Privacy & Security > Screen Recording)"
+                } else {
+                    ""
+                }
+            );
+            return None;
+        }
         // The backdrop is static, so it is downscaled: that keeps the script
         // carrying it small, and CSS stretches it over the monitor again.
         const MAX_WIDTH: u32 = 640;
@@ -715,9 +863,14 @@ mod window {
                 .evaluate_script(&format!(
                     "document.getElementById('menu').innerHTML = {rows};\
                      document.body.className = '{class}';\
-                     if (typeof placeRoot === 'function') placeRoot();"
+                     if (typeof placeRoot === 'function') placeRoot();\
+                     if (typeof trayscripterDamage === 'function') trayscripterDamage();"
                 ))
-                .map_err(|e| format!("webview: {e}"))
+                .map_err(|e| format!("webview: {e}"))?;
+            // New rows are new pixels: an X11 window under a compositor shows
+            // only what it is told to damage.
+            self.redraw();
+            Ok(())
         }
 
         /// Show the menu again, on the monitor and anchor it belongs to now.
@@ -759,21 +912,36 @@ mod window {
             if self.backdrop == Backdrop::Screenshot && !self.window.is_visible() {
                 // A screenshot backdrop is re-taken for the monitor as it is
                 // now; the panels are not on screen, so they cannot appear in it.
-                let uri = grab_monitor(self.monitor);
-                let paint = match uri {
-                    Some(uri) => format!(
-                        "document.body.style.backgroundImage=\"url('{uri}')\";\
-                         document.body.style.backgroundSize='100% 100%';"
-                    ),
-                    None => "document.body.style.background='rgba(32,32,32,.85)';".to_string(),
-                };
-                if let Err(e) = self.evaluate(&paint) {
-                    log::debug!("cannot repaint the menu backdrop: {e}");
+                // A transparent window needs no painting: the desktop already
+                // shows through it.
+                if let Some(paint) = backdrop_script(self.monitor) {
+                    if let Err(e) = self.evaluate(&paint) {
+                        log::debug!("cannot repaint the menu backdrop: {e}");
+                    }
+                } else if !self.transparent {
+                    if let Err(e) = self.evaluate(&flat_backdrop_script()) {
+                        log::debug!("cannot repaint the menu backdrop: {e}");
+                    }
                 }
             }
             self.window.set_visible(true);
             self.window.set_focus();
         }
+
+        /// Redraw the whole engine surface: an X11 window under a compositor
+        /// shows only what it was told to damage, so a row update or a hover
+        /// that repaints two rows can leave the rest of the menu missing.
+        #[cfg(target_os = "linux")]
+        pub fn redraw(&mut self) {
+            use gtk::prelude::WidgetExt;
+            use wry::WebViewExtUnix;
+            self.webview.webview().queue_draw();
+        }
+
+        /// The page is drawn correctly wherever the compositor retains it, so
+        /// there is nothing to ask of the toolkit.
+        #[cfg(not(target_os = "linux"))]
+        pub fn redraw(&mut self) {}
 
         /// True while the menu is on screen.
         pub fn is_visible(&self) -> bool {
@@ -843,7 +1011,7 @@ mod window {
                 Event::NewEvents(StartCause::Init) => match build_standalone_window(target, size) {
                     Ok(window) => match build_webview(
                         &window,
-                        &url,
+                        Page::Url(url.clone()),
                         devtools,
                         None,
                         None,
@@ -877,6 +1045,49 @@ mod window {
 
 /// A build without the `webview` feature keeps the app's types and fallback
 /// paths intact; every window creation reports the missing support.
+#[cfg(feature = "webview")]
+/// The configuration window: the settings page, embedded.
+pub struct SettingsWindow {
+    pub window: tao::window::Window,
+    #[allow(dead_code)]
+    webview: wry::WebView,
+}
+
+/// Window and page of the configuration UI, without a display server of its
+/// own: it is a window of this process, like a menu popup.
+#[cfg(feature = "webview")]
+pub fn open_settings(
+    target: &tao::event_loop::EventLoopWindowTarget<crate::app::UserEvent>,
+    url: &str,
+    devtools: bool,
+) -> Result<SettingsWindow, String> {
+    let window = window::build_window(target, "trayscripter", (1000.0, 700.0), false, false)?;
+    let webview = window::build_webview(
+        &window,
+        window::Page::Url(url.to_string()),
+        devtools,
+        None,
+        None,
+        None,
+        false,
+    )?;
+    window.set_visible(true);
+    window.set_focus();
+    Ok(SettingsWindow { window, webview })
+}
+
+#[cfg(feature = "webview")]
+impl SettingsWindow {
+    pub fn focus(&self) {
+        self.window.set_visible(true);
+        self.window.set_focus();
+    }
+
+    pub fn id(&self) -> Option<tao::window::WindowId> {
+        Some(self.window.id())
+    }
+}
+
 #[cfg(not(feature = "webview"))]
 pub struct Document {
     pub window: tao::window::Window,
@@ -930,12 +1141,41 @@ pub fn create_document(
 }
 
 #[cfg(not(feature = "webview"))]
-pub fn show_popup(
+pub fn open_settings(
+    _target: &tao::event_loop::EventLoopWindowTarget<crate::app::UserEvent>,
+    _url: &str,
+    _devtools: bool,
+) -> Result<SettingsWindow, String> {
+    Err(NOT_COMPILED.to_string())
+}
+
+#[cfg(not(feature = "webview"))]
+pub struct SettingsWindow;
+
+#[cfg(not(feature = "webview"))]
+impl SettingsWindow {
+    pub fn focus(&self) {}
+
+    /// A build without the feature never creates a configuration window, so no
+    /// window event can match it.
+    pub fn id(&self) -> Option<tao::window::WindowId> {
+        None
+    }
+}
+
+#[cfg(not(feature = "webview"))]
+pub(crate) fn show_popup(
     _target: &tao::event_loop::EventLoopWindowTarget<crate::app::UserEvent>,
     _proxy: tao::event_loop::EventLoopProxy<crate::app::UserEvent>,
     _spec: PopupSpec<'_>,
 ) -> Result<MenuPopup, String> {
     Err(NOT_COMPILED.to_string())
+}
+
+/// A menu process is a Linux surface: elsewhere the tray draws the menu itself.
+#[cfg(not(all(feature = "webview", target_os = "linux")))]
+pub fn run_menu_window(_spec: &crate::control::MenuWindowSpec) -> anyhow::Result<()> {
+    anyhow::bail!("menu windows are a Linux feature")
 }
 
 #[cfg(not(feature = "webview"))]
@@ -949,6 +1189,1152 @@ pub fn run_standalone(
     _devtools: bool,
 ) -> anyhow::Result<()> {
     anyhow::bail!(NOT_COMPILED)
+}
+
+/// What the tray can ask the configuration window to do.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+enum Signal {
+    /// Focus, close, or a measured scale to apply.
+    Simple(String),
+}
+
+/// The surface a menu process draws on.
+///
+/// A Wayland client cannot place its own window, so a menu there needs a
+/// surface the compositor positions: the layer shell, which also composites the
+/// desktop behind it. Fullscreen is the fallback where the compositor has no
+/// layer shell, and X11 keeps the placement a window manager gives.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+mod menu_process {
+    use super::*;
+
+    /// The layer-shell entry points, loaded at run time.
+    ///
+    /// Linking them would make the binary refuse to start wherever the library
+    /// is absent; a menu that falls back to fullscreen is better than a tray
+    /// that cannot run.
+    struct LayerShell {
+        _handle: *mut libc::c_void,
+        is_supported: unsafe extern "C" fn() -> i32,
+        init_for_window: unsafe extern "C" fn(*mut libc::c_void),
+        set_layer: unsafe extern "C" fn(*mut libc::c_void, i32),
+        set_anchor: unsafe extern "C" fn(*mut libc::c_void, i32, i32),
+        set_exclusive_zone: unsafe extern "C" fn(*mut libc::c_void, i32),
+        set_keyboard_mode: unsafe extern "C" fn(*mut libc::c_void, i32),
+        set_monitor: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void),
+    }
+
+    impl LayerShell {
+        fn load() -> Option<Self> {
+            use std::ffi::{c_char, c_void, CString};
+            let name = CString::new("libgtk-layer-shell.so.0").ok()?;
+            let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+            if handle.is_null() {
+                log::debug!("libgtk-layer-shell.so.0 is not available");
+                return None;
+            }
+            unsafe fn symbol(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
+                let name = std::ffi::CString::new(name).ok()?;
+                let found = libc::dlsym(handle, name.as_ptr().cast::<c_char>());
+                (!found.is_null()).then_some(found)
+            }
+            unsafe {
+                let entry = |name: &str| symbol(handle, name);
+                Some(Self {
+                    _handle: handle,
+                    is_supported: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn() -> i32,
+                    >(entry("gtk_layer_is_supported")?),
+                    init_for_window: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void),
+                    >(entry("gtk_layer_init_for_window")?),
+                    set_layer: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void, i32),
+                    >(entry("gtk_layer_set_layer")?),
+                    set_anchor: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void, i32, i32),
+                    >(entry("gtk_layer_set_anchor")?),
+                    set_exclusive_zone: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void, i32),
+                    >(entry(
+                        "gtk_layer_set_exclusive_zone",
+                    )?),
+                    // The mode-taking call replaced the boolean one; a library
+                    // that only has the boolean refuses mode values with a
+                    // warning.
+                    set_keyboard_mode: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void, i32),
+                    >(entry("gtk_layer_set_keyboard_mode")?),
+                    set_monitor: std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void),
+                    >(entry("gtk_layer_set_monitor")?),
+                })
+            }
+        }
+    }
+
+    // gtk-layer-shell's own enum values.
+    const LAYER_OVERLAY: i32 = 3;
+    const EDGE_LEFT: i32 = 0;
+    const EDGE_RIGHT: i32 = 1;
+    const EDGE_TOP: i32 = 2;
+    const EDGE_BOTTOM: i32 = 3;
+    const KEYBOARD_ON_DEMAND: i32 = 2;
+
+    /// Which surface a menu process ends up drawing on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Surface {
+        LayerShell,
+        Fullscreen,
+        X11,
+    }
+
+    pub(super) fn wayland_display() -> bool {
+        // The window runs on Wayland only if GDK says so; a Wayland variable in
+        // the environment of an X11 backend would pick the wrong surface.
+        use gtk::glib::object::ObjectExt;
+        gtk::gdk::Display::default()
+            .map(|display| display.type_().name() == "GdkWaylandDisplay")
+            .unwrap_or(false)
+    }
+
+    /// Whether the page stays transparent, letting the compositor show the
+    /// desktop behind it.
+    ///
+    /// `auto` is transparent on every surface that composites: a layer surface,
+    /// a fullscreen window whose toolkit talks to Wayland, and an X11 window
+    /// under a compositing desktop. A fullscreen window with an X11 toolkit, and
+    /// an X11 window with no compositor behind it, carry a grab of the screen
+    /// instead. `screenshot` is opaque once there is a picture to paint (the
+    /// tray's portal grab, or this process's own X11 grab) and transparent until
+    /// one exists, because an opaque window with nothing painted on it shows the
+    /// engine's grey.
+    pub(super) fn backdrop_is_transparent(
+        backdrop: &str,
+        surface: Surface,
+        toolkit_on_wayland: bool,
+        composited: bool,
+        has_picture: bool,
+        direct: bool,
+    ) -> bool {
+        match backdrop {
+            "transparent" => true,
+            "screenshot" => !(has_picture || direct),
+            _ => {
+                surface == Surface::LayerShell
+                    || (surface == Surface::Fullscreen && toolkit_on_wayland)
+                    || (surface == Surface::X11 && composited)
+            }
+        }
+    }
+
+    fn pick_surface(requested: &str, layer_shell: Option<&LayerShell>) -> Surface {
+        let layer_supported = layer_shell
+            .map(|api| unsafe { (api.is_supported)() != 0 })
+            .unwrap_or(false);
+        match requested {
+            "layer-shell" if layer_supported => Surface::LayerShell,
+            "fullscreen" => Surface::Fullscreen,
+            "x11" => Surface::X11,
+            "layer-shell" => {
+                log::warn!("this compositor has no layer shell; the menu uses a fullscreen window");
+                Surface::Fullscreen
+            }
+            _ => {
+                if !wayland_display() {
+                    Surface::X11
+                } else if layer_supported {
+                    Surface::LayerShell
+                } else {
+                    log::warn!(
+                        "this compositor has no layer shell; the menu uses a fullscreen window"
+                    );
+                    Surface::Fullscreen
+                }
+            }
+        }
+    }
+
+    /// Run one menu: a menu process shows a plugin's rich menu and reports what
+    /// the person chose, then exits.
+    pub fn run(spec: &crate::control::MenuWindowSpec) -> anyhow::Result<()> {
+        use gtk::prelude::{ContainerExt, GtkWindowExt, MonitorExt, WidgetExt};
+
+        // The same renderer mitigations the configuration window applies: they
+        // must land before the toolkit and the engine start. Error 71 is what
+        // their absence costs on a Wayland session with the NVIDIA EGL stack.
+        apply_webview_quirks();
+        gtk::init().map_err(|e| anyhow::anyhow!("gtk: {e}"))?;
+        // The session's DPI decides the engine's device pixel ratio, and the
+        // engine reads it once, when it is created: correct it before anything
+        // else exists, or the page lays out in a negative viewport.
+        fix_screen_resolution();
+        if spec.fix_resolution {
+            use gtk::prelude::GtkSettingsExt;
+            if let Some(settings) = gtk::Settings::default() {
+                settings.set_gtk_xft_dpi(96 * 1024);
+            }
+            if let Some(screen) = gtk::gdk::Screen::default() {
+                screen.set_resolution(96.0);
+            }
+            log::warn!("menu process: pinning the DPI to 96 before the engine starts");
+        }
+        log::info!(
+            "menu process: base font {}px from the desktop settings",
+            system_font_px()
+        );
+        let layer_shell = LayerShell::load();
+        let mut surface = pick_surface(&spec.surface, layer_shell.as_ref());
+        if surface == Surface::X11 && wayland_display() {
+            // The request said X11 and the toolkit answered Wayland (no usable
+            // X display, or GDK preferred the session). Calling that surface X11
+            // would apply X11 workarounds to a window the compositor already
+            // retains, so ask for what the session can actually do.
+            log::warn!(
+                "menu_surface asked for X11 but this process is on Wayland; using the Wayland surface"
+            );
+            surface = pick_surface("auto", layer_shell.as_ref());
+        }
+        log::info!(
+            "menu process: surface {surface:?}, backdrop {:?}",
+            spec.backdrop
+        );
+
+        let (monitor_x, monitor_y, monitor_width, monitor_height) = spec.monitor;
+        let factor = spec.factor.max(0.1);
+        // An X11 window is drawn in device pixels whatever the desktop scale is
+        // ("scaled by the system" makes the compositor upscale the whole window),
+        // so it covers the monitor's physical size; a Wayland surface is laid
+        // out in logical pixels and the compositor scales it.
+        let x_screen = if surface == Surface::X11 {
+            gtk::gdk::Screen::default()
+                .and_then(|screen| screen.root_window())
+                .map(|root| {
+                    let (_, _, width, height) = root.geometry();
+                    (f64::from(width), f64::from(height))
+                })
+        } else {
+            None
+        };
+        // An X11 client draws into the X server's own pixels, which are the
+        // monitor's physical size on one setup and its logical size on another
+        // ("scaled by the system" leaves the server logical and upscales the
+        // window). The document has to be laid out in whichever it is.
+        let device_pixels = x_screen.is_some_and(|(width, _)| width >= monitor_width - 1.0);
+        let size = match x_screen {
+            Some(size) => size,
+            None => (monitor_width / factor, monitor_height / factor),
+        };
+
+        // An X11 menu is override-redirect: the desktop must neither move,
+        // decorate, list nor stack it — a managed window stayed beneath a
+        // playing video, which is exactly what a menu must never do.
+        let window = gtk::Window::new(match surface {
+            Surface::X11 => gtk::WindowType::Popup,
+            _ => gtk::WindowType::Toplevel,
+        });
+        window.set_decorated(false);
+        window.set_app_paintable(true);
+        window.set_default_size(size.0 as i32, size.1 as i32);
+        if let Some(visual) = GtkWindowExt::screen(&window).and_then(|screen| screen.rgba_visual())
+        {
+            window.set_visual(Some(&visual));
+        }
+        window.connect_destroy(|_| gtk::main_quit());
+        // A menu belongs above every other window, must not appear in the task
+        // switcher, and is nobody's document: a plain window let the desktop
+        // keep drawing over it, so the menu was mapped but invisible.
+        if surface == Surface::X11 {
+            window.set_skip_taskbar_hint(true);
+            window.set_skip_pager_hint(true);
+            window.set_keep_above(true);
+            // A menu, not a document: a popup-menu window has no decorations
+            // and no place in the task switcher.
+            window.set_type_hint(gtk::gdk::WindowTypeHint::PopupMenu);
+            window.set_decorated(false);
+        }
+
+        let display = gtk::gdk::Display::default();
+        let monitor = display.as_ref().and_then(|display| {
+            (0..display.n_monitors()).find_map(|index| {
+                let monitor = display.monitor(index)?;
+                let geometry = monitor.geometry();
+                let matches = (f64::from(geometry.x()) - monitor_x).abs() < 2.0
+                    && (f64::from(geometry.y()) - monitor_y).abs() < 2.0;
+                matches.then_some(monitor)
+            })
+        });
+        match surface {
+            Surface::LayerShell => {
+                let api = layer_shell.as_ref().expect("layer shell chose itself");
+                // GObject's own pointer is the GtkWindow pointer.
+                use gtk::glib::object::ObjectType;
+                let raw = window.as_ptr().cast::<libc::c_void>();
+                unsafe {
+                    (api.init_for_window)(raw);
+                    (api.set_layer)(raw, LAYER_OVERLAY);
+                    for edge in [EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM] {
+                        (api.set_anchor)(raw, edge, 1);
+                    }
+                    (api.set_exclusive_zone)(raw, 0);
+                    // Keys belong to the menu only while it has the focus, so a
+                    // menu process that dies cannot hold the keyboard.
+                    (api.set_keyboard_mode)(raw, KEYBOARD_ON_DEMAND);
+                    if let Some(monitor) = &monitor {
+                        let pointer = monitor.as_ptr().cast::<libc::c_void>();
+                        (api.set_monitor)(raw, pointer);
+                    }
+                }
+            }
+            // Fullscreen and X11 placement happen once the window is mapped:
+            // asked for before that, the toolkit maps a window with no
+            // allocation and the page paints nothing at all.
+            Surface::Fullscreen | Surface::X11 => {}
+        }
+
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        container.set_app_paintable(true);
+        container.set_vexpand(true);
+        container.set_hexpand(true);
+        window.add(&container);
+
+        let endpoint = spec.endpoint.clone();
+        let plugin = spec.plugin.clone();
+        let transport = {
+            let endpoint = endpoint.clone();
+            let plugin = plugin.clone();
+            move |message: String| {
+                let close = matches!(parse_ipc(&message), Some(IpcMessage::Close));
+                match crate::control::send(
+                    &endpoint,
+                    &crate::control::ControlRequest::MenuEvent {
+                        plugin: plugin.clone(),
+                        message,
+                    },
+                ) {
+                    Ok(crate::control::ControlResponse::Error { message }) => {
+                        log::warn!("menu action refused: {message}")
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("cannot report the menu action: {e}"),
+                }
+                if close {
+                    gtk::glib::idle_add_local_once(gtk::main_quit);
+                }
+            }
+        };
+        let handler: Box<dyn Fn(String) + Send> = Box::new(transport);
+        // A surface that cannot show the desktop behind it needs a page with a
+        // background of its own; that must be part of the document, because
+        // touching the DOM while the parser runs discards the document.
+        //
+        // What each surface gives:
+        // * a layer surface composites, so the page stays transparent and the
+        //   desktop shows live behind it;
+        // * a fullscreen surface is only as good as the compositor behind it:
+        //   Mutter keeps drawing the desktop below it, so the page stays
+        //   transparent there too, while a compositor that stops drawing what a
+        //   fullscreen window covers (sway) leaves the panels over black — still
+        //   better than painting the theme over a desktop that does show;
+        // * an X11 window composites only under a compositing desktop (which a
+        //   Wayland session always has), so it is transparent there and carries
+        //   a grab of the screen otherwise — XWayland's root window shows only
+        //   X11 clients, so that grab is useless under Wayland.
+        //
+        // A Wayland screen is read through the desktop portal, which only the
+        // tray may ask: the permission belongs to the application, and this
+        // process comes and goes. The question is asked whatever surface this
+        // menu is drawn on — an X11 surface inside a Wayland session cannot
+        // grab either, and the tray is what knows the difference.
+        let (picture, direct) = match spec.backdrop.as_str() {
+            "screenshot" => match crate::control::send(
+                &endpoint,
+                &crate::control::ControlRequest::MenuBackdrop {
+                    monitor: spec.monitor,
+                },
+            ) {
+                Ok(crate::control::ControlResponse::Backdrop { uri, direct }) => (uri, direct),
+                Ok(other) => {
+                    log::debug!("the tray answered the backdrop request with {other:?}");
+                    // Without the tray there is no answer about this session:
+                    // painting XWayland's root would put black over a desktop
+                    // that shows through the window anyway.
+                    (None, false)
+                }
+                Err(e) => {
+                    log::warn!("cannot ask the tray for the menu backdrop: {e}");
+                    (None, false)
+                }
+            },
+            _ => (None, !wayland_display()),
+        };
+        let transparent_backdrop = backdrop_is_transparent(
+            spec.backdrop.as_str(),
+            surface,
+            wayland_display(),
+            spec.composited,
+            picture.is_some(),
+            direct,
+        );
+        if spec.backdrop == "screenshot" && transparent_backdrop {
+            log::warn!(
+                "menu_backdrop = screenshot has no picture of this screen yet; the menu is transparent"
+            );
+        }
+        let opaque = !transparent_backdrop;
+        let html = match crate::control::send(
+            &endpoint,
+            &crate::control::ControlRequest::MenuDocument {
+                plugin: plugin.clone(),
+                opaque,
+                device_pixels,
+                damage: surface == Surface::X11,
+            },
+        ) {
+            Ok(crate::control::ControlResponse::MenuHtml { html }) => html,
+            Ok(crate::control::ControlResponse::Error { message }) => {
+                anyhow::bail!("cannot build the menu: {message}")
+            }
+            Ok(other) => anyhow::bail!("unexpected menu document response: {other:?}"),
+            Err(e) => anyhow::bail!("cannot ask the tray for the menu: {e}"),
+        };
+        let transparent = !opaque;
+        // The same grab the in-process popup paints behind its panels: the
+        // screen as it was before this window appeared. Wayland cannot be
+        // grabbed, so there it is left to the compositor instead.
+        let backdrop = match &picture {
+            // The portal's picture, cropped for this monitor by the tray.
+            Some(uri) => {
+                log::info!("menu backdrop painted from the tray: {} bytes", uri.len());
+                Some(window::paint_script(uri))
+            }
+            None if opaque && direct => {
+                // The grab can still fail (no readable screen). A composited
+                // desktop shows through instead; only a window that cannot be
+                // transparent keeps the flat sheet.
+                window::backdrop_script(spec.monitor)
+                    .or_else(|| (!spec.composited).then(window::flat_backdrop_script))
+            }
+            None => None,
+        };
+        use wry::WebViewBuilderExtUnix;
+        let mut builder = wry::WebViewBuilder::new()
+            .with_devtools(spec.devtools)
+            .with_transparent(transparent);
+        if let Some(script) = backdrop {
+            builder = builder.with_initialization_script(&script);
+        }
+        let webview = builder
+            .with_html(&html)
+            .with_navigation_handler(move |url| {
+                if let Some(message) = message_from_url(&url) {
+                    handler(message);
+                    return false;
+                }
+                true
+            })
+            .build_gtk(&container)
+            .map_err(|e| anyhow::anyhow!("webview: {e}"))?;
+
+        let engine_widget = {
+            use wry::WebViewExtUnix;
+            webview.webview()
+        };
+        let page = std::rc::Rc::new(webview);
+        // The page judges itself: a viewport or ratio that is not a sane
+        // positive number means the session's DPI broke the engine's ratio. A
+        // wrong ratio cannot be worked around inside a page, so the process
+        // leaves with `EXIT_UNUSABLE_VIEWPORT` and the tray's supervisor
+        // respawns it with the DPI pinned, then on another surface.
+        {
+            let (reports, received) = std::sync::mpsc::channel::<Option<String>>();
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            {
+                let webview = std::rc::Rc::clone(&page);
+                let reports = reports.clone();
+                let done = std::rc::Rc::clone(&done);
+                gtk::glib::timeout_add_local(std::time::Duration::from_millis(1200), move || {
+                    if done.get() {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    let reports = reports.clone();
+                    let _ = webview.evaluate_script_with_callback(
+                        "(function(){var m=document.getElementById('menu');var r=m?m.getBoundingClientRect():null;var cs=m?getComputedStyle(m):null;return JSON.stringify({dpr:devicePixelRatio,sw:screen.width,w:innerWidth,h:innerHeight,zoom:getComputedStyle(document.body).zoom,body:document.body?document.body.innerHTML.length:-1,nodes:m?m.children.length:-1,anchor:m?m.getAttribute('data-anchor'):null,rect:r?[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)]:null,bg:cs?cs.backgroundColor:null,fg:cs?cs.color:null});})()",
+                        move |value| {
+                            log::info!("menu page state: {value}");
+                            // The engine hands back a JSON string holding the
+                            // report, so it is decoded twice.
+                            let state = serde_json::from_str::<serde_json::Value>(&value)
+                                .ok()
+                                .and_then(|outer| match outer {
+                                    serde_json::Value::String(inner) => {
+                                        serde_json::from_str::<serde_json::Value>(&inner).ok()
+                                    }
+                                    other => Some(other),
+                                });
+                            let width = state
+                                .as_ref()
+                                .and_then(|state| state.get("w")?.as_f64());
+                            let ratio = state
+                                .as_ref()
+                                .and_then(|state| state.get("dpr")?.as_f64());
+                            let broken = width.is_none_or(|width| width <= 0.0)
+                                || !ratio.is_some_and(|ratio| ratio > 0.0);
+                            let _ = reports.send(broken.then(|| {
+                                format!("viewport {width:?} at engine ratio {ratio:?}")
+                            }));
+                        },
+                    );
+                    gtk::glib::ControlFlow::Continue
+                });
+            }
+            let done_for_actor = std::rc::Rc::clone(&done);
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+                let Ok(report) = received.try_recv() else {
+                    return gtk::glib::ControlFlow::Continue;
+                };
+                let Some(report) = report else {
+                    done_for_actor.set(true);
+                    return gtk::glib::ControlFlow::Break;
+                };
+                log::warn!(
+                    "menu process: {report}; the DPI must be right before the engine starts, asking for a respawn"
+                );
+                std::process::exit(EXIT_UNUSABLE_VIEWPORT);
+            });
+        }
+        // Later runs of the plugin change the rows: the menu follows them.
+        let endpoint = endpoint.clone();
+        let plugin = plugin.clone();
+        let webview = std::rc::Rc::clone(&page);
+        let engine_for_rows = engine_widget.clone();
+        let mut applied = String::new();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(700), move || {
+            let rows = crate::control::send(
+                &endpoint,
+                &crate::control::ControlRequest::MenuRows {
+                    plugin: plugin.clone(),
+                },
+            );
+            match rows {
+                Ok(crate::control::ControlResponse::Rows { rows, dark }) if rows != applied => {
+                    let quoted = serde_json::to_string(&rows).unwrap_or_default();
+                    let class = if dark {
+                        "trayscripter-dark"
+                    } else {
+                        "trayscripter-light"
+                    };
+                    match webview.evaluate_script(&format!(
+                        "document.getElementById('menu').innerHTML = {quoted};\
+                             document.body.className = '{class}';\
+                             if (typeof placeRoot === 'function') placeRoot();\
+                             if (typeof trayscripterDamage === 'function') trayscripterDamage();"
+                    )) {
+                        Ok(()) => {
+                            // The rows are on screen; the next poll may skip
+                            // them. New rows are new pixels, and an X11 surface
+                            // under a compositor shows only what it is told to
+                            // damage.
+                            applied = rows;
+                            use gtk::prelude::WidgetExt;
+                            engine_for_rows.queue_draw();
+                        }
+                        // Not applied, so `applied` stays behind and the next
+                        // poll tries again instead of leaving stale rows.
+                        Err(e) => log::warn!("menu process: cannot update the rows: {e}"),
+                    }
+                }
+                Ok(crate::control::ControlResponse::Error { message }) => {
+                    log::warn!("menu process: the tray refused the rows: {message}");
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("menu process: cannot ask the tray for the rows: {e}"),
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+
+        window.show_all();
+        match surface {
+            Surface::Fullscreen => {
+                // No layer shell: fill the output the menu belongs to. The
+                // page decides whether it is transparent (see
+                // `backdrop_is_transparent`): a compositor may keep drawing the
+                // desktop beneath a fullscreen window or stop doing so.
+                let screen = GtkWindowExt::screen(&window);
+                let index =
+                    display
+                        .as_ref()
+                        .zip(monitor.as_ref())
+                        .and_then(|(display, monitor)| {
+                            (0..display.n_monitors())
+                                .find(|index| display.monitor(*index).as_ref() == Some(monitor))
+                        });
+                match (screen, index) {
+                    (Some(screen), Some(index)) => window.fullscreen_on_monitor(&screen, index),
+                    _ => window.fullscreen(),
+                }
+            }
+            Surface::X11 => {
+                window.move_(monitor_x as i32, monitor_y as i32);
+                // Mapped is not the same as visible: raise it over whatever the
+                // desktop was showing.
+                window.present();
+                if let Some(gdk_window) = window.window() {
+                    gdk_window.raise();
+                    // Override-redirect takes no input focus by itself, so the
+                    // menu grabs the pointer and keyboard: Escape and a click
+                    // outside both belong to it until it closes.
+                    if let Some(display) = gtk::gdk::Display::default() {
+                        if let Some(seat) = display.default_seat() {
+                            use gtk::gdk::prelude::SeatExt;
+                            seat.grab(
+                                &gdk_window,
+                                gtk::gdk::SeatCapabilities::ALL,
+                                // Event owners: our own children (the webview)
+                                // must keep receiving motion and clicks; only
+                                // events for other windows come here.
+                                true,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            Surface::LayerShell => {}
+        }
+        // A surface that claims an opaque region tells the compositor it need
+        // not blend anything beneath it, which would hide the desktop behind
+        // the menu. Neither the window nor the webview may claim it.
+        {
+            use gtk::prelude::WidgetExt as _;
+            let mut windows = Vec::new();
+            if let Some(gdk_window) = window.window() {
+                windows.push(gdk_window);
+            }
+            for child in container.children() {
+                if let Some(gdk_window) = child.window() {
+                    windows.push(gdk_window);
+                }
+            }
+            for gdk_window in windows {
+                gdk_window.set_opaque_region(Some(&gtk::cairo::Region::create()));
+            }
+        }
+        {
+            use gtk::prelude::{GtkSettingsExt, WidgetExt};
+            let scale = window.scale_factor();
+            let resolution = gtk::gdk::Screen::default().map(|screen| screen.resolution());
+            let xft = gtk::Settings::default().map(|settings| settings.gtk_xft_dpi());
+            log::info!(
+                "menu process: {surface:?} window shown, webview loaded (scale {scale}, screen resolution {resolution:?}, gtk-xft-dpi {xft:?})"
+            );
+        }
+        // The page placed itself before the surface had its final size; place
+        // it again now that the window is where it belongs.
+        {
+            let webview = std::rc::Rc::clone(&page);
+            let window = window.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                let _ =
+                    webview.evaluate_script("if (typeof placeRoot === 'function') placeRoot();");
+                if let Some(gdk_window) = window.window() {
+                    gdk_window.invalidate_rect(None, true);
+                }
+            });
+        }
+        gtk::main();
+        Ok(())
+    }
+}
+
+/// A build without the engine has no configuration window process.
+#[cfg(not(all(feature = "webview", target_os = "linux")))]
+pub fn run_settings_window() -> anyhow::Result<()> {
+    anyhow::bail!("the configuration window needs the webview feature")
+}
+
+/// The configuration window process: ask the tray for a one-use page URL and
+/// show it.
+///
+/// The URL is fetched over the control protocol through the endpoint file
+/// (0600), so this process's command line carries no credential — and the URL it
+/// receives is spent the moment this window loads it.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub fn run_settings_window() -> anyhow::Result<()> {
+    let endpoint = crate::control::read_endpoint()
+        .map_err(|e| anyhow::anyhow!("no running tray to ask for a page: {e}"))?;
+    let url = match crate::control::send(&endpoint, &crate::control::ControlRequest::SettingsPage)
+        .map_err(|e| anyhow::anyhow!("cannot reach the tray: {e}"))?
+    {
+        crate::control::ControlResponse::SettingsUrl { url } => url,
+        crate::control::ControlResponse::Error { message } => anyhow::bail!("{message}"),
+        other => anyhow::bail!("unexpected answer from the tray: {other:?}"),
+    };
+    run_settings_window_with(&url)
+}
+
+/// The menu process could not lay out a page: its surface gives a nonsense
+/// device pixel ratio, and the tray should retry on another kind of surface.
+pub const EXIT_UNUSABLE_VIEWPORT: i32 = 3;
+
+/// The desktop's UI font size in CSS pixels, as GTK sees it.
+///
+/// A hardcoded size ignores every user who changed theirs: KDE, GNOME and X11
+/// sessions each publish a font name with a point size and a DPI, and GTK
+/// resolves both. The value is clamped, because a bad session setting must not
+/// produce an unreadable menu.
+pub fn system_font_px() -> f32 {
+    #[cfg(all(feature = "webview", target_os = "linux"))]
+    {
+        use gtk::prelude::GtkSettingsExt;
+        // The CLI (`--render-menu`, `--render-settings`) renders a document
+        // without a toolkit: `gtk::Settings::default` panics until GTK is up, so
+        // the neutral size is the answer there rather than a crash.
+        if !gtk::is_initialized() {
+            return 13.0;
+        }
+        if let Some(settings) = gtk::Settings::default() {
+            // `gtk-font-name` is "Family 10" or "Family Medium Italic 10".
+            let points = settings
+                .gtk_font_name()
+                .and_then(|name| name.rsplit(' ').next().map(str::to_string))
+                .and_then(|size| size.parse::<f32>().ok());
+            // `gtk-xft-dpi` is in 1024ths of a point per inch, -1 when unknown.
+            // It describes X11's own scaling; on Wayland the compositor scales
+            // the finished surface, so applying it there would double it.
+            use gtk::glib::object::ObjectExt;
+            let display = gtk::gdk::Display::default();
+            let on_wayland = display
+                .as_ref()
+                .map(|display| display.type_().name() == "GdkWaylandDisplay")
+                .unwrap_or(false);
+            log::debug!(
+                "font: display {:?} wayland {on_wayland} xft-dpi {}",
+                display.as_ref().map(|display| display.type_().name()),
+                settings.gtk_xft_dpi()
+            );
+            let dpi = settings.gtk_xft_dpi();
+            let scale = if dpi > 0 && !on_wayland {
+                f64::from(dpi) / 1024.0 / 96.0
+            } else {
+                1.0
+            };
+            if let Some(points) = points {
+                let px = points * 96.0 / 72.0 * scale as f32;
+                if px.is_finite() {
+                    return px.clamp(9.0, 40.0);
+                }
+            }
+        }
+        13.0
+    }
+    #[cfg(not(all(feature = "webview", target_os = "linux")))]
+    {
+        13.0
+    }
+}
+
+/// What a menu shows behind its panels, resolved for one screen.
+///
+/// The window mode, the page's own background and the picture painted into it
+/// have to agree, so they are decided together — before the window exists,
+/// which also keeps the menu itself out of the grab.
+// Same as `PopupSpec`: the plan exists for the typed call in every build, and
+// only the engine build reads its fields.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+pub(crate) struct BackdropPlan {
+    pub backdrop: Backdrop,
+    /// True when the window and its page are transparent: the desktop shows
+    /// through live and the page has nothing to paint behind the panels.
+    pub transparent: bool,
+    /// The script that paints the screen behind the panels, where there is one.
+    pub script: Option<String>,
+}
+
+/// Resolves a backdrop for `monitor`.
+///
+/// A screenshot is only a backdrop where the screen can actually be read. Where
+/// it cannot and the desktop composites the window, the menu shows the desktop
+/// live; where neither is possible, it carries the flat dark sheet.
+pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -> BackdropPlan {
+    #[cfg(feature = "webview")]
+    {
+        if backdrop == Backdrop::Transparent {
+            return BackdropPlan {
+                backdrop,
+                transparent: true,
+                script: None,
+            };
+        }
+        match window::backdrop_script(monitor) {
+            Some(script) => BackdropPlan {
+                backdrop,
+                transparent: false,
+                script: Some(script),
+            },
+            // A grab that could not be taken costs the live desktop where the
+            // desktop composites the window, and a flat sheet only where
+            // transparency would paint the buffer's leftovers.
+            None if window::NATIVE_TRANSPARENCY || screen_composited() => BackdropPlan {
+                backdrop,
+                transparent: true,
+                script: None,
+            },
+            None => BackdropPlan {
+                backdrop,
+                transparent: false,
+                script: Some(window::flat_backdrop_script()),
+            },
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    {
+        let _ = monitor;
+        BackdropPlan {
+            backdrop,
+            transparent: backdrop == Backdrop::Transparent,
+            script: None,
+        }
+    }
+}
+
+/// True where the page must damage its whole viewport on hover.
+///
+/// An X11 window only repaints what it is told to damage, whether or not a
+/// compositor sits above it, so this follows the window the toolkit will make —
+/// not the session. An X11 window inside a Wayland session (XWayland) needs the
+/// workaround just as much as one on an X server, while a Wayland surface
+/// composites correctly and must not be damaged.
+pub fn x11_damage_needed() -> bool {
+    cfg!(target_os = "linux") && !session_is_wayland()
+}
+
+/// True where the desktop composites the window, so a transparent one shows
+/// what is behind it.
+///
+/// A Wayland session always composites. An X11 session does only with a
+/// compositing manager, which GDK can answer.
+#[cfg(not(target_os = "linux"))]
+pub fn screen_composited() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub fn screen_composited() -> bool {
+    if session_is_wayland() {
+        return true;
+    }
+    #[cfg(feature = "webview")]
+    {
+        if !gtk::is_initialized() {
+            return false;
+        }
+        gtk::gdk::Screen::default().is_some_and(|screen| screen.is_composited())
+    }
+    // Without the engine there is no toolkit to ask, and no menu either.
+    #[cfg(not(feature = "webview"))]
+    {
+        false
+    }
+}
+
+/// True where the screen can be read for a screenshot backdrop.
+///
+/// Wayland forbids it by design — a client sees only its own windows — and an
+/// X11 window inside a Wayland session can only read XWayland's root, which
+/// shows no Wayland-native window at all. Neither can produce the desktop, so
+/// the surface stays transparent there (unless a portal picture is painted
+/// into it) and the compositor shows what it draws behind the window. macOS and
+/// Windows can grab; macOS only once the user has granted Screen Recording,
+/// which is discovered by trying.
+pub fn screen_grab_possible() -> bool {
+    !(cfg!(target_os = "linux") && session_is_wayland())
+}
+
+/// Whether the toolkit this process drew with talks to a Wayland compositor.
+///
+/// This is the window's own answer: the display the toolkit drew with. It is
+/// also what [`session_is_wayland`] answers whenever a toolkit exists, because
+/// the session's other marks (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`) can be absent
+/// while the window is still a Wayland one. The damage workaround and whether a
+/// screen grab can work ([`screen_grab_possible`]) follow it; without a toolkit
+/// both fall back to the environment.
+#[cfg(not(target_os = "linux"))]
+pub fn toolkit_is_wayland() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn toolkit_is_wayland() -> bool {
+    #[cfg(feature = "webview")]
+    {
+        use gtk::glib::object::ObjectExt;
+        // Without a toolkit there is no window to ask; the session decides.
+        if !gtk::is_initialized() {
+            return session_is_wayland();
+        }
+        gtk::gdk::Display::default()
+            .is_some_and(|display| display.type_().name() == "GdkWaylandDisplay")
+    }
+    // Without the engine the window is whatever the session offers.
+    #[cfg(not(feature = "webview"))]
+    {
+        session_is_wayland()
+    }
+}
+
+/// Whether this process talks to a Wayland compositor.
+pub fn session_is_wayland() -> bool {
+    // The toolkit answers where there is one: a session can hand a client a
+    // `WAYLAND_SOCKET` instead of a display name, and the compositor that owns
+    // the keyboard is the one the process actually drew with. Without a toolkit
+    // (a `--no-default-features` build, the CLI paths) the environment is all
+    // there is — a build that grabbed through X11 on a Wayland session could
+    // never see a shortcut fire.
+    #[cfg(all(feature = "webview", target_os = "linux"))]
+    if gtk::is_initialized() {
+        return toolkit_is_wayland();
+    }
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// True where the tray may draw a rich menu itself.
+///
+/// A Wayland client cannot place its own window, and a WebKitGTK view in the
+/// tray's process has taken the application down there, so on Wayland the menu
+/// runs as its own process. Which session this is comes from the toolkit that
+/// will draw it, not from environment variables: the configuration window opens
+/// in sessions those variables describe wrongly, and the menu must not disagree
+/// with the process it shares an engine with.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub fn rich_menu_in_process() -> bool {
+    // No toolkit display to ask: the process cannot place windows at all.
+    if !gtk::is_initialized() {
+        return true;
+    }
+    let in_process = !toolkit_is_wayland();
+    log::debug!("rich menu: drawn in this process: {in_process}");
+    in_process
+}
+
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub fn run_menu_window(spec: &crate::control::MenuWindowSpec) -> anyhow::Result<()> {
+    menu_process::run(spec)
+}
+
+/// The configuration window as its own process: a plain GTK window with a
+/// WebKitGTK view and no `tao` involved.
+///
+/// A native Wayland session is where a WebKitGTK view inside the tray's `tao`
+/// window has crashed the whole application, so on that session the window runs
+/// here instead. Its lifetime is independent: a page that fails cannot take the
+/// tray with it, and this process can be asked to raise or close itself over
+/// the socket `crate::control::publish_settings_window` registers.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+fn run_settings_window_with(url: &str) -> anyhow::Result<()> {
+    use gtk::prelude::{ContainerExt, GtkWindowExt, WidgetExt};
+
+    apply_webview_quirks();
+
+    // The toolkit decides its backend; forcing one produced a window with no
+    // content, so the choice is left to GTK and only recorded.
+    log::info!(
+        "configuration window: WAYLAND_DISPLAY={} WAYLAND_SOCKET={} DISPLAY={} GDK_BACKEND={}",
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "-".into()),
+        std::env::var("WAYLAND_SOCKET").unwrap_or_else(|_| "-".into()),
+        std::env::var("DISPLAY").unwrap_or_else(|_| "-".into()),
+        std::env::var("GDK_BACKEND").unwrap_or_else(|_| "-".into()),
+    );
+
+    // GTK's own schemas must be findable before GTK starts: a file chooser
+    // aborts with `No GSettings schemas are installed on the system` when they
+    // are not, and a binary started outside its package wrapper (a cargo run, a
+    // hand copy) has no GSETTINGS_SCHEMA_DIR.
+    if let Err(e) = gtk::init() {
+        anyhow::bail!("cannot initialise GTK: {e}");
+    }
+    // GDK reported -1 dpi on the affected session. WebKitGTK reads the screen
+    // resolution when it initialises, so this has to happen before the webview
+    // exists, not after.
+    fix_screen_resolution();
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("trayscripter");
+    window.set_default_size(1000, 700);
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    // The webview reports its own size to the page; without a request GTK can
+    // hand it a zero or nonsensical allocation, and the page then draws at a
+    // scale derived from that.
+    container.set_size_request(1000, 700);
+    window.add(&container);
+
+    // Held for the window's lifetime: dropping the webview tears the page down,
+    // even though nothing here reads it again.
+    let _webview = wry::WebViewBuilder::new()
+        // The window process has no configuration of its own: the tray decides
+        // whether devtools are offered, and it passes that to its own window.
+        .with_devtools(false)
+        .with_url(url)
+        .build_gtk(&container)
+        .map_err(|e| anyhow::anyhow!("webview: {e}"))?;
+    window.show_all();
+
+    // The tray asks this process to raise or close itself here; the window must
+    // stay alive as long as the page is shown.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let token = crate::control::publish_settings_window(&addr)?;
+    log::info!("configuration window listening on {addr}");
+    let (sender, receiver) = std::sync::mpsc::channel::<Signal>();
+    // A tray needs one signal at a time; anything beyond this is a stranger, and
+    // a thread per stranger with no count would be a way to exhaust the process.
+    // The number is high enough that ordinary use never reaches it, because a
+    // refused connection costs the tray a second window: at the cap a local user
+    // can *delay* a signal, never forge one.
+    const MAX_SIGNALS: usize = 64;
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            use std::sync::atomic::Ordering;
+            if open.fetch_add(1, Ordering::SeqCst) >= MAX_SIGNALS {
+                open.fetch_sub(1, Ordering::SeqCst);
+                log::debug!("configuration window: too many signal connections; dropped one");
+                continue;
+            }
+            // One thread per connection, so a peer that drips bytes cannot hold
+            // the only handler and lock the real tray out.
+            let token = token.clone();
+            let sender = sender.clone();
+            let open = std::sync::Arc::clone(&open);
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                // The first word is the token this window published; a line that
+                // is not terminated within the budget, or longer than any
+                // signal, is dropped rather than grown or waited on. The bytes
+                // are read one at a time: `read_line` keeps its own loop going
+                // as long as bytes keep arriving, so a slow drip would outlive
+                // any deadline checked around it.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut line: Vec<u8> = Vec::with_capacity(32);
+                let mut byte = [0u8; 1];
+                while line.len() < 256 && !line.ends_with(b"\n") {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(
+                        remaining.min(std::time::Duration::from_millis(200)),
+                    ));
+                    match (&stream).read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => line.push(byte[0]),
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+                let line = String::from_utf8_lossy(&line).into_owned();
+                let mut words = line.trim().split(' ');
+                let authorised = words.next().is_some_and(|word| word == token);
+                let signal = words
+                    .next()
+                    .filter(|signal| matches!(*signal, "focus" | "close"))
+                    .map(|signal| Signal::Simple(signal.to_string()));
+                if let (true, Some(signal)) = (authorised, signal) {
+                    if sender.send(signal).is_ok() {
+                        let _ = (&stream).write_all(b"ok\n");
+                    }
+                }
+                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    // The listener runs on its own thread; the window may only be touched here.
+    {
+        let window = window.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            while let Ok(Signal::Simple(signal)) = receiver.try_recv() {
+                match signal.as_str() {
+                    "focus" => window.present(),
+                    "close" => window.close(),
+                    other => log::debug!("configuration window: ignoring signal {other:?}"),
+                }
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    window.connect_destroy(|_| {
+        crate::control::unpublish_settings_window();
+        gtk::main_quit();
+    });
+    gtk::main();
+    Ok(())
+}
+
+/// Put GDK's screen resolution right before WebKitGTK reads it.
+///
+/// WebKitGTK derives its device scale as `resolution / 96`. On Wayland GDK can
+/// report a resolution of 1 or 2 — the scale factor leaking through instead of
+/// the DPI — so a CSS pixel ends up worth a fraction of a device pixel and the
+/// page is drawn unreadably small. Telling GDK the resolution that matches its
+/// own scale factor fixes it at the source, which no page-side trick can do.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub fn fix_screen_resolution() {
+    // GTK 3.22 replaced the screen-resolution API with the `gtk-xft-dpi`
+    // setting, which is the value the toolkit and the engine actually read; on
+    // Wayland GDK fills it from the session's XSettings. A session that
+    // publishes no DPI (-1, as KDE's "scaled by the system" does) leaves WebKit
+    // multiplying a negative factor into its device pixel ratio, and the page
+    // then lays out in a negative viewport: nothing paints.
+    use gtk::prelude::{GtkSettingsExt, MonitorExt};
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    let dpi = settings.gtk_xft_dpi();
+    let scale = gtk::gdk::Display::default()
+        .and_then(|display| display.primary_monitor())
+        .map(|monitor| f64::from(monitor.scale_factor()))
+        .unwrap_or(1.0);
+    // On Wayland the compositor scales the finished surface, so the engine's
+    // own factor must be neutral or the two multiply: 4K at 200 % measured a
+    // 960px viewport instead of 1920. On X11 the DPI *is* the scale, so it only
+    // needs repairing when it is missing.
+    // The screen resolution is what the engine multiplies into its device
+    // pixel ratio, and a session can publish `-1` for it ("no resolution"), as
+    // KDE's "scaled by the system" does. That has to be neutral before the
+    // engine is created, or the first page lays out in a negative viewport.
+    let resolution = gtk::gdk::Screen::default().map(|screen| screen.resolution());
+    let resolution_unusable = resolution.is_some_and(|value| value < 48.0);
+    let wanted = if menu_process::wayland_display() || dpi <= 0 || resolution_unusable {
+        96 * 1024
+    } else {
+        (96.0 * scale * 1024.0) as i32
+    };
+    if resolution_unusable {
+        if let Some(screen) = gtk::gdk::Screen::default() {
+            screen.set_resolution(96.0);
+            log::warn!(
+                "menu process: screen resolution {resolution:?} is not usable; pinned to 96 dpi before the engine starts"
+            );
+        }
+    }
+    if dpi == wanted {
+        return;
+    }
+    settings.set_gtk_xft_dpi(wanted);
+    log::info!("font dpi {dpi} is not usable here; set to {wanted} (scale {scale})");
 }
 
 #[cfg(test)]
@@ -977,6 +2363,92 @@ mod tests {
         let request =
             DocumentRequest::from_params(&params("href=https://a webview=true zoom=abc")).unwrap();
         assert_eq!(request.zoom, 1.0);
+    }
+
+    // Regression: `auto` on a fullscreen surface painted the theme background
+    // over a desktop the compositor was still drawing, so the menu arrived as a
+    // dark rectangle instead of panels over the desktop.
+    #[cfg(all(feature = "webview", target_os = "linux"))]
+    #[test]
+    fn auto_keeps_the_desktop_visible_on_every_compositing_surface() {
+        use menu_process::{backdrop_is_transparent, Surface};
+        // auto: transparent wherever the surface composites.
+        assert!(backdrop_is_transparent(
+            "auto",
+            Surface::LayerShell,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(backdrop_is_transparent(
+            "auto",
+            Surface::Fullscreen,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(backdrop_is_transparent(
+            "auto",
+            Surface::X11,
+            false,
+            true,
+            false,
+            true
+        ));
+        // auto: opaque where nothing is behind the window.
+        assert!(!backdrop_is_transparent(
+            "auto",
+            Surface::Fullscreen,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!backdrop_is_transparent(
+            "auto",
+            Surface::X11,
+            false,
+            false,
+            false,
+            true
+        ));
+        // screenshot: opaque once a picture or a grab exists, transparent before.
+        assert!(!backdrop_is_transparent(
+            "screenshot",
+            Surface::Fullscreen,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(backdrop_is_transparent(
+            "screenshot",
+            Surface::Fullscreen,
+            true,
+            true,
+            false,
+            false
+        ));
+        // An X11 surface inside a Wayland session takes its own grab, so it is
+        // painted rather than left transparent.
+        assert!(!backdrop_is_transparent(
+            "screenshot",
+            Surface::X11,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(backdrop_is_transparent(
+            "transparent",
+            Surface::X11,
+            false,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -1012,6 +2484,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "webview")]
     fn message_urls_decode() {
         let message = r#"{"activate":"a:1/2"}"#;
         let encoded: String = message.bytes().map(|byte| format!("%{byte:02X}")).collect();
@@ -1066,10 +2539,96 @@ mod tests {
     }
 
     #[test]
-    fn support_follows_the_feature_and_the_session() {
-        assert_eq!(document_supported(), cfg!(feature = "webview"));
+    fn a_renderer_failure_is_recognised() {
+        // The exact line WebKitGTK prints when its accelerated path cannot
+        // allocate a buffer over XWayland on an NVIDIA driver.
+        assert!(is_renderer_error(&[
+            "Failed to create GBM buffer of size 1920x1080: Invalid argument".to_string()
+        ]));
+        // A warning the engine prints while it renders perfectly well.
+        assert!(!is_renderer_error(&[
+            "libEGL warning: egl: failed to create dri2 screen".to_string()
+        ]));
+        assert!(!is_renderer_error(&[
+            "menu process: surface X11".to_string()
+        ]));
+    }
+
+    #[test]
+    fn support_follows_the_feature() {
         if !cfg!(feature = "webview") {
-            assert!(!menu_supported());
+            assert!(!rich_supported());
+            assert!(rich_unavailable_reason().is_some());
         }
+        // Reading the desktop's font needs a toolkit, which a unit test has no
+        // display for; the clamp is what matters and it is applied to whatever
+        // the session reports.
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        {
+            if gtk::init().is_err() {
+                return;
+            }
+            let font = system_font_px();
+            assert!((9.0..=40.0).contains(&font), "font {font}");
+        }
+    }
+
+    /// A transparent backdrop asks nothing of the screen: the window blends the
+    /// desktop itself, so no picture is taken and the page paints no sheet.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_transparent_backdrop_takes_no_picture() {
+        let plan = plan_backdrop(Backdrop::Transparent, (0.0, 0.0, 1920.0, 1080.0));
+        assert!(plan.transparent);
+        assert!(plan.script.is_none());
+        assert_eq!(plan.backdrop, Backdrop::Transparent);
+    }
+
+    /// Where a screenshot is asked for and the screen cannot be read, the
+    /// backdrop has to land somewhere a user can read: either the live desktop
+    /// (a platform that blends transparent windows) or the flat dark sheet.
+    /// A grab that works paints the picture and needs neither.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_screenshot_backdrop_always_paints_something() {
+        // No display in a unit test, so on Linux this is the unreadable case.
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        if gtk::init().is_err() {
+            return;
+        }
+        let plan = plan_backdrop(Backdrop::Screenshot, (0.0, 0.0, 1920.0, 1080.0));
+        assert!(
+            plan.transparent || plan.script.is_some(),
+            "an unreadable screen on a platform that cannot blend leaves the menu with no backdrop"
+        );
+    }
+
+    /// A monitor of one colour is a refusal, not a desktop; one pixel of real
+    /// content — an icon, a bar, a pointer — says the screen was read.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_flat_grab_is_not_a_desktop() {
+        let flat = image::RgbaImage::from_pixel(640, 360, image::Rgba([0, 0, 0, 255]));
+        assert!(window::uniform(&flat));
+        let mut with_a_bar = flat.clone();
+        for column in 0..640 {
+            with_a_bar.put_pixel(column, 340, image::Rgba([40, 40, 44, 255]));
+        }
+        assert!(
+            !window::uniform(&with_a_bar),
+            "a taskbar should count as content"
+        );
+        let mut with_a_pointer = flat;
+        with_a_pointer.put_pixel(500, 200, image::Rgba([255, 255, 255, 255]));
+        assert!(
+            !window::uniform(&with_a_pointer),
+            "one pixel of content should count"
+        );
+        // Nothing to judge: a grab this small cannot be a desktop.
+        assert!(window::uniform(&image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([9, 9, 9, 255])
+        )));
     }
 }

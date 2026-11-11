@@ -14,6 +14,8 @@ mod imp;
 
 pub use imp::default_plugin_dir;
 pub use imp::default_terminal_command;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use imp::display_env;
 pub use imp::open_url;
 pub use imp::os_version;
 

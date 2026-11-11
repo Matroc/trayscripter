@@ -21,6 +21,17 @@ const LOG_LIMIT: usize = 2000;
 /// are dropped instead of waiting.
 const STDERR_QUEUE: usize = 1024;
 
+/// Keep the last `lines` lines of `text`, reporting whether anything was cut.
+pub fn tail_lines(text: &str, lines: usize) -> (String, bool) {
+    let total = text.lines().count();
+    if total <= lines {
+        return (text.to_string(), false);
+    }
+    let skip = total - lines;
+    let kept = text.lines().skip(skip).collect::<Vec<_>>().join("\n");
+    (format!("{kept}\n"), true)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
     pub time: String,
@@ -285,8 +296,13 @@ pub fn init(level: &str) {
             file,
         }),
     };
-    if log::set_boxed_logger(Box::new(logger)).is_ok() {
-        log::set_max_level(parsed.to_level_filter());
+    let installed = log::set_boxed_logger(Box::new(logger)).is_ok();
+    // The level is applied whether or not this call installed the logger: a
+    // process that initialised logging once to read its own arguments and then
+    // again with the level it was asked for would otherwise keep the first
+    // level, because `set_boxed_logger` only ever succeeds once.
+    log::set_max_level(parsed.to_level_filter());
+    if installed {
         // The directory was created before any logger existed, so its privacy
         // is reported now.
         if let Some(parent) = path.parent() {

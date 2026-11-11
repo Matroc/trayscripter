@@ -297,9 +297,11 @@ fn non_empty(value: &str) -> String {
 /// When a plugin runs next: the earliest cron occurrence after `wall`, or the
 /// filename interval when no expression yields one.
 ///
-/// The wait is measured from the wall clock here and applied to the monotonic
-/// clock, so a schedule picks up a DST shift at the next recomputation instead
-/// of waiting an hour too long or short.
+/// The occurrence is computed in the UTC offset in force at the *previous* run
+/// and the wait is measured on the monotonic clock, so an occurrence on the far
+/// side of a DST transition fires up to an hour early or late; the run after it
+/// uses the new offset. Both halves are the documented behaviour
+/// (`ARCHITECTURE.md`, schedules), not a solved problem.
 fn next_run(
     now: Instant,
     wall: time::OffsetDateTime,
