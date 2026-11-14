@@ -159,7 +159,35 @@ fn parse_line_with_diagnostics(line: &str, line_number: usize) -> (MenuLine, Vec
             )),
         }
     }
+    // Render hints are still plugin output: a value this renderer cannot use is
+    // reported here, where every diagnostic lives, instead of in the plugin log
+    // at menu-build time.
+    if let Some(value) = params.get("sfconfig") {
+        if let Err(e) = validate_sfconfig(value) {
+            diagnostics.push(warning(line_number, format!("sfconfig: {e}")));
+        }
+    }
+    if let Some(value) = params.get("sfvalue") {
+        if !value.trim().parse::<f32>().is_ok_and(f32::is_finite) {
+            diagnostics.push(warning(
+                line_number,
+                format!("sfvalue is not a number: {value}"),
+            ));
+        }
+    }
     (render_line(title, params), diagnostics)
+}
+
+/// Check an `sfconfig` payload without interpreting it: base64 over a JSON
+/// object. The colours and the scale inside are the renderer's business.
+fn validate_sfconfig(value: &str) -> Result<(), String> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(value.trim())
+        .map_err(|e| format!("cannot decode base64: {e}"))?;
+    serde_json::from_slice::<serde_json::Value>(&raw)
+        .map(|_| ())
+        .map_err(|e| format!("cannot parse JSON: {e}"))
 }
 
 pub fn parse_params(input: &str) -> Params {

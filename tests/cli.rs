@@ -70,6 +70,10 @@ fn render_tray_requires_out() {
 
 /// The window process asks the tray for its page URL, so the flag takes no
 /// value; with no tray running it says so instead of failing to parse.
+///
+/// The process exists on Linux only — macOS and Windows draw the window in the
+/// tray itself, where the flag has nothing to start.
+#[cfg(all(target_os = "linux", feature = "webview"))]
 #[test]
 fn the_settings_window_flag_takes_no_url() {
     let output = command().arg("--settings-window").output().unwrap();
@@ -109,6 +113,11 @@ fn the_trigger_flag_needs_an_action() {
     assert!(stderr.contains("--trigger"), "{stderr}");
 }
 
+/// The endpoint is looked up under the user's data directory, which on Windows
+/// comes from the shell's known-folder API and cannot be redirected for a test:
+/// a tray running in the developer's own session answers instead of failing. The
+/// flag exists for a Wayland compositor's key binding, so Unix is its home.
+#[cfg(unix)]
 #[test]
 fn a_trigger_without_a_running_tray_says_so() {
     // The flag is what a compositor's key binding runs, so it has to fail
@@ -129,6 +138,10 @@ fn a_trigger_without_a_running_tray_says_so() {
 /// toolkit, and the font size lookup panicked on a default Linux build ("GTK has
 /// not been initialized"), so the documented inspection command crashed on every
 /// machine without a display.
+///
+/// `--render-menu` runs the plugin, and a plugin is a `#!` script: the platforms
+/// that can execute one are where this is tested, as with `tests/dump.rs`.
+#[cfg(unix)]
 #[test]
 fn render_menu_prints_the_document_without_a_toolkit() {
     let dir = common::temp_dir("cli-render-menu");
@@ -148,4 +161,29 @@ fn render_menu_prints_the_document_without_a_toolkit() {
         stdout.contains("settings.js") || stdout.contains("<style"),
         "{stdout}"
     );
+}
+
+/// Registration returns before every command that talks to the tray, so the
+/// combination would silently drop the other one.
+#[test]
+fn register_scheme_cannot_be_mixed_with_a_tray_command() {
+    for extra in [
+        ["--url", "trayscripter://refreshallplugins"],
+        ["--trigger", "x"],
+    ] {
+        let mut command = command();
+        command.arg("--register-scheme").args(extra);
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--register-scheme cannot be combined"),
+            "{stderr}"
+        );
+    }
+    let output = command()
+        .args(["--register-scheme", "--open-settings"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }

@@ -43,12 +43,10 @@ use trayscripter::config::Config;
 use trayscripter::metadata::Metadata;
 use trayscripter::plugin::{self, Plugin};
 
-/// Configuration rooted at one plugin directory, running plugins through
-/// `/bin/sh` so a fixture script's shebang is never required.
+/// Configuration rooted at one plugin directory.
 pub fn config_for(root: &Path) -> Config {
     Config {
         plugin_dirs: vec![root.to_path_buf()],
-        shell: "/bin/sh".into(),
         ..Config::default()
     }
 }

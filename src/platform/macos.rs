@@ -9,9 +9,39 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
-/// Terminal command template that runs a generated script.
-pub fn default_terminal_command() -> String {
-    "open -a Terminal {script}".to_string()
+/// Where a script runs by default: the launcher itself, so the local shell is
+/// all that stands between the plugin and its output.
+pub fn default_environment_command() -> String {
+    "{launcher}".to_string()
+}
+
+/// Which window shows a `terminal=true` action.
+pub fn default_presentation_command() -> String {
+    "osascript {launcher}".to_string()
+}
+
+/// The presentation body, as AppleScript.
+///
+/// Terminal.app takes a command as input to its login shell, so a shell that is
+/// still starting (a large zsh or bash profile alike) swallows the line. The
+/// body opens a window, waits for that shell to go idle and only then sends the
+/// command; the wait is bounded so a shell that never settles still gets it.
+pub fn default_presentation_script() -> String {
+    "on run
+  set target to {run}
+  tell application \"Terminal\"
+    activate
+    set t to do script \"\"
+    set waited to 0
+    repeat while (busy of t) and waited < 150
+      delay 0.1
+      set waited to waited + 1
+    end repeat
+    do script target in t
+  end tell
+end run
+"
+    .to_string()
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

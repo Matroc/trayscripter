@@ -61,26 +61,32 @@ fn x11_socket(dir: &Path) -> Option<String> {
         .map(|number| format!(":{number}"))
 }
 
-/// Terminal command template that runs a generated script. `x-terminal-emulator`
-/// only exists on Debian-style systems, so the first installed candidate is
-/// used instead of handing the user a template that cannot work.
-pub fn default_terminal_command() -> String {
+/// Where a script runs by default: the launcher itself, so the local shell is
+/// all that stands between the plugin and its output.
+pub fn default_environment_command() -> String {
+    "{launcher}".to_string()
+}
+
+/// Which window shows a `terminal=true` action. `x-terminal-emulator` only
+/// exists on Debian-style systems, so the first installed candidate is used
+/// instead of handing the user a template that cannot work.
+pub fn default_presentation_command() -> String {
     if let Ok(terminal) = std::env::var("TERMINAL") {
         if !terminal.trim().is_empty() {
-            return "$TERMINAL -e {script}".to_string();
+            return "$TERMINAL -e {launcher}".to_string();
         }
     }
     // `-e` is not universal: kitty and foot take the program positionally and
     // wezterm needs `start`. Each entry carries the form its program accepts.
     const CANDIDATES: [(&str, &str); 8] = [
-        ("x-terminal-emulator", "{program} -e {script}"),
-        ("gnome-terminal", "{program} -- {script}"),
-        ("konsole", "{program} -e {script}"),
-        ("alacritty", "{program} -e {script}"),
-        ("kitty", "{program} {script}"),
-        ("wezterm", "{program} start -- {script}"),
-        ("foot", "{program} {script}"),
-        ("xterm", "{program} -e {script}"),
+        ("x-terminal-emulator", "{program} -e {launcher}"),
+        ("gnome-terminal", "{program} -- {launcher}"),
+        ("konsole", "{program} -e {launcher}"),
+        ("alacritty", "{program} -e {launcher}"),
+        ("kitty", "{program} {launcher}"),
+        ("wezterm", "{program} start -- {launcher}"),
+        ("foot", "{program} {launcher}"),
+        ("xterm", "{program} -e {launcher}"),
     ];
     match CANDIDATES
         .iter()
@@ -88,7 +94,7 @@ pub fn default_terminal_command() -> String {
         .map(|(program, form)| form.replace("{program}", program))
     {
         Some(form) => form,
-        None => "x-terminal-emulator -e {script}".to_string(),
+        None => "x-terminal-emulator -e {launcher}".to_string(),
     }
 }
 
@@ -96,6 +102,11 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
+}
+
+/// The presentation body: hand the window the environment line.
+pub fn default_presentation_script() -> String {
+    "#!/bin/sh\nexec {run:raw}\n".to_string()
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

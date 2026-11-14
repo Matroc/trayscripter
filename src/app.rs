@@ -85,6 +85,23 @@ pub enum UserEvent {
         request: ControlRequest,
         reply: mpsc::Sender<ControlResponse>,
     },
+    /// A `trayscripter://` command a menu row named in `href`, run here so it
+    /// needs neither the OS opener nor a registered handler.
+    Scheme {
+        url: String,
+    },
+    /// A deferred scheme command finished; its message goes to the log.
+    SchemeApplied {
+        outcome: Result<String, String>,
+        /// Whether a plugin set may have changed and must be rediscovered.
+        reload: bool,
+    },
+    /// A downloaded `setephemeralplugin?src=` script arrived.
+    SchemeDownloaded {
+        name: String,
+        body: Vec<u8>,
+        exit_after: Option<u64>,
+    },
 }
 
 /// Where a plugin's rich menu is drawn.
@@ -216,6 +233,11 @@ struct App {
     backdrop_cache: crate::portal::Cache,
     /// The whole desktop in physical pixels, which is what a grab covers.
     desktop: crate::portal::Rect,
+    /// Environment a `refreshplugin?…` URL passed for the next run of a
+    /// plugin, consumed by `start_run`.
+    pending_url_env: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The scripts `setephemeralplugin` created, and when each expires.
+    ephemeral: crate::ephemeral::Store,
 }
 
 impl App {
@@ -238,6 +260,10 @@ impl App {
         config.set_plugin_dirs(plugin_dir_override.clone());
         plugin::ensure_plugin_dirs(&config);
         plugin::migrate_legacy_disabled(&config);
+        // An ephemeral plugin belongs to the run that made it: a crashed run
+        // must not leave its scripts for the next one to discover.
+        let mut ephemeral = crate::ephemeral::Store::new();
+        ephemeral.clear();
         let states: Vec<PluginState> = plugin::discover(&config)
             .into_iter()
             .map(|plugin| PluginState::new(plugin, true))
@@ -291,6 +317,8 @@ impl App {
             focus_guards: HashMap::new(),
             backdrop_cache: crate::portal::Cache::new(),
             desktop,
+            pending_url_env: std::collections::BTreeMap::new(),
+            ephemeral,
         }
     }
 
@@ -341,6 +369,7 @@ impl App {
                 self.control.is_some(),
                 self.theme,
                 self.scale,
+                crate::tray::compact_items(&self.config),
             ) {
                 Ok(model) => self.install_model(index, signature, model),
                 Err(e) => logging::plugin_log(
@@ -376,13 +405,20 @@ impl App {
         self.app_tray = None;
         self.actions.clear();
         self.pending_menu_open.clear();
+        self.pending_url_env.clear();
         self.app_menu_key = None;
         self.close_webviews();
         self.rich_menu_failures.clear();
         self.native_menu_failures.clear();
 
+        // The ephemeral directory joins discovery for this call only, so the
+        // configuration file never learns about a script that comes and goes.
+        let mut discovery = self.config.clone();
+        if let Some(dir) = self.ephemeral.dir() {
+            discovery.plugin_dirs.push(dir.to_path_buf());
+        }
         let mut states = Vec::new();
-        for plugin in plugin::discover(&self.config) {
+        for plugin in plugin::discover(&discovery) {
             match previous.remove(&plugin.id) {
                 Some(mut state) => {
                     state.set_plugin(plugin);
@@ -556,9 +592,24 @@ impl App {
         }
         let attach_menu = !self.rich_owns_menu(index, &model);
         let (rich, reason) = self.renderer_choice(index, Some(&model));
+        let renderer = if rich { "rich" } else { "native" };
+        let changed = self
+            .renderings
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_none_or(|current| current.renderer != renderer || current.reason != reason);
+        if changed {
+            // One line per change, so a reader can copy the decision out of the
+            // Logs tab instead of the page: which renderer, and what decided it.
+            logging::plugin_log(
+                &self.states[index].plugin.id,
+                log::Level::Info,
+                format_args!("menu renderer: {renderer} ({reason})"),
+            );
+        }
         if let Some(slot) = self.renderings.get_mut(index) {
             *slot = Some(control::Rendering {
-                renderer: if rich { "rich".into() } else { "native".into() },
+                renderer: renderer.to_string(),
                 reason: reason.to_string(),
             });
         }
@@ -596,7 +647,10 @@ impl App {
                 &self.states[index],
                 self.theme,
                 self.scale,
-                attach_menu,
+                tray::Presentation {
+                    compact: crate::tray::compact_items(&self.config),
+                    attach_menu,
+                },
                 built,
                 &self.tray_events,
                 &self.activate,
@@ -613,11 +667,7 @@ impl App {
     /// presents menus itself; Linux keeps its menus installed eagerly.
     #[cfg(not(target_os = "linux"))]
     fn apply_pending_menu(&mut self, index: usize) {
-        let Some((signature, model)) = self
-            .pending_menus
-            .get_mut(index)
-            .map(Option::take)
-            .flatten()
+        let Some((signature, model)) = self.pending_menus.get_mut(index).and_then(Option::take)
         else {
             return;
         };
@@ -633,6 +683,7 @@ impl App {
             self.control.is_some(),
             self.theme,
             self.scale,
+            crate::tray::compact_items(&self.config),
         ) {
             Ok(model) => Some(model),
             Err(e) => {
@@ -722,10 +773,18 @@ impl App {
     }
 
     /// The monitor an anchor sits on, in physical pixels.
+    /// The monitor an anchor is on, and its scale factor.
+    ///
+    /// `host_device_pixels` says which frame the anchor is in: the macOS and
+    /// Windows tray reports device pixels, so the monitor rectangles are
+    /// compared as they are; a logical host is compared in each monitor's own
+    /// logical frame, because a physical rectangle would never match a point on
+    /// a scaled secondary display.
     fn monitor_for(
         &self,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
         anchor: crate::webview::Anchor,
+        host_device_pixels: bool,
     ) -> ((f64, f64, f64, f64), f64) {
         let point = anchor.point();
         let rect = |monitor: &tao::monitor::MonitorHandle| {
@@ -745,10 +804,16 @@ impl App {
         monitors
             .iter()
             .find(|monitor| {
-                // The host reports logical pixels, so each monitor is compared
-                // in its own logical frame: a physical rect would never match a
-                // point on a scaled secondary display.
                 let ((x, y, width, height), factor) = rect(monitor);
+                if host_device_pixels {
+                    // Both frames are physical, so no conversion is involved —
+                    // and a device point compared against a logical rectangle
+                    // would land on the neighbouring display.
+                    return point.0 >= x
+                        && point.0 <= x + width
+                        && point.1 >= y
+                        && point.1 <= y + height;
+                }
                 let factor = factor.max(0.1);
                 let (x, y, width, height) =
                     (x / factor, y / factor, width / factor, height / factor);
@@ -766,7 +831,6 @@ impl App {
     }
 
     /// The anchor of the root panel, in page pixels inside the monitor window.
-
     /// Present a plugin's menu with current content. Only reached where the
     /// app presents its own menus; on Linux the host does.
     #[cfg(not(target_os = "linux"))]
@@ -798,16 +862,24 @@ impl App {
         model: &menu::MenuModel,
         anchor: crate::webview::Anchor,
     ) {
-        let (monitor, factor) = self.monitor_for(target, anchor);
+        // Reached only off Linux: the popup's host reports device pixels.
+        let (monitor, factor) = self.monitor_for(target, anchor, true);
         if self.menu_popups.contains_key(&index) {
             // A menu process follows its plugin's output itself, so there is
             // nothing to push to it.
             if let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) {
                 let rows = menu::html::body(&model.nodes, self.theme, self.scale);
                 let dark = self.theme.is_dark();
-                let page_anchor = page_anchor(anchor, monitor, factor, false);
+                let page_anchor = page_anchor(anchor, monitor, factor, true, false);
                 if let Err(e) = popup.set_rows(&rows, dark) {
                     log::warn!("cannot update the rich menu: {e}");
+                }
+                // The desktop has moved on since this window was created: its
+                // picture is taken per open, not per window.
+                if popup.backdrop == crate::webview::Backdrop::Screenshot {
+                    if let Some(script) = crate::webview::fresh_backdrop_script(monitor) {
+                        popup.refresh_backdrop(&script);
+                    }
                 }
                 popup.present(monitor, factor, page_anchor);
             }
@@ -823,9 +895,10 @@ impl App {
         }
         let plugin = self.states[index].plugin.clone();
         // The in-process popup is a GTK window whose page is laid out in
-        // logical pixels, like the Wayland surfaces.
+        // logical pixels, like the Wayland surfaces. Its tray reports device
+        // pixels on macOS and Windows, which is where this function is used.
         self.monitor_factor = factor;
-        let page_anchor = page_anchor(anchor, monitor, factor, false);
+        let page_anchor = page_anchor(anchor, monitor, factor, true, false);
         // Decided before the window exists: the grab cannot show the menu, and
         // the page, the window mode and the picture behind the panels agree.
         let plan = crate::webview::plan_backdrop(self.backdrop(), monitor);
@@ -848,6 +921,7 @@ impl App {
             !plan.transparent,
             crate::webview::system_font_px(),
             damage,
+            self.config.menu_shadow_enabled(),
         );
         let spec = crate::webview::PopupSpec {
             plugin: &plugin,
@@ -906,7 +980,7 @@ impl App {
         // An X11 surface lays the page out in device pixels, so the anchor is
         // converted into them; a Wayland surface lays out in logical pixels,
         // which is what the tray host reports.
-        let page_anchor = page_anchor(anchor, monitor, factor, false);
+        let page_anchor = page_anchor(anchor, monitor, factor, false, false);
         self.menu_anchors.insert(index, page_anchor);
         self.monitor_factor = factor;
         let spec = control::MenuWindowSpec {
@@ -1235,7 +1309,13 @@ impl App {
             .current_header()
             .is_some_and(|line| has_action(&line.params));
         if let Some(Some(tray)) = self.trays.get_mut(index) {
-            tray::update(tray, &self.states[index], self.theme, self.scale);
+            tray::update(
+                tray,
+                &self.states[index],
+                self.theme,
+                self.scale,
+                crate::tray::compact_items(&self.config),
+            );
             if !tray::PRESENT_MENUS_OURSELVES {
                 let (left, right) = click_policy(
                     self.states[index].plugin.metadata.refresh_on_open,
@@ -1268,6 +1348,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         state.cancel = Arc::clone(&cancel);
         let plugin = state.plugin.clone();
+        let url_env = self.pending_url_env.remove(&plugin.id).unwrap_or_default();
         let config = self.config.clone();
         let child = Arc::clone(&state.child);
         let theme = self.theme;
@@ -1292,6 +1373,7 @@ impl App {
                     cancel,
                     data_root: None,
                     cache_root: None,
+                    url_env: url_env.clone(),
                 },
                 child,
                 stdin,
@@ -1333,6 +1415,7 @@ impl App {
                 cancel,
                 data_root: None,
                 cache_root: None,
+                url_env,
             };
             let result = runner::run(&request, &child);
             let _ = proxy.send_event(UserEvent::RunDone {
@@ -1395,6 +1478,14 @@ impl App {
                     log::warn!("{message}");
                 }
             }
+            ClickAction::Diagnostics { plugin } => {
+                let id = self.states[plugin].plugin.id.clone();
+                if let ControlResponse::Error { message } =
+                    self.open_settings_window_at(target, Some(&id), Some("output"))
+                {
+                    log::warn!("{message}");
+                }
+            }
             ClickAction::EnablePlugin { path } => {
                 self.stop_plugins_at(&path);
                 match plugin::enable_plugin(&path, &self.config.plugin_dirs) {
@@ -1405,7 +1496,7 @@ impl App {
                     Err(e) => log::warn!("cannot enable {}: {e:#}", path.display()),
                 }
             }
-            ClickAction::EditVars { plugin } => self.edit_vars(plugin),
+            ClickAction::EditVars { plugin } => self.edit_vars(target, plugin),
             ClickAction::About { plugin } => {
                 let metadata = &self.states[plugin].plugin.metadata;
                 if !metadata.about_url.is_empty() {
@@ -1430,6 +1521,8 @@ impl App {
                     control::close_settings_window();
                 }
                 self.kill_all();
+                // The scripts belong to this run; nothing should survive it.
+                self.ephemeral.clear();
                 // Dropping the server removes its endpoint file; `process::exit`
                 // skips destructors, so do it explicitly.
                 self.control = None;
@@ -1460,6 +1553,10 @@ impl App {
                 reason: RefreshReason::Manual,
             });
         });
+        let scheme_proxy = self.proxy.clone();
+        let scheme: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |url| {
+            let _ = scheme_proxy.send_event(UserEvent::Scheme { url });
+        });
         menu::action::spawn(
             actions,
             plugin,
@@ -1469,6 +1566,7 @@ impl App {
             Arc::clone(&self.action_registry),
             Some(Arc::clone(&self.states[index].stdin)),
             Some(webview),
+            Some(scheme),
         );
     }
 
@@ -1505,34 +1603,34 @@ impl App {
     /// Rename the plugin file to `<name>.disabled` and reload the plugin set.
     fn disable_plugin(&mut self, index: usize) {
         let path = self.states[index].plugin.display_path.clone();
-        self.stop_plugins_at(&path);
-        match plugin::disable_plugin(&path, &self.config.plugin_dirs) {
-            Ok(target) => {
-                log::info!("disabled plugin {} to {}", path.display(), target.display());
-                self.reload_plugins();
-            }
-            Err(e) => log::warn!("cannot disable {}: {e:#}", path.display()),
+        if let Err(message) = self.set_plugin_enabled(&path, false) {
+            log::warn!("cannot disable {}: {message}", path.display());
         }
     }
 
-    fn edit_vars(&mut self, index: usize) {
+    fn edit_vars(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        index: usize,
+    ) {
+        // The file has to exist before the window shows it, and keeping the
+        // creation here means a plugin that declares no file does not arrive at
+        // an empty tab.
         let plugin = &self.states[index].plugin;
         let path = plugin.vars_path();
-        match crate::metadata::ensure_vars_file(&path, &plugin.metadata.variables) {
-            Ok(path) => {
-                if let Err(e) = crate::platform::open_url(&path.to_string_lossy()) {
-                    logging::plugin_log(
-                        &self.states[index].plugin.id,
-                        log::Level::Warn,
-                        format_args!("cannot open {}: {e}", path.display()),
-                    );
-                }
-            }
-            Err(e) => logging::plugin_log(
+        if let Err(e) = crate::metadata::ensure_vars_file(&path, &plugin.metadata.variables) {
+            logging::plugin_log(
                 &self.states[index].plugin.id,
                 log::Level::Warn,
                 format_args!("cannot create {}: {e}", path.display()),
-            ),
+            );
+            return;
+        }
+        let id = self.states[index].plugin.id.clone();
+        if let ControlResponse::Error { message } =
+            self.open_settings_window_at(target, Some(&id), Some("variables"))
+        {
+            log::warn!("{message}");
         }
     }
 
@@ -1890,6 +1988,13 @@ impl App {
     }
 
     fn on_tick(&mut self) {
+        let gone = self.ephemeral.expired();
+        if !gone.is_empty() {
+            for name in &gone {
+                log::info!("ephemeral plugin {name} expired");
+            }
+            self.reload_plugins();
+        }
         let now = Instant::now();
         let due = scheduler::due_plugins(&self.states, now);
         for index in due {
@@ -1940,9 +2045,12 @@ impl App {
                     environment.entry(key).or_insert(value);
                 }
                 let rendering = self.renderings.get(index).cloned().flatten();
+                let (name_part, interval_part) = plugin::name_parts(&state.plugin.display_path);
                 control::PluginSnapshot {
                     id: state.plugin.id.clone(),
                     name: state.plugin.name.clone(),
+                    name_part,
+                    interval_part,
                     entry: state.plugin.entry.clone(),
                     display_path: state.plugin.display_path.clone(),
                     root: state.plugin.root.clone(),
@@ -2002,7 +2110,12 @@ impl App {
             log_start: logging::file_start_offset(),
             theme: format!("{:?}", self.theme).to_ascii_lowercase(),
             scale: self.scale,
-            terminal_default: crate::platform::default_terminal_command(),
+            launch_defaults: control::LaunchDefaults {
+                environment_command: crate::platform::default_environment_command(),
+                environment_script: crate::platform::default_environment_script(),
+                presentation_command: crate::platform::default_presentation_command(),
+                presentation_script: crate::platform::default_presentation_script(),
+            },
             platform: std::env::consts::OS.to_string(),
             rich_unavailable: crate::webview::rich_unavailable_reason().map(str::to_string),
             logs: logging::recent(500).iter().map(bounded_log).collect(),
@@ -2018,13 +2131,40 @@ impl App {
         &mut self,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     ) -> ControlResponse {
+        self.open_settings_window_at(target, None, None)
+    }
+
+    /// Open (or raise) the configuration window, on a plugin's detail tab when
+    /// `plugin` is given.
+    fn open_settings_window_at(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        plugin: Option<&str>,
+        tab: Option<&str>,
+    ) -> ControlResponse {
         let Some(server) = &self.control else {
             return ControlResponse::Error {
                 message: "the control server is unavailable; no configuration page to open"
                     .to_string(),
             };
         };
+        let deep_link = plugin.is_some() || tab.is_some();
         if let Some(window) = &self.settings_window {
+            // An open window is sent to the named place rather than only
+            // raised, so a row that reports problems lands on its diagnostics.
+            if deep_link {
+                match server.settings_url_at(plugin, tab) {
+                    Ok(url) => match window.load(&url) {
+                        Ok(()) => {
+                            window.focus();
+                            log::info!("navigated the open configuration window");
+                            return ControlResponse::Ok;
+                        }
+                        Err(message) => log::warn!("cannot navigate the window: {message}"),
+                    },
+                    Err(message) => return ControlResponse::Error { message },
+                }
+            }
             window.focus();
             log::info!("raised the open configuration window");
             return ControlResponse::Ok;
@@ -2033,12 +2173,23 @@ impl App {
             // The window runs as its own GTK process — a WebKitGTK view inside
             // the tray's toolkit has taken the whole application down — and it
             // asks for its page URL itself, so no ticket goes on a command line.
+            // The place it should open waits in the server for that request.
+            if deep_link {
+                server.set_page_hint(plugin.unwrap_or_default(), tab.unwrap_or_default());
+            }
             return match control::launch_settings_window() {
-                Ok(()) => ControlResponse::Ok,
+                Ok(raised) => {
+                    if raised {
+                        // The raised window keeps its page; the place this
+                        // action named is not going to be used.
+                        server.clear_page_hint();
+                    }
+                    ControlResponse::Ok
+                }
                 Err(message) => ControlResponse::Error { message },
             };
         }
-        let url = match server.settings_url() {
+        let url = match server.settings_url_at(plugin, tab) {
             Ok(url) => url,
             Err(message) => return ControlResponse::Error { message },
         };
@@ -2110,6 +2261,220 @@ impl App {
         }
     }
 
+    /// Run one `trayscripter://` command.
+    ///
+    /// A command that only touches plugin state answers here, with its real
+    /// result. One that waits on the network or on the notifier runs on a
+    /// worker thread and answers `Ok` at once: the control reply times out
+    /// after ten seconds and the event loop must never wait on either.
+    fn run_scheme_command(&mut self, command: crate::url::Command) -> ControlResponse {
+        use crate::url::{Command, EphemeralBody, PluginSource};
+        match command {
+            Command::RefreshAllPlugins => {
+                self.refresh_all();
+                ControlResponse::Ok
+            }
+            Command::RefreshPlugin { name, index, env } => {
+                let resolved = match (name, index) {
+                    (Some(name), _) => self
+                        .plugin_index_by_name(&name)
+                        .ok_or_else(|| format!("unknown plugin: {name}")),
+                    (None, Some(index)) => self
+                        .plugin_index_by_index(index)
+                        .ok_or_else(|| format!("unknown plugin: {index}")),
+                    (None, None) => Err("refreshplugin needs ?name= or ?index=".to_string()),
+                };
+                let index = match resolved {
+                    Ok(index) => index,
+                    Err(message) => return ControlResponse::Error { message },
+                };
+                if !env.is_empty() {
+                    self.pending_url_env
+                        .insert(self.states[index].plugin.id.clone(), env);
+                }
+                self.start_run(index, RefreshReason::Manual);
+                ControlResponse::Ok
+            }
+            Command::SetPluginEnabled { name, state } => {
+                // A disabled plugin is not in `states`: it has no menu, no
+                // tray icon and no run. It is still the one a name must reach,
+                // or `enableplugin` could never enable anything.
+                let resolved = self
+                    .states
+                    .iter()
+                    .find(|existing| existing.plugin.name.eq_ignore_ascii_case(&name))
+                    .map(|existing| (existing.plugin.display_path.clone(), existing.enabled))
+                    .or_else(|| {
+                        self.disabled_plugins
+                            .iter()
+                            .find(|existing| existing.name.eq_ignore_ascii_case(&name))
+                            .map(|existing| (existing.path.clone(), false))
+                    });
+                let Some((path, enabled)) = resolved else {
+                    return ControlResponse::Error {
+                        message: format!("unknown plugin: {name}"),
+                    };
+                };
+                let enabled = state.unwrap_or(!enabled);
+                match self.set_plugin_enabled(&path, enabled) {
+                    Ok(()) => ControlResponse::Ok,
+                    Err(message) => ControlResponse::Error { message },
+                }
+            }
+            Command::AddPlugin { name, source } => match &source {
+                PluginSource::Content(_) => {
+                    match install_plugin(&self.config, name.as_deref(), &source) {
+                        Ok(target) => {
+                            log::info!("added plugin {}", target.display());
+                            self.reload_plugins();
+                            ControlResponse::Ok
+                        }
+                        Err(message) => ControlResponse::Error { message },
+                    }
+                }
+                PluginSource::Url(_) => {
+                    let config = self.config.clone();
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let outcome = install_plugin(&config, name.as_deref(), &source)
+                            .map(|target| format!("added plugin {}", target.display()));
+                        let _ = proxy.send_event(UserEvent::SchemeApplied {
+                            outcome,
+                            reload: true,
+                        });
+                    });
+                    ControlResponse::Ok
+                }
+            },
+            Command::Notify(notification) => {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let outcome = crate::notify::send(&notification)
+                        .map(|()| "notification shown".to_string());
+                    let _ = proxy.send_event(UserEvent::SchemeApplied {
+                        outcome,
+                        reload: false,
+                    });
+                });
+                ControlResponse::Ok
+            }
+            Command::SetEphemeralPlugin {
+                name,
+                body,
+                exit_after,
+            } => match body {
+                EphemeralBody::Content(text) => {
+                    let outcome = self.ephemeral.set(&name, text.as_bytes(), exit_after);
+                    match outcome {
+                        Ok(()) => {
+                            log::info!(
+                                "ephemeral plugin {name} {}",
+                                if text.is_empty() { "removed" } else { "set" }
+                            );
+                            self.reload_plugins();
+                            ControlResponse::Ok
+                        }
+                        Err(message) => ControlResponse::Error { message },
+                    }
+                }
+                EphemeralBody::Url(src) => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || match crate::url::download(&src) {
+                        Ok(body) => {
+                            let _ = proxy.send_event(UserEvent::SchemeDownloaded {
+                                name,
+                                body,
+                                exit_after,
+                            });
+                        }
+                        Err(message) => {
+                            let _ = proxy.send_event(UserEvent::SchemeApplied {
+                                outcome: Err(message),
+                                reload: false,
+                            });
+                        }
+                    });
+                    ControlResponse::Ok
+                }
+            },
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        for index in 0..self.states.len() {
+            self.start_run(index, RefreshReason::Manual);
+        }
+    }
+
+    /// The first enabled plugin a URL names, compared as a name and not as a
+    /// path: a URL is written by hand.
+    fn plugin_index_by_name(&self, name: &str) -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for (index, state) in self.states.iter().enumerate() {
+            if !state.plugin.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match found {
+                None => found = Some(index),
+                Some(first) => log::debug!(
+                    "{name:?} is ambiguous: it also names {}; using {}",
+                    self.states[index].plugin.display_path.display(),
+                    self.states[first].plugin.display_path.display()
+                ),
+            }
+        }
+        found
+    }
+
+    /// The `index`-th enabled plugin in discovery order, which is the order
+    /// the menus list them in.
+    fn plugin_index_by_index(&self, index: usize) -> Option<usize> {
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| state.enabled)
+            .nth(index)
+            .map(|(position, _)| position)
+    }
+
+    /// Rename a plugin file to enable or disable it, then rediscover.
+    fn set_plugin_enabled(&mut self, path: &std::path::Path, enabled: bool) -> Result<(), String> {
+        self.stop_plugins_at(path);
+        // An ephemeral plugin has no file to keep around while disabled: it is
+        // this run's, so disabling it removes it.
+        if !enabled {
+            if let Some(name) = self.ephemeral_name(path) {
+                self.ephemeral.set(&name, b"", None)?;
+                log::info!("removed ephemeral plugin {name}");
+                self.reload_plugins();
+                return Ok(());
+            }
+        }
+        let result = if enabled {
+            plugin::enable_plugin(path, &self.config.plugin_dirs)
+        } else {
+            plugin::disable_plugin(path, &self.config.plugin_dirs)
+        };
+        match result {
+            Ok(target) => {
+                log::info!(
+                    "{} plugin {} to {}",
+                    if enabled { "enabled" } else { "disabled" },
+                    path.display(),
+                    target.display()
+                );
+                self.reload_plugins();
+                Ok(())
+            }
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// The ephemeral plugin a path names, when it is one.
+    fn ephemeral_name(&self, path: &std::path::Path) -> Option<String> {
+        self.ephemeral.name_of(path)
+    }
+
     fn handle_control(
         &mut self,
         request: ControlRequest,
@@ -2129,9 +2494,7 @@ impl App {
                 ControlResponse::Ok
             }
             ControlRequest::RefreshAll => {
-                for index in 0..self.states.len() {
-                    self.start_run(index, RefreshReason::Manual);
-                }
+                self.refresh_all();
                 ControlResponse::Ok
             }
             ControlRequest::ReloadPlugins => {
@@ -2150,8 +2513,62 @@ impl App {
                     },
                 }
             }
+            ControlRequest::EditPlugin {
+                path,
+                name,
+                interval,
+                enabled,
+            } => {
+                self.stop_plugins_at(&path);
+                let result =
+                    plugin::apply_edit(&path, &name, &interval, enabled, &self.config.plugin_dirs);
+                match result {
+                    Ok(target) => {
+                        log::info!("renamed plugin {} to {}", path.display(), target.display());
+                        let from = plugin::environment_key(&path);
+                        let to = plugin::environment_key(&target);
+                        if from != to && self.config.rename_plugin_environment(&from, &to) {
+                            if let Err(e) = self.persist_config() {
+                                log::warn!("cannot write configuration: {e}");
+                            }
+                        }
+                        self.reload_plugins();
+                        ControlResponse::Renamed { name: to }
+                    }
+                    Err(message) => ControlResponse::Error { message },
+                }
+            }
+            ControlRequest::PluginSource { plugin } => {
+                match self.states.iter().find(|state| state.plugin.id == plugin) {
+                    Some(state) => match plugin::source_text(&state.plugin.entry, 256 * 1024) {
+                        Ok((text, truncated)) => ControlResponse::Source { text, truncated },
+                        Err(message) => ControlResponse::Error { message },
+                    },
+                    None => ControlResponse::Error {
+                        message: format!("unknown plugin: {plugin}"),
+                    },
+                }
+            }
             ControlRequest::RemovePlugin { path } => {
                 self.stop_plugins_at(&path);
+                if self
+                    .config
+                    .forget_plugin_environment(&plugin::environment_key(&path))
+                {
+                    if let Err(e) = self.persist_config() {
+                        log::warn!("cannot write configuration: {e}");
+                    }
+                }
+                if let Some(name) = self.ephemeral_name(&path) {
+                    return match self.ephemeral.set(&name, b"", None) {
+                        Ok(()) => {
+                            log::info!("removed ephemeral plugin {name}");
+                            self.reload_plugins();
+                            ControlResponse::Ok
+                        }
+                        Err(message) => ControlResponse::Error { message },
+                    };
+                }
                 match plugin::remove_plugin(&path, &self.config.plugin_dirs) {
                     Ok(()) => {
                         log::info!("removed plugin {}", path.display());
@@ -2164,29 +2581,52 @@ impl App {
                 }
             }
             ControlRequest::SetPluginEnabled { path, enabled } => {
-                self.stop_plugins_at(&path);
-                let result = if enabled {
-                    plugin::enable_plugin(&path, &self.config.plugin_dirs)
-                } else {
-                    plugin::disable_plugin(&path, &self.config.plugin_dirs)
-                };
-                match result {
-                    Ok(target) => {
-                        log::info!(
-                            "{} plugin {} to {}",
-                            if enabled { "enabled" } else { "disabled" },
-                            path.display(),
-                            target.display()
-                        );
-                        self.reload_plugins();
-                        ControlResponse::Ok
-                    }
-                    Err(e) => ControlResponse::Error {
-                        message: format!("{e:#}"),
-                    },
+                match self.set_plugin_enabled(&path, enabled) {
+                    Ok(()) => ControlResponse::Ok,
+                    Err(message) => ControlResponse::Error { message },
                 }
             }
-            ControlRequest::SaveConfig { config } => match self.save_config(config) {
+            ControlRequest::SetPluginEnvironment {
+                plugin,
+                environment,
+            } => {
+                let Some(state) = self.states.iter().find(|state| state.plugin.id == plugin) else {
+                    return ControlResponse::Error {
+                        message: format!("unknown plugin: {plugin}"),
+                    };
+                };
+                let key = plugin::environment_key(&state.plugin.display_path);
+                let canonical = match &environment {
+                    Some(name) => match self.config.environment_named(name) {
+                        // `Default` is what an absent mapping means, so it is
+                        // never stored.
+                        Some(entry) if entry.is_default() => None,
+                        Some(entry) => Some(entry.name.clone()),
+                        None => {
+                            return ControlResponse::Error {
+                                message: format!("unknown environment: {name}"),
+                            }
+                        }
+                    },
+                    None => None,
+                };
+                if self
+                    .config
+                    .set_plugin_environment(&key, canonical.as_deref())
+                {
+                    if let Err(e) = self.persist_config() {
+                        return ControlResponse::Error { message: e };
+                    }
+                    log::info!(
+                        "plugin {key}: environment {}",
+                        canonical.as_deref().unwrap_or("Default")
+                    );
+                }
+                // A plugin whose environment was just created has to run in it.
+                self.reload_plugins();
+                ControlResponse::Ok
+            }
+            ControlRequest::SaveConfig { config } => match self.save_config(*config) {
                 Ok(()) => {
                     // A mode that no longer paints the screen drops the picture
                     // it kept, and a mode that now wants one takes it.
@@ -2236,17 +2676,27 @@ impl App {
                 Err(message) => ControlResponse::Error { message },
             },
             ControlRequest::OpenSettings => self.open_settings_window(target),
-            ControlRequest::SettingsPage => match self
-                .control
-                .as_ref()
-                .map(crate::control::ControlServer::settings_url)
-            {
-                Some(Ok(url)) => ControlResponse::SettingsUrl { url },
-                Some(Err(message)) => ControlResponse::Error { message },
-                None => ControlResponse::Error {
-                    message: "the control server is unavailable".to_string(),
-                },
-            },
+            ControlRequest::SettingsPage { plugin, tab } => {
+                // The window process names no place; the tray's pending hint
+                // says where the click that opened it pointed.
+                let hint = self
+                    .control
+                    .as_ref()
+                    .and_then(|server| server.take_page_hint());
+                let plugin = plugin.or_else(|| hint.as_ref().map(|(plugin, _)| plugin.clone()));
+                let tab = tab.or_else(|| hint.as_ref().map(|(_, tab)| tab.clone()));
+                match self
+                    .control
+                    .as_ref()
+                    .map(|server| server.settings_url_at(plugin.as_deref(), tab.as_deref()))
+                {
+                    Some(Ok(url)) => ControlResponse::SettingsUrl { url },
+                    Some(Err(message)) => ControlResponse::Error { message },
+                    None => ControlResponse::Error {
+                        message: "the control server is unavailable".to_string(),
+                    },
+                }
+            }
             // The tray has no window of its own, and GTK on Wayland refuses to
             // map a dialog whose parent is not topmost (`Tried to map a popup
             // with a non-top most parent`). The configuration window is a real
@@ -2313,6 +2763,7 @@ impl App {
                     opaque,
                     crate::webview::system_font_px(),
                     damage,
+                    self.config.menu_shadow_enabled(),
                 );
                 ControlResponse::MenuHtml { html }
             }
@@ -2331,6 +2782,10 @@ impl App {
                         "no action named {action:?}: pass an action id, or <plugin>:<row title>"
                     ),
                 },
+            },
+            ControlRequest::Url { url } => match crate::url::parse(&url) {
+                Ok(command) => self.run_scheme_command(command),
+                Err(message) => ControlResponse::Error { message },
             },
             ControlRequest::MenuBackdrop { monitor } => {
                 if self.wants_screen_picture() && !self.backdrop_cache.ready() {
@@ -2461,10 +2916,30 @@ impl App {
         }
     }
 
+    /// Write the in-memory configuration to the configured path, keeping the
+    /// command-line plugin directories out of the file.
+    fn persist_config(&self) -> Result<(), String> {
+        let mut file_config = self.config.clone();
+        file_config.plugin_dirs = self.file_plugin_dirs.clone();
+        file_config
+            .write_to(&self.config_path)
+            .map_err(|e| format!("{e:#}"))
+    }
+
     fn save_config(&mut self, mut next: Config) -> Result<(), String> {
+        // Before normalisation: it repairs a bad template with the platform
+        // default, which would hide the problem from the person who typed it.
+        next.validate_templates()?;
         next.normalize();
-        if !crate::terminal::valid_template(&next.terminal) {
-            return Err("terminal command must contain {script}".to_string());
+        // A mapping names a plugin that has to be here, so one that names none
+        // is dropped: the walk that decides counts disabled plugins and the ones
+        // an override hides.
+        let known = known_plugin_keys(&self.config, &self.disabled_plugins);
+        let before = next.plugin_environments.len();
+        next.plugin_environments
+            .retain(|key, _| known.contains(key));
+        if next.plugin_environments.len() != before {
+            log::info!("plugin_environments: dropped mappings for plugins that are not here");
         }
         if !crate::config::valid_log_level(&next.log_level) {
             return Err(format!(
@@ -2478,9 +2953,11 @@ impl App {
         if !crate::config::valid_menu_surface(&next.menu_surface) {
             return Err("menu_surface must be auto, layer-shell, fullscreen or x11".to_string());
         }
+        if !crate::config::valid_menu_shadow(&next.menu_shadow) {
+            return Err("menu_shadow must be auto, on or off".to_string());
+        }
         next.write_to(&self.config_path)
             .map_err(|e| format!("{e:#}"))?;
-        next.terminal_defaulted = false;
         self.file_plugin_dirs = next.plugin_dirs.clone();
         let mut effective = next;
         effective.set_plugin_dirs(self.plugin_dir_override.clone());
@@ -2516,12 +2993,18 @@ impl App {
         let Some(line) = state.current_header() else {
             return Err("no current header".to_string());
         };
-        let rendered = crate::tray::render::render_line(line, self.theme, self.scale)
-            .ok_or_else(|| "empty tray line".to_string())?;
-        let width = rendered.image.width();
-        let height = rendered.image.height();
+        // The preview is what the tray shows: one glyph on a compact item, the
+        // line with its text where the item carries a title.
+        let image = if crate::tray::compact_items(&self.config) {
+            crate::tray::render::compact_image(line, self.theme, self.scale)
+        } else {
+            crate::tray::render::render_line(line, self.theme, self.scale).map(|r| r.image)
+        };
+        let image = image.ok_or_else(|| "empty tray line".to_string())?;
+        let width = image.width();
+        let height = image.height();
         let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(rendered.image)
+        image::DynamicImage::ImageRgba8(image)
             .write_to(
                 &mut std::io::Cursor::new(&mut bytes),
                 image::ImageFormat::Png,
@@ -2673,6 +3156,12 @@ fn bounded_metadata(metadata: &crate::metadata::Metadata) -> crate::metadata::Me
     bounded.dependencies = clipped(&metadata.dependencies, SNAPSHOT_LINE_LIMIT);
     bounded.about_url = clipped(&metadata.about_url, SNAPSHOT_LINE_LIMIT);
     bounded.drop_types = clipped(&metadata.drop_types, SNAPSHOT_LINE_LIMIT);
+    bounded.droptypes = metadata
+        .droptypes
+        .iter()
+        .take(SNAPSHOT_ITEMS_LIMIT)
+        .map(|item| clipped(item, SNAPSHOT_LINE_LIMIT))
+        .collect();
     bounded.schedule = clipped(&metadata.schedule, SNAPSHOT_LINE_LIMIT);
     bounded.plugin_type = clipped(&metadata.plugin_type, SNAPSHOT_LINE_LIMIT);
     bounded.environment = metadata
@@ -2765,6 +3254,92 @@ fn open_path(path: &std::path::Path) -> ControlResponse {
     }
 }
 
+/// Write a plugin script into the first plugin directory.
+///
+/// Both `addplugin` forms end here, so a script that arrived over the network
+/// is placed exactly like one that came inline.
+///
+/// The file is written under a dot name beside its target and renamed into
+/// place: discovery skips dot names, the rename is atomic on the destination
+/// filesystem, and the mode that makes a script executable survives it.
+fn install_plugin(
+    config: &Config,
+    name: Option<&str>,
+    source: &crate::url::PluginSource,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let bytes = match source {
+        crate::url::PluginSource::Url(src) => crate::url::download(src)?,
+        crate::url::PluginSource::Content(text) => text.as_bytes().to_vec(),
+    };
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => match source {
+            crate::url::PluginSource::Url(src) => name_from_url(src),
+            // Only the parser can produce content without a name, and it
+            // refuses; this keeps a direct caller from writing a nameless file.
+            crate::url::PluginSource::Content(_) => "plugin.1m.sh".to_string(),
+        },
+    };
+    if name.ends_with(".vars.json") || name.ends_with(".off") || name.ends_with(".disabled") {
+        return Err(format!("addplugin names a non-plugin file: {name}"));
+    }
+    // A downloaded source installs on a worker thread and inline content on
+    // the event loop. Claiming a name is a check followed by a rename, so only
+    // one installer may be between them at a time: `rename` replaces an
+    // existing file silently.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _installing = INSTALL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = config
+        .plugin_dirs
+        .first()
+        .cloned()
+        .ok_or_else(|| "addplugin needs a plugin directory".to_string())?;
+    plugin::ensure_plugin_dirs(config);
+    let target = dir.join(&name);
+    if target.exists() {
+        return Err(format!("plugin already exists: {}", target.display()));
+    }
+    static STAGE: AtomicU64 = AtomicU64::new(0);
+    let staged = dir.join(format!(
+        ".download-{}-{}.tmp",
+        std::process::id(),
+        STAGE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = crate::fsutil::write_private(&staged, &bytes).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::rename(&staged, &target)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("cannot stage {name}: {e}"));
+    }
+    Ok(target)
+}
+
+/// The file name a plugin URL implies: its last path segment, when that is a
+/// plain file name.
+fn name_from_url(src: &str) -> String {
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    let segment = path.rsplit('/').next().unwrap_or("");
+    let valid = (1..=128).contains(&segment.len())
+        && !segment.starts_with('.')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        segment.to_string()
+    } else {
+        "plugin.1m.sh".to_string()
+    }
+}
+
 pub fn run(
     config: Config,
     config_path: Option<PathBuf>,
@@ -2787,6 +3362,9 @@ pub fn run(
         .map(|monitor| monitor.scale_factor())
         .unwrap_or(2.0);
     let scale = crate::tray::render::scale_for(Some(monitor_scale), config.tray_scale);
+    // A notification's click is only delivered to a delegate that was in place
+    // before it was posted.
+    crate::notify::prepare();
     let proxy = event_loop.create_proxy();
     let control = match ControlServer::start(proxy.clone()) {
         Ok(server) => Some(server),
@@ -2796,7 +3374,9 @@ pub fn run(
         }
     };
     let config_path = config_path.unwrap_or_else(crate::config::default_config_path);
-    if config.terminal_defaulted {
+    // A first run writes the configuration once, so the platform's own launch
+    // templates are there to read and edit instead of living only in the code.
+    if !config_path.exists() {
         match config.write_to(&config_path) {
             Ok(()) => log::info!("wrote configuration {}", config_path.display()),
             Err(e) => log::warn!(
@@ -2958,6 +3538,34 @@ pub fn run(
                 }
             }
             Event::UserEvent(UserEvent::Tick) => app.on_tick(),
+            Event::UserEvent(UserEvent::Scheme { url }) => match crate::url::parse(&url) {
+                Ok(command) => {
+                    if let ControlResponse::Error { message } = app.run_scheme_command(command) {
+                        log::warn!("{message}");
+                    }
+                }
+                Err(message) => log::warn!("{message}"),
+            },
+            Event::UserEvent(UserEvent::SchemeApplied { outcome, reload }) => match outcome {
+                Ok(message) => {
+                    log::info!("{message}");
+                    if reload {
+                        app.reload_plugins();
+                    }
+                }
+                Err(message) => log::warn!("{message}"),
+            },
+            Event::UserEvent(UserEvent::SchemeDownloaded {
+                name,
+                body,
+                exit_after,
+            }) => match app.ephemeral.set(&name, &body, exit_after) {
+                Ok(()) => {
+                    log::info!("ephemeral plugin {name} set");
+                    app.reload_plugins();
+                }
+                Err(message) => log::warn!("{message}"),
+            },
             Event::UserEvent(UserEvent::OpenWebView { plugin, request }) => {
                 app.open_webview(event_loop, plugin, request);
             }
@@ -3047,6 +3655,22 @@ pub fn run(
                     }
                 }
             }
+            // macOS delivers a registered scheme as an Apple Event, not as a
+            // command line, so the URL arrives here rather than in `main`.
+            Event::Opened { urls } => {
+                for url in urls {
+                    match crate::url::parse(url.as_str()) {
+                        Ok(command) => {
+                            if let ControlResponse::Error { message } =
+                                app.run_scheme_command(command)
+                            {
+                                log::warn!("{message}");
+                            }
+                        }
+                        Err(message) => log::warn!("{message}"),
+                    }
+                }
+            }
             Event::LoopDestroyed => {
                 if crate::webview::settings_window_is_separate() {
                     control::close_settings_window();
@@ -3061,14 +3685,18 @@ pub fn run(
 
 /// The page-side anchor for a host anchor.
 ///
-/// A tray host reports the anchor in logical pixels while a monitor is described
-/// in physical ones, and a page lays out in one or the other depending on the
-/// surface; this is the single place that reconciles the three.
+/// Three frames meet here: the host's anchor, a monitor described in physical
+/// pixels, and a page that lays out in logical or in device pixels depending on
+/// the surface. `host_device_pixels` says which frame the host speaks — the
+/// macOS and Windows tray reports device pixels, a Wayland host reports logical
+/// ones — and `page_device_pixels` which frame the page lays out in. This is the
+/// single place that reconciles them.
 fn page_anchor(
     anchor: crate::webview::Anchor,
     monitor: (f64, f64, f64, f64),
     factor: f64,
-    device_pixels: bool,
+    host_device_pixels: bool,
+    page_device_pixels: bool,
 ) -> menu::html::MenuAnchor {
     let (monitor_x, monitor_y, monitor_width, monitor_height) = monitor;
     // The page of a Wayland surface lays out in logical pixels, which is
@@ -3077,14 +3705,26 @@ fn page_anchor(
     // an X11 window lays out in device pixels, so it is scaled up instead.
     let logical = (monitor_width / factor, monitor_height / factor);
     let to_page = |x: f64, y: f64| {
+        let offset = (x - monitor_x, y - monitor_y);
+        if host_device_pixels {
+            // A device-pixel anchor is offset from the monitor's physical
+            // origin; a logical page gets that offset divided back down. Used
+            // as a logical coordinate, a Retina tray rect sits at twice its
+            // distance from the left edge, so the panel opens far to the right
+            // of its icon.
+            return if page_device_pixels {
+                offset
+            } else {
+                (offset.0 / factor, offset.1 / factor)
+            };
+        }
         // The host reports logical pixels. A point beyond the monitor's
         // *logical* size, measured from the monitor's own origin, cannot be
         // logical: that host is reporting device pixels, so the offset it
         // gives is halved for a logical page instead of used as it is.
-        let offset = (x - monitor_x, y - monitor_y);
         let beyond_logical = offset.0 > logical.0 || offset.1 > logical.1;
         let logical_offset = (x - monitor_x / factor, y - monitor_y / factor);
-        if device_pixels {
+        if page_device_pixels {
             (logical_offset.0 * factor, logical_offset.1 * factor)
         } else if factor > 1.0 && beyond_logical {
             (offset.0 / factor, offset.1 / factor)
@@ -3093,7 +3733,7 @@ fn page_anchor(
         }
     };
     log::debug!(
-        "menu anchor {anchor:?} on monitor {monitor:?} at scale {factor} → logical size {logical:?}, device pixels {device_pixels}"
+        "menu anchor {anchor:?} on monitor {monitor:?} at scale {factor} → logical size {logical:?}, host device pixels {host_device_pixels}, page device pixels {page_device_pixels}"
     );
     match anchor {
         crate::webview::Anchor::Tray(rect) => {
@@ -3140,9 +3780,73 @@ fn entry_named(nodes: &[menu::MenuNode], needle: &str) -> Option<String> {
     None
 }
 
+/// The plugin keys a configuration save keeps a mapping for: every plugin the
+/// plugin directories hold, whatever an override says about it, plus the files
+/// renamed `.disabled`.
+fn known_plugin_keys(config: &Config, disabled: &[plugin::DisabledPlugin]) -> HashSet<String> {
+    // A disabled plugin is still here, and one a configuration override hides
+    // is on disk too, so the walk that decides runs with no overrides at all.
+    let mut every = config.clone();
+    every.overrides.clear();
+    plugin::discover(&every)
+        .iter()
+        .map(|plugin| plugin::environment_key(&plugin.display_path))
+        .chain(disabled.iter().map(|plugin| plugin.name_part.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{click_policy, page_anchor};
+    use super::{click_policy, known_plugin_keys, page_anchor};
+    use crate::config::{Config, Override};
+    use crate::plugin;
+
+    /// A mapping names a plugin that exists, so a save keeps it while the
+    /// plugin is here — including one a configuration override hides, which a
+    /// plain discovery pass does not return.
+    #[test]
+    fn a_save_keeps_mappings_for_plugins_an_override_hides() {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-known-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept.1m.sh"), "#!/bin/sh\necho kept\n").unwrap();
+        std::fs::write(dir.join("hidden.1m.sh"), "#!/bin/sh\necho hidden\n").unwrap();
+        let config = Config {
+            plugin_dirs: vec![dir.clone()],
+            overrides: vec![Override {
+                path: "hidden.*".into(),
+                enabled: Some(false),
+            }],
+            ..Config::default()
+        };
+        let discovered: Vec<String> = plugin::discover(&config)
+            .into_iter()
+            .map(|plugin| plugin.name)
+            .collect();
+        assert_eq!(discovered, ["kept"], "the override hides `hidden`");
+        let keys = known_plugin_keys(&config, &[]);
+        assert!(keys.contains("kept"), "{keys:?}");
+        assert!(keys.contains("hidden"), "{keys:?}");
+
+        // A file renamed `.disabled` is not in the walk, so the disabled list
+        // carries it.
+        let keys = known_plugin_keys(
+            &config,
+            &[plugin::DisabledPlugin {
+                name: "sleepy".into(),
+                name_part: "sleepy".into(),
+                path: dir.join("sleepy.1m.sh.disabled"),
+            }],
+        );
+        assert!(keys.contains("sleepy"), "{keys:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn click_policy_matrix() {
@@ -3171,21 +3875,21 @@ mod tests {
         // A logical page on a logical host: the point is used as it is, offset
         // by the monitor's own logical origin (zero on the primary).
         assert_eq!(
-            page_anchor(click(100.0, 50.0), primary, 2.0, false),
+            page_anchor(click(100.0, 50.0), primary, 2.0, false, false),
             page(100.0, 50.0)
         );
 
         // The same page, but the host reported device pixels: a point beyond the
         // monitor's logical size can only be device pixels, so it is halved.
         assert_eq!(
-            page_anchor(click(2000.0, 600.0), primary, 2.0, false),
+            page_anchor(click(2000.0, 600.0), primary, 2.0, false, false),
             page(1000.0, 300.0)
         );
 
         // An X11 page lays out in device pixels, so a logical point is scaled up
         // again after the monitor's origin is taken out.
         assert_eq!(
-            page_anchor(click(100.0, 50.0), primary, 2.0, true),
+            page_anchor(click(100.0, 50.0), primary, 2.0, false, true),
             page(200.0, 100.0)
         );
 
@@ -3194,8 +3898,57 @@ mod tests {
         // that used to produce a negative anchor.
         let secondary = (3840.0, 0.0, 3840.0, 2160.0);
         assert_eq!(
-            page_anchor(click(2000.0, 400.0), secondary, 2.0, false),
+            page_anchor(click(2000.0, 400.0), secondary, 2.0, false, false),
             page(80.0, 400.0)
+        );
+    }
+
+    /// Regression: on a Retina display the macOS tray reports its rect in
+    /// device pixels while the page lays out in logical ones, so a point used
+    /// as-is opened the panel at twice its distance from the left edge — far to
+    /// the right of its icon, worst for the icons left of the notch.
+    #[test]
+    fn a_device_pixel_host_is_divided_down_for_a_logical_page() {
+        let built_in = (0.0, 0.0, 3024.0, 1964.0);
+        let tray = |x: f64, y: f64, width: f64, height: f64| {
+            crate::webview::Anchor::Tray(crate::tray::Rect {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        // An icon at 600 device pixels (300 logical) with a 44-pixel (22
+        // logical) width.
+        assert_eq!(
+            page_anchor(tray(600.0, 0.0, 44.0, 44.0), built_in, 2.0, true, false),
+            crate::menu::html::MenuAnchor::Tray {
+                x: 300.0,
+                y: 0.0,
+                width: 22.0,
+                height: 22.0
+            }
+        );
+        // A device-pixel page keeps the pixels as they are.
+        assert_eq!(
+            page_anchor(tray(600.0, 0.0, 44.0, 44.0), built_in, 2.0, true, true),
+            crate::menu::html::MenuAnchor::Tray {
+                x: 600.0,
+                y: 0.0,
+                width: 22.0,
+                height: 22.0
+            }
+        );
+        // A click point is converted the same way.
+        assert_eq!(
+            page_anchor(
+                crate::webview::Anchor::Click((600.0, 100.0)),
+                built_in,
+                2.0,
+                true,
+                false
+            ),
+            crate::menu::html::MenuAnchor::Click { x: 300.0, y: 50.0 }
         );
     }
 }

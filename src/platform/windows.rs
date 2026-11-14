@@ -7,13 +7,31 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
-/// Terminal command template that runs a generated script.
-pub fn default_terminal_command() -> String {
+/// Where a script runs by default.
+///
+/// A plugin is a POSIX shell script, so the default names the shells that can
+/// read one: Git for Windows' bash, MSYS2's, then any `bash` on `PATH`. The
+/// candidates are tried in order, so a machine with none of them still gets a
+/// clear error instead of a silent no-op.
+pub fn default_environment_command() -> String {
+    "\"C:/Program Files/Git/bin/bash.exe\" {launcher}; \
+     \"C:/msys64/usr/bin/bash.exe\" {launcher}; bash {launcher}"
+        .to_string()
+}
+
+/// Which window shows a `terminal=true` action.
+pub fn default_presentation_command() -> String {
     if find_executable("wt").is_some() {
-        "wt -d {cwd} cmd /c {script}".to_string()
+        "wt -d {cwd} cmd /c {launcher}".to_string()
     } else {
-        "cmd /c start \"\" /k {script}".to_string()
+        "cmd /c start \"\" /k {launcher}".to_string()
     }
+}
+
+/// The presentation body: a batch file, because that is what the Windows
+/// terminal command runs.
+pub fn default_presentation_script() -> String {
+    "@echo off\n{run:raw}\n".to_string()
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

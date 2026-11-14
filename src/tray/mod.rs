@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::config::Config;
 use crate::model::MenuLine;
 use crate::scheduler::PluginState;
 use crate::theme::Theme;
@@ -223,8 +224,8 @@ impl Tray {
         #[cfg(not(target_os = "linux"))]
         {
             self.inner.icon.rect().map(|rect| Rect {
-                x: f64::from(rect.position.x),
-                y: f64::from(rect.position.y),
+                x: rect.position.x,
+                y: rect.position.y,
                 width: f64::from(rect.size.width),
                 height: f64::from(rect.size.height),
             })
@@ -312,21 +313,33 @@ impl Tray {
     pub fn set_click_policy(&self, _left: bool, _right: bool) {}
 }
 
+/// How a plugin's item presents itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Presentation {
+    /// One glyph rather than a line of text (see [`compact_items`]).
+    pub compact: bool,
+    /// Whether the host is given the native menu: false where the webview popup
+    /// replaces it, so the host has nothing to show and leaves the click to us.
+    pub attach_menu: bool,
+}
+
 /// Create a plugin's tray icon.
-///
-/// `attach_menu` is false where the webview popup replaces the native menu: the
-/// host then has nothing to show and leaves the click to us.
 pub(crate) fn create(
     state: &PluginState,
     theme: Theme,
     scale: f32,
-    attach_menu: bool,
+    presentation: Presentation,
     menu: crate::menu::BuiltMenu,
     events: &Sink,
     activate: &Activate,
 ) -> Option<Tray> {
+    let Presentation {
+        compact,
+        attach_menu,
+    } = presentation;
     #[cfg(target_os = "linux")]
     {
+        let _ = compact;
         let view = initial_view(state, theme, scale, attach_menu.then_some(menu.menu));
         let inner = match Inner::spawn(&state.plugin.id, attach_menu, view, events, activate) {
             Ok(inner) => inner,
@@ -359,28 +372,39 @@ pub(crate) fn create(
             .with_menu_on_right_click(!PRESENT_MENUS_OURSELVES);
 
         if let Some(line) = state.current_header() {
-            let (icon, is_template) = icon_for(line, theme, scale);
-            #[cfg(not(target_os = "macos"))]
-            let _ = is_template;
-            if let Some(icon) = icon {
+            if compact {
+                if let Some((icon, templated)) = render::compact_icon(line, theme, scale) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        builder = if templated {
+                            builder.with_icon_templated(icon)
+                        } else {
+                            builder.with_icon(icon)
+                        };
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = templated;
+                        builder = builder.with_icon(icon);
+                    }
+                }
+            } else {
                 #[cfg(target_os = "macos")]
                 {
-                    builder = if is_template {
-                        builder.with_icon_templated(icon)
-                    } else {
-                        builder.with_icon(icon)
-                    };
+                    let (icon, template) = icon_for(line, theme, scale);
+                    if let Some(icon) = icon {
+                        builder = if template {
+                            builder.with_icon_templated(icon)
+                        } else {
+                            builder.with_icon(icon)
+                        };
+                    }
+                    if let Some(title) = title_for(line) {
+                        builder = builder.with_title(title);
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
-                {
-                    builder = builder.with_icon(icon);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(title) = title_for(line) {
-                    builder = builder.with_title(title);
-                }
+                let _ = line;
             }
         }
 
@@ -391,13 +415,16 @@ pub(crate) fn create(
 
         let visible = state.error.is_some()
             || state.current_header().is_some_and(|line| {
+                if compact {
+                    return render::compact_image(line, theme, scale).is_some();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     title_for(line).is_some() || icon_for(line, theme, scale).0.is_some()
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    render::pixmap(line, theme, scale).is_some()
+                    render::compact_image(line, theme, scale).is_some()
                 }
             });
         match builder.build() {
@@ -419,7 +446,7 @@ pub(crate) fn create(
     }
 }
 
-pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32) {
+pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compact: bool) {
     let error = state.error.is_some();
     if error {
         #[cfg(target_os = "linux")]
@@ -473,45 +500,62 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32) {
 
     #[cfg(target_os = "linux")]
     {
-        let images = render::pixmaps(line, theme, scale);
+        // Linux is always compact: the panel draws one bitmap and no label.
+        let _ = compact;
+        let images = render::compact_pixmaps(line, theme, scale);
         if images.is_empty() {
             tray_set_visible(tray, false);
             return;
         }
         let icons = sni::icons(&images);
-        tray.inner.update(move |view| view.set_icons(icons.clone()));
+        tray.inner.update(move |view| {
+            view.set_icons(icons.clone());
+            view.set_title(String::new());
+        });
         tray.set_tooltip(&tooltip(state));
         tray_set_visible(tray, true);
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        #[cfg(target_os = "macos")]
-        let (icon, template) = icon_for(line, theme, scale);
-        #[cfg(target_os = "macos")]
-        {
-            if icon.is_none() && title_for(line).is_none() {
+        if compact {
+            let Some((icon, templated)) = render::compact_icon(line, theme, scale) else {
                 tray_set_visible(tray, false);
                 return;
-            }
-            if template {
-                let _ = tray.inner.icon.set_icon_templated(icon);
-            } else {
-                let _ = tray.inner.icon.set_icon(icon);
-            }
-            tray.inner.icon.set_title(title_for(line));
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            match render::pixmap(line, theme, scale) {
-                Some(icon) => {
+            };
+            #[cfg(target_os = "macos")]
+            {
+                if templated {
+                    let _ = tray.inner.icon.set_icon_templated(Some(icon));
+                } else {
                     let _ = tray.inner.icon.set_icon(Some(icon));
                 }
-                None => {
+                // A compact item has no title: the text is in the menu's first
+                // row and in the tooltip.
+                tray.inner.icon.set_title(None::<&str>);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = templated;
+                let _ = tray.inner.icon.set_icon(Some(icon));
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let (icon, template) = icon_for(line, theme, scale);
+                if icon.is_none() && title_for(line).is_none() {
                     tray_set_visible(tray, false);
                     return;
                 }
+                if template {
+                    let _ = tray.inner.icon.set_icon_templated(icon);
+                } else {
+                    let _ = tray.inner.icon.set_icon(icon);
+                }
+                tray.inner.icon.set_title(title_for(line));
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = line;
         }
         tray.set_tooltip(&tooltip(state));
         tray_set_visible(tray, true);
@@ -537,7 +581,7 @@ pub(crate) fn create_app(
     #[cfg(target_os = "linux")]
     {
         let view = sni::View::default()
-            .with_icons(sni::icons(&render::pixmaps(&line, theme, scale)))
+            .with_icons(sni::icons(&render::compact_pixmaps(&line, theme, scale)))
             .with_title("trayscripter".to_string())
             .with_tooltip("trayscripter".to_string())
             .with_visible(true)
@@ -578,7 +622,7 @@ pub(crate) fn create_app(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            if let Some(icon) = render::pixmap(&line, theme, scale) {
+            if let Some((icon, _)) = render::compact_icon(&line, theme, scale) {
                 builder = builder.with_icon(icon);
             }
         }
@@ -619,7 +663,7 @@ fn initial_view(
                 vec![(width, height, into_raw(image))]
             })
             .unwrap_or_default(),
-        (None, Some(line)) => render::pixmaps(line, theme, scale),
+        (None, Some(line)) => render::compact_pixmaps(line, theme, scale),
         (None, None) => Vec::new(),
     };
     // A host that registers an item without any pixmap logs
@@ -668,20 +712,37 @@ pub fn convert(event: tray_icon::TrayIconEvent) -> Event {
         x: position.x,
         y: position.y,
         rect: Some(Rect {
-            x: f64::from(rect.position.x),
-            y: f64::from(rect.position.y),
+            x: rect.position.x,
+            y: rect.position.y,
             width: f64::from(rect.size.width),
             height: f64::from(rect.size.height),
         }),
     })
 }
 
+/// Whether this platform's items are compact: one glyph, no text.
+///
+/// Windows and Linux give an item a single small bitmap and no label, where a
+/// line of text is illegible, so they are always compact. A macOS menu-bar item
+/// carries a title beside its icon, where text is legible, so it keeps that
+/// unless the configuration asks for compact items.
+pub fn compact_items(config: &Config) -> bool {
+    !cfg!(target_os = "macos") || config.tray_compact
+}
+
 pub fn tooltip(state: &PluginState) -> String {
     if let Some(header) = state.current_header() {
         if let Some(value) = header.params.get("tooltip") {
             if !value.is_empty() {
-                return value.to_string();
+                return tooltip_text(value);
             }
+        }
+        // A compact item shows one glyph, so the text of the line behind it has
+        // nowhere else to be read. A script that sets its own tooltip knows what
+        // it wants that-hover to say, so its text wins.
+        let text = header.title.trim();
+        if !text.is_empty() {
+            return tooltip_text(text);
         }
     }
     if !state.plugin.metadata.title.is_empty() {
@@ -690,13 +751,50 @@ pub fn tooltip(state: &PluginState) -> String {
     state.plugin.name.clone()
 }
 
+/// A tooltip the tray can hold.
+///
+/// `NOTIFYICONDATAW.szTip` is 128 UTF-16 units and `tray-icon` copies that many
+/// and drops the rest without a word, so a longer tooltip is cut here, where the
+/// reader gets an ellipsis instead of a sentence that stops in the middle.
+fn tooltip_text(text: &str) -> String {
+    #[cfg(target_os = "windows")]
+    const LIMIT: usize = 127;
+    #[cfg(not(target_os = "windows"))]
+    const LIMIT: usize = usize::MAX;
+    clip_to(text, LIMIT)
+}
+
+/// `text` cut to `limit` UTF-16 units, with an ellipsis when it was cut. The
+/// ellipsis takes one of those units, so the result never exceeds `limit`.
+fn clip_to(text: &str, limit: usize) -> String {
+    let room = limit.saturating_sub(1);
+    let mut units = 0;
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let size = ch.len_utf16();
+        if units + size > room {
+            break;
+        }
+        units += size;
+        end = index + ch.len_utf8();
+    }
+    if end >= text.len() {
+        return text.to_string();
+    }
+    let mut cut = text[..end].to_string();
+    cut.push('\u{2026}');
+    cut
+}
+
 #[cfg(target_os = "macos")]
 fn title_for(line: &MenuLine) -> Option<String> {
     let text = line.title.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The icon of an item that carries its title: macOS draws the symbol or the
+/// image beside the text, and the text itself is native.
+#[cfg(target_os = "macos")]
 fn icon_for(line: &MenuLine, theme: Theme, scale: f32) -> (Option<tray_icon::Icon>, bool) {
     let template = line.params.get("templateimage");
     let image_value = template.or_else(|| line.params.get("image"));
@@ -723,4 +821,66 @@ fn icon_for(line: &MenuLine, theme: Theme, scale: f32) -> (Option<tray_icon::Ico
         tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
     });
     (icon, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_output;
+
+    fn state_with(output: &str) -> PluginState {
+        let plugin = crate::plugin::fixture_plugin(
+            "/tmp/tooltip-test.sh",
+            std::path::Path::new("/tmp"),
+            None,
+        );
+        let mut state = PluginState::new(plugin, true);
+        state.output = Some(parse_output(output));
+        state
+    }
+
+    /// A compact item shows one glyph, so the text of the line behind it is what
+    /// a hover reads — unless the script says what the hover should say.
+    #[test]
+    fn the_tooltip_carries_the_line_unless_the_script_sets_one() {
+        assert_eq!(tooltip(&state_with("Test\n---\nA")), "Test");
+        assert_eq!(
+            tooltip(&state_with("Test | tooltip=\"Everything is fine\"\n---\nA")),
+            "Everything is fine"
+        );
+        // An icon-only line has no text to show, so the plugin's name stands in.
+        assert_eq!(tooltip(&state_with(":gear:\n---\nA")), "tooltip-test");
+    }
+
+    /// A tooltip is cut where the tray can hold it, with an ellipsis, rather than
+    /// mid-sentence by the platform: Windows' field is 128 UTF-16 units.
+    #[test]
+    fn a_tooltip_is_cut_to_what_the_tray_holds() {
+        let long = "x".repeat(400);
+        let cut = clip_to(&long, 127);
+        assert_eq!(cut.chars().count(), 127, "{cut}");
+        assert!(cut.ends_with('\u{2026}'));
+        // A wide character is two units, and is never split.
+        let wide = clip_to(&"\u{1F680}".repeat(10), 5);
+        assert_eq!(wide, "\u{1F680}\u{1F680}\u{2026}");
+        assert_eq!(tooltip_text("Test"), "Test");
+    }
+
+    /// The platform rule: only macOS has the choice, because only it has a label
+    /// beside the icon.
+    #[test]
+    fn compact_items_follow_the_platform() {
+        let plain = Config::default();
+        let compact = Config {
+            tray_compact: true,
+            ..Config::default()
+        };
+        if cfg!(target_os = "macos") {
+            assert!(!compact_items(&plain));
+            assert!(compact_items(&compact));
+        } else {
+            assert!(compact_items(&plain));
+            assert!(compact_items(&compact));
+        }
+    }
 }

@@ -245,38 +245,147 @@ fn draw_image(canvas: &mut RgbaImage, image: &RgbaImage, x: i32, y: i32) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn pixmap(line: &MenuLine, theme: Theme, scale: f32) -> Option<tray_icon::Icon> {
-    let rendered = render_line(line, theme, scale)?;
-    let width = rendered.image.width();
-    let height = rendered.image.height();
-    tray_icon::Icon::from_rgba(rendered.image.into_raw(), width, height).ok()
+/// The one character a compact item shows for a line with no icon of its own:
+/// the first character of its text, which is legible at tray size where a line
+/// of text is not.
+pub fn monogram(text: &str) -> Option<char> {
+    text.trim().chars().next()
 }
 
-/// The icon at several sizes, smallest first.
+/// Whether the tray shows the whole text of `line`, so a menu row for it would
+/// only repeat it.
 ///
-/// A StatusNotifier item publishes a set of pixmaps and the host draws the one
-/// closest to its own tray size; scaling that one is how a HiDPI panel gets a
-/// sharp icon instead of a stretched 1× bitmap.
+/// A compact item draws one glyph — the line's own image, else its leading
+/// symbol, else the first character of its text — so only a one-character line
+/// is shown in full there. An item that carries a title, as a macOS menu-bar
+/// item does, shows all of it.
+pub fn text_shown(line: &MenuLine, compact: bool) -> bool {
+    let text = line.title.trim();
+    if text.is_empty() || !compact {
+        return true;
+    }
+    let has_image =
+        line.params.get("image").is_some() || line.params.get("templateimage").is_some();
+    if has_image || line.icon.is_some() {
+        return false;
+    }
+    text.chars().count() == 1
+}
+
+/// One compact item's glyph: the line's image, else its leading symbol, else the
+/// first character of its text drawn large. Trimmed to its ink, so the glyph
+/// fills the slot the host gives it instead of sitting in a wide canvas.
+pub fn compact_image(line: &MenuLine, theme: Theme, scale: f32) -> Option<RgbaImage> {
+    let scale = scale.clamp(1.0, 4.0);
+    let size = (22.0 * scale).round().max(1.0) as u32;
+    let template = line.params.get("templateimage");
+    if let Some(value) = template.or_else(|| line.params.get("image")) {
+        // A picture keeps its own margins: it was drawn for this slot. One that
+        // cannot be read leaves the line to its symbol or its monogram.
+        if let Ok(image) = crate::icons::decode_image(
+            value,
+            theme,
+            theme.text_color(),
+            template.is_some(),
+            Some((size, size)),
+        ) {
+            return Some(image);
+        }
+    }
+    let margin = scale.round().max(1.0) as u32;
+    if let Some(icon) = line.icon.as_deref() {
+        if let Some(image) =
+            crate::icons::symbol_image_filled(icon, line.icon_filled, size as f32 * 0.95, theme)
+        {
+            return Some(trim_to_ink(image, margin));
+        }
+    }
+    let ch = monogram(&line.title)?;
+    let image = render_monogram(ch, theme.text_color(), size)?;
+    Some(trim_to_ink(image, margin))
+}
+
+/// One character, drawn to fill a square canvas.
+fn render_monogram(ch: char, color: [u8; 3], size: u32) -> Option<RgbaImage> {
+    let font = system_font()?;
+    // Three quarters of the slot is the whole point: a line raster sets its text
+    // to 15px in a 22px canvas, which is what makes it a smudge at tray size.
+    let px = size as f32 * 0.86;
+    let (metrics, bitmap) = font.rasterize(ch, px);
+    if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
+        return None;
+    }
+    let mut canvas = RgbaImage::new(size, size);
+    let top = (size as f32 - metrics.height as f32) / 2.0;
+    let baseline = top + metrics.ymin as f32 + metrics.height as f32;
+    let pen_x = (size as f32 - metrics.advance_width) / 2.0;
+    draw_glyph(&mut canvas, font, ch, px, pen_x, baseline, color);
+    Some(canvas)
+}
+
+/// The icon a compact item publishes, and whether macOS may tint it.
+#[cfg(not(target_os = "linux"))]
+pub fn compact_icon(line: &MenuLine, theme: Theme, scale: f32) -> Option<(tray_icon::Icon, bool)> {
+    let image = compact_image(line, theme, scale)?;
+    let (width, height) = image.dimensions();
+    let icon = tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()?;
+    // A symbol or a monogram is drawn in the text colour, which the system then
+    // tints; a picture is shown as it is unless it asked to be a template.
+    let has_image =
+        line.params.get("image").is_some() || line.params.get("templateimage").is_some();
+    let templated = !has_image || line.params.get("templateimage").is_some();
+    Some((icon, templated))
+}
+
+/// The compact glyph at several sizes, smallest first.
+///
+/// A StatusNotifier host fits the published pixmap into its own slot and the
+/// panel's size is unknown, so the same glyph is offered at 1×, 1.5× and 2× and
+/// the host picks what it needs.
 #[cfg(target_os = "linux")]
-pub fn pixmaps(line: &MenuLine, theme: Theme, scale: f32) -> Vec<(u32, u32, Vec<u8>)> {
+pub fn compact_pixmaps(line: &MenuLine, theme: Theme, scale: f32) -> Vec<(u32, u32, Vec<u8>)> {
     let mut images = Vec::new();
     for factor in [1.0, 1.5, 2.0] {
-        let Some(rendered) = render_line(line, theme, scale * factor) else {
+        let Some(image) = compact_image(line, theme, scale * factor) else {
             continue;
         };
-        let width = rendered.image.width();
-        // `render_line` clamps its own scale, so a high `tray_scale` can make two
-        // factors render the same size: publishing it twice gains nothing and
-        // costs the host a duplicate entry.
+        let (width, height) = image.dimensions();
+        // A high `tray_scale` can make two factors render the same size:
+        // publishing it twice gains nothing and costs the host a duplicate.
         if images.iter().any(|(known, _, _)| *known == width) {
             continue;
         }
-        let width = rendered.image.width();
-        let height = rendered.image.height();
-        images.push((width, height, rendered.image.into_raw()));
+        images.push((width, height, image.into_raw()));
     }
     images
+}
+
+/// Crop a rendered icon to its visible ink plus `margin` pixels.
+///
+/// Pixels whose alpha is under a few percent are the glyph's antialiasing
+/// fringe and do not count as ink. An image with no ink is returned unchanged.
+pub fn trim_to_ink(image: RgbaImage, margin: u32) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let (mut min_x, mut min_y) = (width, height);
+    let (mut max_x, mut max_y) = (0, 0);
+    let mut any = false;
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] > 8 {
+            any = true;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !any {
+        return image;
+    }
+    let x0 = min_x.saturating_sub(margin);
+    let y0 = min_y.saturating_sub(margin);
+    let x1 = (max_x + margin + 1).min(width);
+    let y1 = (max_y + margin + 1).min(height);
+    image::imageops::crop_imm(&image, x0, y0, x1 - x0, y1 - y0).to_image()
 }
 
 fn draw_glyph(
@@ -338,9 +447,9 @@ mod tests {
     /// draws, which is what makes a HiDPI tray sharp instead of stretched.
     #[cfg(target_os = "linux")]
     #[test]
-    fn pixmaps_cover_several_sizes() {
+    fn compact_pixmaps_cover_several_sizes() {
         let line = MenuLine::plain("Updates");
-        let images = pixmaps(&line, Theme::Light, 1.0);
+        let images = compact_pixmaps(&line, Theme::Light, 1.0);
         assert_eq!(images.len(), 3, "one image per size");
         let heights: Vec<u32> = images.iter().map(|(_, height, _)| *height).collect();
         assert!(
@@ -350,6 +459,76 @@ mod tests {
         for (width, height, pixels) in &images {
             assert_eq!(pixels.len(), (*width as usize) * (*height as usize) * 4);
         }
+    }
+
+    /// The item shows one character, and it has to be a big one: a line's text
+    /// is drawn at 15/22 of the canvas, which is what makes it a smudge in a
+    /// 16px tray slot.
+    #[test]
+    fn a_monogram_fills_most_of_its_slot() {
+        let size = 22.0 * 2.0;
+        let image = compact_image(&MenuLine::plain("Updates"), Theme::Light, 2.0)
+            .expect("no usable system font: the monogram cannot be verified here");
+        assert!(image.width() > 0);
+        assert!(
+            f32::from(image.height() as u16) > size * 0.5,
+            "the glyph fills the slot: {} of {size}",
+            image.height()
+        );
+        // And it is a glyph, not an empty canvas: the ink covers a fair share.
+        let ink = image.pixels().filter(|pixel| pixel[3] > 8).count();
+        let area = (image.width() * image.height()) as usize;
+        assert!(ink > area / 10, "the glyph has ink: {ink} of {area}");
+    }
+
+    /// The first character is the monogram, whatever the rest of the line says.
+    #[test]
+    fn the_monogram_is_the_first_character() {
+        assert_eq!(monogram("  Updates"), Some('U'));
+        assert_eq!(monogram("\u{1F680} Launch"), Some('\u{1F680}'));
+        assert_eq!(monogram("   "), None);
+        assert_eq!(monogram(""), None);
+    }
+
+    /// A menu row is only worth its space when the item does not already show
+    /// the same text.
+    #[test]
+    fn text_shown_says_what_a_compact_item_hides() {
+        let plain = MenuLine::plain("Test");
+        assert!(text_shown(&plain, false), "a title shows the whole line");
+        assert!(!text_shown(&plain, true), "one glyph hides most of it");
+
+        let single = MenuLine::plain("T");
+        assert!(text_shown(&single, true), "the glyph is the whole text");
+
+        let mut symbol = MenuLine::plain("Test");
+        symbol.icon = Some("gear".into());
+        assert!(!text_shown(&symbol, true), "the glyph is the symbol");
+
+        let mut image = MenuLine::plain("T");
+        image.params.insert("image", "x.png");
+        assert!(!text_shown(&image, true), "the glyph is the image");
+
+        assert!(text_shown(&MenuLine::plain(""), true), "nothing to repeat");
+    }
+
+    /// A picture or a symbol that cannot be read must not hide the item: the
+    /// text still has a glyph to show.
+    #[test]
+    fn an_unreadable_glyph_falls_back_to_the_text() {
+        let mut image = MenuLine::plain("Updates");
+        image.params.insert("image", "definitely-not-a-picture.png");
+        assert!(
+            compact_image(&image, Theme::Light, 2.0).is_some(),
+            "a broken image falls back to the monogram"
+        );
+
+        let mut symbol = MenuLine::plain("Updates");
+        symbol.icon = Some("definitely-not-a-symbol".into());
+        assert!(
+            compact_image(&symbol, Theme::Light, 2.0).is_some(),
+            "an unknown symbol falls back to the monogram"
+        );
     }
 
     #[test]
@@ -373,5 +552,43 @@ mod tests {
         let rendered = render_line(&line, Theme::Dark, 2.0).unwrap();
         assert!(rendered.image.width() > 0);
         assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
+    }
+
+    /// A panel fits the published bitmap into its own slot: transparent margins
+    /// around the ink would be scaled down with it and leave the icon smaller
+    /// than its neighbours.
+    #[test]
+    fn trimming_leaves_the_ink_and_its_margin() {
+        let mut image = RgbaImage::new(20, 20);
+        for y in 8..12 {
+            for x in 8..12 {
+                image.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let trimmed = trim_to_ink(image, 1);
+        assert_eq!(trimmed.dimensions(), (6, 6));
+        assert_eq!(trimmed.get_pixel(1, 1).0, [255, 0, 0, 255]);
+
+        // No ink is left untouched rather than cropped to nothing.
+        let empty = RgbaImage::new(4, 4);
+        assert_eq!(trim_to_ink(empty, 1).dimensions(), (4, 4));
+    }
+
+    /// A panel fits the published bitmap into its own slot, so the glyph is
+    /// trimmed to its ink and fills the slot rather than sitting in a canvas.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symbol_the_item_shows_is_published_trimmed() {
+        let mut line = MenuLine::plain("");
+        line.icon = Some("gear".into());
+        let full = render_line(&line, Theme::Dark, 1.0).expect("a render");
+        let pixmaps = compact_pixmaps(&line, Theme::Dark, 1.0);
+        assert!(!pixmaps.is_empty());
+        let (_, height, _) = &pixmaps[0];
+        assert!(
+            *height < full.image.height(),
+            "trimmed: {height} < {}",
+            full.image.height()
+        );
     }
 }

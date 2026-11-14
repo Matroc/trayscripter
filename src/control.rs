@@ -77,8 +77,15 @@ pub enum ControlRequest {
         path: PathBuf,
         enabled: bool,
     },
+    /// Which environment a plugin runs in; `None` restores the default.
+    SetPluginEnvironment {
+        plugin: String,
+        environment: Option<String>,
+    },
     SaveConfig {
-        config: Config,
+        // Boxed: `Config` is the largest payload in this enum by far, and the
+        // event loop carries a request it may queue.
+        config: Box<Config>,
     },
     SaveVariables {
         plugin: String,
@@ -128,7 +135,15 @@ pub enum ControlRequest {
     /// A one-use URL for the configuration page, for the window process: it
     /// reads the endpoint file (0600) to reach this server, so no credential
     /// ever has to travel through a command line.
-    SettingsPage,
+    ///
+    /// `plugin` and `tab` are a deep link: the page opens on that plugin's
+    /// detail tab, which is how a menu row can lead to its diagnostics.
+    SettingsPage {
+        #[serde(default)]
+        plugin: Option<String>,
+        #[serde(default)]
+        tab: Option<String>,
+    },
     /// Show a native file picker and return the chosen plugin file.
     PickFile,
     /// Show a native directory picker and return the chosen directory.
@@ -141,10 +156,31 @@ pub enum ControlRequest {
     OpenLogFile,
     OpenLogFolder,
     OpenPluginFolder,
+    /// Rename a plugin and change its enabled state: its file name carries the
+    /// name, the interval and the `.disabled` suffix, so one rename expresses
+    /// all three.
+    EditPlugin {
+        path: PathBuf,
+        /// The name part of the file name.
+        name: String,
+        /// The interval component (`1m`, `30s`, …), empty for none.
+        interval: String,
+        enabled: bool,
+    },
+    /// The plugin's own source text, for the Source tab.
+    PluginSource {
+        plugin: String,
+    },
     /// Run a menu action by name, the way a key binding in a compositor does:
     /// either an action id, or `<plugin>:<row title>`.
     Trigger {
         action: String,
+    },
+    /// Run a `trayscripter://` URL in the running tray. This is what the
+    /// registered handler starts, and what a menu row names when its `href`
+    /// carries the scheme.
+    Url {
+        url: String,
     },
 }
 
@@ -190,6 +226,11 @@ pub enum ControlResponse {
         uri: Option<String>,
         direct: bool,
     },
+    /// The plugin's source text, and whether it was cut at the read cap.
+    Source {
+        text: String,
+        truncated: bool,
+    },
     /// Log records written before this run, as the log file holds them.
     History {
         text: String,
@@ -197,9 +238,24 @@ pub enum ControlResponse {
         truncated: bool,
     },
     Ok,
+    /// The plugin's name part after an edit: the page moves the plugin's
+    /// environment mapping in its own draft with it.
+    Renamed {
+        name: String,
+    },
     Error {
         message: String,
     },
+}
+
+/// The platform's own launch templates, so the page can offer a real `Default`
+/// preset even when the configuration holds custom text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchDefaults {
+    pub environment_command: String,
+    pub environment_script: String,
+    pub presentation_command: String,
+    pub presentation_script: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,9 +270,9 @@ pub struct Snapshot {
     pub log_start: u64,
     pub theme: String,
     pub scale: f32,
-    /// The platform's own terminal command, so the page can offer a real
-    /// "reset" even when the configuration holds a custom template.
-    pub terminal_default: String,
+    /// The platform's own launch templates, so the page can offer a real
+    /// `Default` preset even when the configuration holds custom text.
+    pub launch_defaults: LaunchDefaults,
     /// What the page needs to know about limits the platform imposes: a Linux
     /// tray host chooses the icon size itself.
     #[serde(default)]
@@ -249,6 +305,11 @@ pub struct PluginSnapshot {
     pub output: Option<Output>,
     pub last_run: Option<LastRun>,
     pub metadata: Metadata,
+    /// The name part of the plugin's file name: the name without its interval
+    /// components or extension, as the rename form shows it.
+    pub name_part: String,
+    /// The interval component the schedule reads, e.g. `1m`; empty for none.
+    pub interval_part: String,
     /// Which renderer draws this plugin's menu, and what decided it.
     #[serde(default)]
     pub rendering: Option<Rendering>,
@@ -333,6 +394,21 @@ fn new_token() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot read random bytes: {e}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Percent-encode a query value. A plugin id is an absolute path, so every
+/// byte outside the unreserved set is escaped.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn tokens_match(expected: &str, provided: &str) -> bool {
@@ -930,6 +1006,11 @@ pub struct ControlServer {
     token: String,
     /// Tickets handed out for the configuration page, each usable once.
     tickets: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Where the next configuration window should open: (plugin id, tab).
+    ///
+    /// The window runs as its own process on Linux and asks for its page URL
+    /// itself, so the place it should show has to wait here until it does.
+    page_hint: Arc<Mutex<Option<(String, String)>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -950,6 +1031,7 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let tickets: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let server = Self {
+            page_hint: Arc::new(Mutex::new(None)),
             endpoint,
             addr,
             token: token.clone(),
@@ -988,17 +1070,59 @@ impl ControlServer {
     /// `None` when no ticket can be minted (no randomness): a predictable
     /// ticket is worse than a page that refuses to open.
     pub fn page_url(&self) -> Option<String> {
+        self.page_url_at(None, None)
+    }
+
+    /// A page URL that opens on a plugin's detail tab.
+    ///
+    /// The values travel as query parameters on the one-use page URL, so the
+    /// page needs no second channel and no credential is involved.
+    pub fn page_url_at(&self, plugin: Option<&str>, tab: Option<&str>) -> Option<String> {
         let mut url = ticket_url(&self.addr, &self.tickets)?;
+        if let Some(plugin) = plugin {
+            url.push_str(&format!("&plugin={}", percent_encode(plugin)));
+        }
+        if let Some(tab) = tab {
+            url.push_str(&format!("&tab={}", percent_encode(tab)));
+        }
         if std::env::var("TRAYSCRIPTER_RULER").is_ok() {
             url.push_str("&ruler=1");
         }
         Some(url)
     }
 
+    /// Remember where the next window should open.
+    pub fn set_page_hint(&self, plugin: &str, tab: &str) {
+        if let Ok(mut hint) = self.page_hint.lock() {
+            *hint = Some((plugin.to_string(), tab.to_string()));
+        }
+    }
+
+    /// Take the pending hint, if any: a hint describes one window.
+    pub fn take_page_hint(&self) -> Option<(String, String)> {
+        self.page_hint.lock().ok().and_then(|mut hint| hint.take())
+    }
+
+    /// Drop a pending hint nobody is going to use.
+    pub fn clear_page_hint(&self) {
+        if let Ok(mut hint) = self.page_hint.lock() {
+            *hint = None;
+        }
+    }
+
     /// A page URL for a process that can reach this server, used by the
     /// configuration window and by anything that asks over the control protocol.
     pub fn settings_url(&self) -> Result<String, String> {
-        self.page_url()
+        self.settings_url_at(None, None)
+    }
+
+    /// The same URL, opening on `plugin`'s `tab`.
+    pub fn settings_url_at(
+        &self,
+        plugin: Option<&str>,
+        tab: Option<&str>,
+    ) -> Result<String, String> {
+        self.page_url_at(plugin, tab)
             .ok_or_else(|| "cannot mint a page ticket: no randomness available".to_string())
     }
 }
@@ -1144,7 +1268,11 @@ const CHILD_DIAGNOSTIC_LINES: usize = 40;
 /// No page URL is passed: the window reads the endpoint file (0600) to reach the
 /// control protocol and asks for a one-use page URL itself, so no credential ever
 /// travels through a command line.
-pub fn launch_settings_window() -> Result<(), String> {
+/// Open the configuration window, or raise it when one is already running.
+///
+/// `Ok(true)` says an existing window was raised: it will not ask for a page
+/// URL, so a pending deep link has not been used.
+pub fn launch_settings_window() -> Result<bool, String> {
     launch_settings_window_with(None)
 }
 
@@ -1666,11 +1794,13 @@ fn find_x_display() -> Option<String> {
 /// Start the window; if it dies on the Wayland display error the first time,
 /// try once more with the accelerated renderer switched off, which is the
 /// mitigation that survives every WebKitGTK version we can meet.
-fn launch_settings_window_with(fallback: Option<&'static str>) -> Result<(), String> {
+fn launch_settings_window_with(fallback: Option<&'static str>) -> Result<bool, String> {
     match signal_settings_window("focus") {
         Ok(_) => {
             log::info!("raised the open configuration window");
-            return Ok(());
+            // No new window process was started, so nothing will ask for the
+            // page URL and a pending place would leak into a later window.
+            return Ok(true);
         }
         // A window that is registered but silent is still there: opening a
         // second one would leave an unregistered window on screen.
@@ -1727,7 +1857,8 @@ fn launch_settings_window_with(fallback: Option<&'static str>) -> Result<(), Str
             None => log::warn!("cannot wait for the configuration window"),
         }
     });
-    Ok(())
+    // A new window process is running and will ask for its page URL.
+    Ok(false)
 }
 
 /// Close the separate configuration window, if one is open.
@@ -1828,14 +1959,8 @@ mod tests {
     // window vanished with no log anywhere.
     #[test]
     fn a_failing_ui_child_reports_its_stderr_and_status() {
-        let mut command = std::process::Command::new("/bin/sh");
+        let mut command = failing_child_command();
         command
-            // The shell's own locale warning would be a third stderr line on a
-            // host without the caller's locale, which is nothing to do with what
-            // this test measures.
-            .env("LC_ALL", "C")
-            .arg("-c")
-            .arg("echo 'cannot connect to display' >&2; echo second >&2; exit 3")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
@@ -1844,7 +1969,41 @@ mod tests {
         let (status, lines) = wait_with_stderr(child, stderr);
         let status = status.expect("the child must be reaped");
         assert_eq!(status.code(), Some(3));
+        // Both shells can leave incidental whitespace before a separator (`cmd`
+        // keeps the space that preceded `&`), which says nothing about what this
+        // measures: the lines, in their order, and the child's status.
+        let lines: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
         assert_eq!(lines, vec!["cannot connect to display", "second"]);
+    }
+
+    /// A child that writes two diagnostics to stderr and exits 3, in the shell
+    /// the platform has.
+    #[cfg(unix)]
+    fn failing_child_command() -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        // The shell's own locale warning would be a third stderr line on a host
+        // without the caller's locale, which is nothing to do with what this test
+        // measures.
+        command
+            .env("LC_ALL", "C")
+            .arg("-c")
+            .arg("echo 'cannot connect to display' >&2; echo second >&2; exit 3");
+        command
+    }
+
+    /// Windows has no `/bin/sh`: the command interpreter writes the same two
+    /// lines and sets the same exit code.
+    ///
+    /// No space precedes a redirection or a separator, because `cmd` keeps that
+    /// space in what `echo` prints: `echo x 1>&2` writes `x ` and
+    /// `echo x & echo y` writes `x `. Glued, it writes exactly the text.
+    #[cfg(windows)]
+    fn failing_child_command() -> std::process::Command {
+        let mut command = std::process::Command::new("cmd");
+        command
+            .arg("/C")
+            .arg("1>&2 echo cannot connect to display&1>&2 echo second&exit 3");
+        command
     }
 
     #[test]
@@ -1904,14 +2063,15 @@ mod tests {
     fn save_config_roundtrips_a_whole_config() {
         let config = Config::default();
         let json = roundtrip(&ControlRequest::SaveConfig {
-            config: config.clone(),
+            config: Box::new(config.clone()),
         });
         assert_eq!(json["type"], "save_config");
         let parsed: ControlRequest = serde_json::from_value(json).unwrap();
         let ControlRequest::SaveConfig { config: parsed } = parsed else {
             panic!("expected SaveConfig");
         };
-        assert_eq!(parsed.terminal, config.terminal);
+        assert_eq!(parsed.presentation_command, config.presentation_command);
+        assert_eq!(parsed.environments, config.environments);
         assert_eq!(parsed.plugin_dirs, config.plugin_dirs);
     }
 
@@ -1951,7 +2111,12 @@ mod tests {
             log_start: 0,
             theme: "dark".into(),
             scale: 2.0,
-            terminal_default: "xterm -e {script}".into(),
+            launch_defaults: LaunchDefaults {
+                environment_command: "{launcher}".into(),
+                environment_script: "#!/bin/sh\nexec {shebang} {script}\n".into(),
+                presentation_command: "xterm -e {launcher}".into(),
+                presentation_script: "#!/bin/sh\nexec {run:raw}\n".into(),
+            },
             platform: "linux".into(),
             rich_unavailable: None,
             logs: vec![LogEntry {
@@ -1964,6 +2129,8 @@ mod tests {
             plugins: vec![PluginSnapshot {
                 id: "/p/a.1m.sh".into(),
                 name: "a".into(),
+                name_part: "a".into(),
+                interval_part: "1m".into(),
                 entry: PathBuf::from("/p/a.1m.sh"),
                 display_path: PathBuf::from("/p/a.1m.sh"),
                 root: PathBuf::from("/p"),
@@ -1991,6 +2158,7 @@ mod tests {
             }],
             disabled_plugins: vec![DisabledPlugin {
                 name: "b".into(),
+                name_part: "b".into(),
                 path: PathBuf::from("/p/b.1m.sh.disabled"),
             }],
         };
@@ -2078,6 +2246,12 @@ mod tests {
         assert_eq!(
             roundtrip(&ControlRequest::OpenLogFile),
             serde_json::json!({"type": "open_log_file"})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::Url {
+                url: "trayscripter://refreshallplugins".to_string()
+            }),
+            serde_json::json!({"type": "url", "url": "trayscripter://refreshallplugins"})
         );
     }
 

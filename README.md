@@ -2,7 +2,7 @@
 
 A native system-tray application that runs SwiftBar, xbar and BitBar plugins unchanged on Linux, macOS and Windows. One tray icon per plugin, a native dropdown menu, timers from the plugin filename, metadata and variables, and the usual action pipeline.
 
-Native menus, native per-plugin tray icons, an app-level sentinel tray, a configuration window (a web page served over loopback and embedded in a webview), terminal launching, cron schedules, streamable plugins, an editable variables form, global hotkeys, rich formatting, rich dropdowns and embedded `webview=true` windows are implemented. As in SwiftBar, the first line of a plugin's output is its tray icon and is not repeated in the dropdown. On Linux the tray icon and its menu are a `StatusNotifierItem` owned directly, published through `ksni`, with the menu exported as a DBusMenu (so `key=` accelerators are not drawn there); a menu that uses rich formatting is drawn on a rich surface instead, on every platform. What `ARCHITECTURE.md` still lists is either planned but unscheduled, deferred, or not supported, and its feature table says which.
+Native menus, native per-plugin tray icons, an app-level sentinel tray, a configuration window (a web page served over loopback and embedded in a webview), terminal launching, cron schedules, streamable plugins, an editable variables form, global hotkeys, rich formatting, rich dropdowns and embedded `webview=true` windows are implemented. As in SwiftBar, the first line of a plugin's output is its tray item: on macOS it is drawn as an icon plus its text, and on Windows and Linux as one glyph with the text at the top of the dropdown and in the tooltip (see [compact items](#configuration)). On Linux the tray icon and its menu are a `StatusNotifierItem` owned directly, published through `ksni`, with the menu exported as a DBusMenu (so `key=` accelerators are not drawn there); a menu that uses rich formatting is drawn on a rich surface instead, on every platform. What `ARCHITECTURE.md` still lists is either planned but unscheduled, deferred, or not supported, and its feature table says which.
 
 ## Install
 
@@ -37,7 +37,29 @@ The module writes `~/.config/trayscripter/config.toml` and installs a systemd us
 
 ### Release binaries
 
-Tagged builds are produced by `.github/workflows/release.yml` for Linux x86_64, macOS aarch64 and Windows x86_64. Archives include `LICENSE`, `NOTICE` and `THIRD_PARTY.md`. macOS artifacts are `.app` bundles with `LSUIElement` set, so no Dock icon appears. The macOS Home Manager module writes `~/Library/Application Support/trayscripter/config.toml`; the Linux module writes the XDG config path.
+Tagged builds are produced by `.github/workflows/release.yml` for Linux x86_64, macOS aarch64 and Windows x86_64. Archives include `LICENSE`, `NOTICE` and `THIRD_PARTY.md`. macOS artifacts are `Trayscripter.app` bundles with `LSUIElement` set, so no Dock icon appears. The macOS Home Manager module writes `~/Library/Application Support/trayscripter/config.toml`; the Linux module writes the XDG config path.
+
+### macOS: the app bundle
+
+macOS needs an app bundle for two things a bare executable cannot do: it is what LaunchServices activates when a `trayscripter://` URL is opened, and it is where the URL type is declared. The binary inside it is an ordinary `cargo build` result.
+
+With Nix:
+
+```sh
+nix build .#default
+open result/Applications/Trayscripter.app       # or run its Contents/MacOS/trayscripter
+```
+
+Without Nix:
+
+```sh
+cargo build --release
+scripts/bundle-macos.sh target/release/trayscripter dist
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f dist/Trayscripter.app
+dist/Trayscripter.app/Contents/MacOS/trayscripter
+```
+
+The script writes `Trayscripter.app` with the URL type and `LSUIElement`; the release workflow and the Nix package use the same script, so the bundle is identical wherever it comes from. Start the tray from the bundle (as the last command does), not from `target/release/trayscripter`: macOS sends the URL to the running app, and a tray started from the bare binary is a different process, so a click would start a second instance. Then run `dist/Trayscripter.app/Contents/MacOS/trayscripter --register-scheme` once, or let the home-manager module do it.
 
 ## Plugin folder
 
@@ -73,7 +95,7 @@ starts one long-lived child. Every block of output that ends with a line whose t
 
 ### Variables
 
-Declared variables (`<swiftbar.var>`) still appear in the plugin's `Variables` submenu, which shows their effective values and opens `<plugin>.vars.json` in the default editor. The configuration window additionally has a `Variables` tab with one control per declared variable — text, number, checkbox or a list of the declared options — that validates the values and writes the file through the tray process; invalid values are reported instead of written, and undeclared keys in the file are preserved.
+Declared variables (`<swiftbar.var>`) still appear in the plugin's `Variables` submenu, which shows their effective values; its `Edit variables…` row opens the configuration window on that plugin's `Variables` tab (creating `<plugin>.vars.json` first if it does not exist). The configuration window additionally has a `Variables` tab with one control per declared variable — text, number, checkbox or a list of the declared options — that validates the values and writes the file through the tray process; invalid values are reported instead of written, and undeclared keys in the file are preserved.
 
 ### Global hotkeys
 
@@ -98,6 +120,32 @@ A menu row can style its text. `color=#ff0000` and `sfcolor=` colour the label a
 
 A line with `webview=true` opens its `href` in an embedded window instead of the browser. `webvieww` and `webviewh` set the window size (500×400 by default), `zoom` scales the page (`50%`, `1.25`) and a plugin with `<swiftbar.persistentWebView>true</swiftbar.persistentWebView>` keeps one window per plugin, raising it instead of reloading. `bash`, `stdin` and `refresh` on the same line still run, so a row can act and open a window. Pressing Escape, clicking a row and clicking outside the menu all close it; the menu also closes when it loses focus to another application.
 
+### Driving the tray from a URL
+
+A `trayscripter://` URL tells the running tray to do something. The verb sits where a host name usually is and the parameters are a query string:
+
+```
+trayscripter://refreshallplugins
+trayscripter://refreshplugin?name=style&FOO=bar
+trayscripter://enableplugin?name=style
+trayscripter://disableplugin?name=style
+trayscripter://toggleplugin?name=style
+trayscripter://addplugin?src=https://example.com/hello.5m.sh
+trayscripter://addplugin?name=inline.5m.sh&content=%23!%2Fbin%2Fsh%0Aecho%20hi
+trayscripter://setephemeralplugin?name=life&content=echo%20alive&exitafter=15
+trayscripter://notify?title=Hello&body=From%20a%20URL
+```
+
+`refreshplugin` also takes `?index=2`, which selects the *third* enabled plugin in discovery order (indexes start at zero), and exports every other parameter as an environment variable for that run. Names are compared case-insensitively and resolve to the first enabled plugin. `addplugin` installs a persistent plugin from an `http(s)` URL — the file name comes from the URL — or from inline `content` with a `name`. `setephemeralplugin` writes a script into a private directory that only this run discovers: it disappears with `exitafter` seconds, on quit, and on the next start. An empty `content` removes it. `notify` shows a desktop notification; `href` opens when the notification's default action is clicked on Linux and macOS, and `silent=true` asks for no sound.
+
+A menu row can carry one of these in `href`; it runs inside the tray, so it needs no registration and no second process:
+
+```
+Ephemeral item | href=trayscripter://setephemeralplugin?name=row&content=echo%20Hi&exitafter=20
+```
+
+For every other caller (a browser, a shortcut, a compositor binding), `trayscripter --url '<url>'` hands the URL to the running tray and exits; its exit status says whether the command was accepted, and the outcome is one line in the log. Register the handler once with `trayscripter --register-scheme`: on Linux it writes `~/.local/share/applications/trayscripter-url.desktop`, on Windows the `HKCU\Software\Classes\trayscripter` keys. macOS registers it through an app bundle — see [macOS: the app bundle](#macos-the-app-bundle); the Nix package installs `Trayscripter.app` and the home-manager module registers it. The full behaviour of every feature, milestone by milestone, is in [`docs/manual-acceptance.md`](docs/manual-acceptance.md).
+
 ## Configuration
 
 Config path: `--config`, else `$XDG_CONFIG_HOME/trayscripter/config.toml`, `~/Library/Application Support/trayscripter/config.toml` on macOS, or `%APPDATA%\trayscripter\config.toml` on Windows.
@@ -108,20 +156,48 @@ timeout_secs = 120
 auto_chmod = true
 log_level = "info"
 tray_scale = 1.0
+tray_compact = false
 always_show_app_tray = false
-shell = ""
-windows_bash = ""
-terminal = "x-terminal-emulator -e {script}"
+presentation_command = "x-terminal-emulator -e {launcher}"
+presentation_script = "#!/bin/sh\nexec {run:raw}\n"
 menu_renderer = "auto"
 menu_backdrop = "auto"
 menu_surface = "auto"
+menu_shadow = "auto"
 webview_devtools = false
 overrides = [
   { path = "**/disabled.*", enabled = false },
 ]
+
+# Every environment, the default first. `Default` cannot be deleted or renamed.
+[[environments]]
+name = "Default"
+command = "{launcher}"
+script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+path = ""
+action_uses_environment = true
+action_command = ""
+action_script = ""
+
+# A second place a script can run: a container that sees the plugin directory
+# at /w.
+[[environments]]
+name = "docker"
+command = "docker run --rm -v {launcher_dir}:/l:ro -v {cwd}:/w -w /w alpine sh /l/{launcher_name}"
+script = "#!/bin/sh\nexec sh ./{script_name} {args}\n"
+path = ""
+
+# Which plugin runs where, by the name part of its file name. A plugin with no
+# entry runs in `Default`.
+[plugin_environments]
+overview = "docker"
 ```
 
 `always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
+
+`tray_scale` is the resolution the tray icon bitmap is drawn at. Every platform's tray (macOS's menu bar, a Linux panel's StatusNotifier host, Windows's toolbar) fits that bitmap into a slot of its own size, so the setting sharpens the icon rather than enlarging it; a symbol-only line fills its slot like its neighbours. `menu_scale` is what changes the visible size of a rich menu.
+
+A tray item is one small bitmap on Windows and Linux, with no room for a label: text rendered into it is illegible at 16–24 px. Those platforms therefore always draw an item as a single glyph — the line's leading `:symbol:`, else its `image=`/`templateimage=`, else the first character of its text, drawn large and trimmed to its ink — and the text itself moves to the two places that can show it: the **first row of the dropdown** (when the item does not already show all of the text, so a one-character line gets no row) and the **tooltip**, which carries the line unless the script sets `tooltip=` itself. macOS has a natively rendered title beside the icon, so it keeps the text unless `tray_compact = true` asks for the same single-glyph handling.
 
 `menu_renderer` is `auto` (the default), `rich` or `native`. With `auto`, a menu that carries formatting the platform menus cannot draw (`color`, `sfcolor*`, `font`, `size`, `md`, `ansi`, `badge`, `tooltip`, a styled span) is drawn on a rich surface instead, and submenus open beside the row they belong to. `rich` draws every menu that way, and `native` always uses the platform menu, which drops that formatting. The plugin's `Info` tab states which renderer draws it and what decided that.
 
@@ -129,9 +205,9 @@ If a renderer cannot draw a menu it says so and the other one is tried, once: a 
 
 The menu is laid out around the desktop's own font size (GTK's `gtk-font-name`, which KDE and GNOME both set), so it is the same size for every user at any resolution and scale; `menu_scale` only adjusts it further. On Linux the surface it is drawn on comes from the session: the compositor's layer shell on a Wayland session (the menu process draws a transparent surface over the desktop), a fullscreen window where the compositor has no layer shell, and an ordinary positioned window on X11. `menu_surface` picks one of those: `auto` (the layer shell, then fullscreen, then X11), `layer-shell`, `fullscreen` or `x11`. It is a Linux setting and is not offered elsewhere — macOS and Windows draw the menu in a window of their own, where the choice means nothing — and a value left in the config file is ignored with a log line.
 
-`menu_backdrop` decides what the rich surface puts behind the menu, and is offered on every platform. `auto` (the default) uses a transparent window on macOS, Windows and Wayland, where the desktop shows through live, and a screenshot on an X11 session, where a compositor is not guaranteed — that grab does not move while the menu is open. `screenshot` asks for a grab everywhere and `transparent` for the transparent window everywhere. Where the screen cannot be read directly — a Wayland session forbids it, and macOS needs Screen Recording to be granted — the grab goes through the desktop's own screenshot portal: the menu is quietly transparent until the first picture lands, the compositor asks once for permission and remembers it, and a refusal is logged once with the reason rather than painted as a flat grey sheet. `webview_devtools = true` opens the web engine's developer tools in every embedded webview, the menu included.
+`menu_shadow` gives a rich menu's panels a shadow: `auto` (the default) has one everywhere except macOS, whose transparent windows draw a hairline at the edge of a faint shadow, `on` always has one, `off` never. `menu_backdrop` decides what the rich surface puts behind the menu, and is offered on every platform. `auto` (the default) uses a transparent window on macOS, Windows and Wayland, where the desktop shows through live, and a screenshot on an X11 session, where a compositor is not guaranteed — that grab does not move while the menu is open. `screenshot` asks for a grab everywhere and `transparent` for the transparent window everywhere. Where the screen cannot be read directly — a Wayland session forbids it, and macOS needs Screen Recording to be granted — the grab goes through the desktop's own screenshot portal: the menu is quietly transparent until the first picture lands, the compositor asks once for permission and remembers it, and a refusal is logged once with the reason rather than painted as a flat grey sheet. `webview_devtools = true` opens the web engine's developer tools in every embedded webview, the menu included.
 
-Other settings are gated the same way: the executable-bit row is shown on Linux and macOS only, and the `shell` and `Windows bash` rows replace each other by platform.
+Other settings are gated the same way: the executable-bit row is shown on Linux and macOS only.
 
 Every plugin menu ends in the same `trayscripter` submenu, so `Settings`, `Refresh all` and Quit are reachable from any tray icon. Its `Plugins` submenu opens a submenu per plugin with `Refresh` and `Disable {name}`, and lists `Enable {name}` for each disabled plugin.
 
@@ -144,15 +220,63 @@ Plugins can also tune how their menu is refreshed, with a metadata tag using any
 
 `refreshOnOpen` runs the plugin before the menu is presented, on every platform, so the dropdown shows fresh output and the full interval starts again. `refreshDelay` postpones a scheduled refresh that would land within that many seconds of the menu opening, so a refresh does not close the menu right after opening it; the wait never exceeds one interval. The dropdown's `Last updated` row shows the user's local time.
 
-`terminal` is the command template used for menu items with `terminal=true` (the default for `bash` actions). It must contain `{script}`, which is replaced with the generated action script; `{cwd}` is optional. The defaults are `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator`, `gnome-terminal`, `konsole`, `alacritty`, `kitty`, `wezterm`, `foot` or `xterm` in the syntax its program takes, on Linux and `wt -d {cwd} cmd /c {script}` (or `cmd /c start "" /k {script}`) on Windows. Any other terminal works, for example `alacritty -e {script}` or `open -a iTerm {script}`. If the terminal cannot be started, the action falls back to headless execution and logs why. `shell` overrides the login shell used on Unix. `windows_bash` must point at Bash (for example Git Bash) for plugins whose shebang names an interpreter that is not available on Windows; without it those plugins fail with `plugin has no runnable interpreter: set windows_bash`. No interpreter shims are added.
+### Where a script runs, and which window shows it
+
+Every launch is two composed layers, and both are text in the configuration file: an *environment* decides where a script runs, the *presentation* decides which window shows a `terminal=true` action. Presentation wraps environment, which wraps the script.
+
+Each `[[environments]]` entry names one place a script can run. `script` is the body that starts a plugin or a `bash=` action; by default `#!/bin/sh\nexec {shebang} {script} {args}\n`. `command` is the argv template it runs under: `;`-separated candidates, tried in order, the first that resolves wins, `{launcher}` names the written body. Empty means "run the body directly". Together they say where the script runs:
+
+| Where | `command` |
+|---|---|
+| this machine | `{launcher}` |
+| MSYS2 | `C:/msys64/usr/bin/bash.exe {launcher}` (with `path = "C:/msys64/usr/bin"`) |
+| Git for Windows | `"C:/Program Files/Git/bin/bash.exe" {launcher}` |
+| WSL2 | `wsl -- sh {launcher_posix}` |
+| a container | `docker run --rm -v {launcher_dir}:/l:ro -v {cwd}:/w -w /w alpine sh /l/{launcher_name}` |
+| a remote host | `ssh user@host sh {stdin}` (or `plink user@host sh {stdin}`) |
+
+Which entry a plugin runs in is `plugin_environments` in the configuration file — `<name part>: "<environment>"` — or the `environment` dropdown on its `Status` tab, which applies at once. The name part is the file name without its intervals, extension or `.disabled` suffix, so `overview.1m.sh` is `overview`. A plugin with no entry, or one naming an environment that no longer exists, runs in `Default`; a rename of the plugin or of the environment carries the mapping with it, and removing a plugin drops it.
+
+`path` lists directories prepended to a script's `PATH`, separated by `;` on Windows and `:` elsewhere. Those directories stay out of the tray's own `PATH` on purpose: an MSYS2 or Git-for-Windows `usr\bin` shadows Windows' `find.exe` and `sort.exe`.
+
+`presentation_command` opens the window and must contain `{launcher}`; the defaults are `osascript {launcher}` on macOS, `$TERMINAL -e {launcher}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator`, `gnome-terminal`, `konsole`, `alacritty`, `kitty`, `wezterm`, `foot` or `xterm` in the syntax its program takes, and `wt -d {cwd} cmd /c {launcher}` (or `cmd /c start "" /k {launcher}`) on Windows. `presentation_script` is the body that window runs, and `{run}` is the whole environment command line, so any environment — WSL2, Docker, SSH — still opens a window on this desktop. A presentation body written for `osascript` is AppleScript, and on macOS the default one waits for Terminal.app's shell before sending the command: Termin…
+
+`bash=` actions reuse the plugin's environment; `action_uses_environment = false` on that entry gives them their own `action_command`/`action_script` (a blank field inherits the environment's). Every action is written to its own script — the plugin's working directory, its environment, then the command — so the environment template stays text the user wrote.
+
+The placeholders, rendered per layer:
+
+| Placeholder | Value |
+|---|---|
+| `{script}`, `{script_dir}`, `{script_name}` | the plugin or action script and its parts |
+| `{script_posix}`, `{script_dir_posix}` | the same as a WSL2 distro sees it (`C:\a\b` → `/mnt/c/a/b`) |
+| `{cwd}`, `{cwd_posix}` | the working directory, also in distro form |
+| `{launcher}`, `{launcher_posix}`, `{launcher_dir}`, `{launcher_name}` | the file the body is written to, and its parts |
+| `{args}` | the item arguments |
+| `{path}` | the environment's `path`, joined with `:` |
+| `{shebang}`, `{shebang_abs}`, `{shebang_raw}` | the interpreter (`bash -l` for a plugin that asks to run in bash), its resolved path, and the script's own first line without `#!` |
+| `{command}` | `{shebang} {script} {args}`, shell-quoted. Environment only |
+| `{stdin}` | an argument that is removed: the body is written to the child's stdin instead of a file (how `ssh`/`plink` receive it). Environment only, and incompatible with a plugin that reads row input (`stdin=`) |
+| `{script_body}` | the script's own text, up to 1 MiB, inserted as written: the way a host that cannot read this disk receives the script (`ssh user@host sh {stdin}` with a body of `{script_body}`). Environment only |
+| `{run}` | the rendered environment command line. Presentation only |
+
+Values are quoted for whoever reads the text: as one POSIX shell word by default, as an AppleScript string literal in an `osascript` body, as a `cmd.exe` argument on a Windows line (double quotes), and as one argv entry when the command is started without a shell. `{shebang}`, `{shebang_raw}` and `{script_body}` are inserted as written, because they are code. `:raw` inserts a value with no quoting layer, which is what `exec {run:raw}` and `{command:raw}` need. `:slash` writes a path's `\` as `/`, for tools that reject Windows separators such as Docker's volume arguments. A placeholder from the other layer, an unknown name or an unknown modifier is refused when the configuration is saved, so a typo cannot silently change how a script runs.
+
+A body must name the script in a form the place that runs it can read, so a preset fills the body too: WSL2 uses `{script_posix}`, Docker runs `./{script_name}` inside the mounted plugin directory, and SSH/PuTTY send `{script_body}` itself. A remote host has no access to this disk, so a remote environment runs the script's text and cannot pass item arguments; one that needs them should mount the plugin directory instead.
+
+Launchers are written to `trayscripter/run` under the cache directory (one per spawn, since `{args}` varies per activation), mode 0700, and anything older than ten minutes is deleted before the next write.
+
+The configuration page offers presets named by what they do — `MSYS2`, `Git for Windows`, `Cygwin`, `WSL2`, `Docker`, `SSH`, `PuTTY` for an environment and `Terminal.app`, `kitty`, `Ghostty`, `WezTerm`, `Alacritty`, `GNOME Terminal`, `Konsole`, `foot`, `xterm`, `Windows Terminal` for the presentation. A preset fills its pair; editing any field afterwards shows `Custom`. Presets are a starting point, not a mode: nothing in the program reads them.
+
+`terminal` defaults to `true`, so a `bash` row that should only run and log needs `terminal=false`. If the window cannot be opened, the action falls back to headless execution and logs why.
 
 ## Configuration window
 
 Choose `Settings` in any tray menu. The window is the configuration page, served by the running tray app on `127.0.0.1` and embedded in a webview; nothing listens beyond loopback. The page is opened with a single-use ticket, and the token reaches that document only — never a URL, a cookie or a command line. A window that is already open is brought to the front instead of opening a second one.
 
-- `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status`, `Output & logs` (raw stdout and stderr, the parsed menu tree and plugin-scoped log lines), `Diagnostics` (parser warnings with line numbers), `Info` and — for plugins that declare variables — `Variables`. Actions: `Restart`, `Disable`/`Enable`, `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`.
-- `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, shell, `windows_bash`, the `terminal` template and the override list. `Save and reload` validates, writes the TOML file atomically and reloads the plugins.
-- `Logs` — one chronological log view: the earlier runs read from the log file first, then this run's records appended below. A filter, `Reload earlier runs`, and buttons to open the file or its folder.
+- `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status` (the plugin's environment, then a rename of the plugin's file — its name, interval and enabled state, which all live in the file name), `Output & logs` (the raw stdout with output lines numbered and any line a diagnostic names shaded red, the parser diagnostics right below it, the parsed menu tree and plugin-scoped log lines), `Source` (the plugin's own script), `Info` and — for plugins that declare variables — `Variables`. Actions: `Restart`, `Enable` (disabled plugins), `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`. The environment dropdown applies as soon as it is used.
+- `Environments` — one entry per environment, the default first: `Add environment`, per-entry name, `Delete`, the environment preset row, the six templates with their presets, and the list of plugins that run there. `Save and reload` validates, writes the TOML file atomically and reloads the plugins. Renaming an entry moves every plugin mapped to it, and deleting one returns those plugins to the default.
+- `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, the presentation pair with its presets, the override list and the scale sliders.
+- `Logs` — one chronological log view: the earlier runs read from the log file first, then this run's records appended below. A filter, `Reload earlier runs`, and buttons to open the file or its folder; the viewport/scale report a troubleshooting session needs is shown here rather than above every tab.
 
 ## Log file
 
@@ -174,9 +298,11 @@ trayscripter --dump path/to/plugin.1m.sh
 trayscripter --render-tray path/to/plugin.1m.sh --out /tmp/tray.png
 trayscripter --plugin-dir testdata/plugins --log-level debug
 trayscripter --render-settings [--out settings.html]
+trayscripter --url 'trayscripter://refreshallplugins'
+trayscripter --register-scheme
 ```
 
-`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at twice the tray scale (2× at the default `tray_scale = 1.0`). `--render-menu` prints the HTML a rich menu would draw for that plugin, or writes it to `--out`, which is useful without a display. `--webview <url>` opens one embedded window for inspection, honouring `--webvieww`, `--webviewh` and `--zoom`. `--render-settings` prints the configuration page HTML, or writes it to `--out`; the tray app serves the same page to its own window.
+`--dump` prints the parsed header, menu and parser diagnostics as JSON. `--render-tray` renders the first header line as a PNG at twice the tray scale (2× at the default `tray_scale = 1.0`). `--render-menu` prints the HTML a rich menu would draw for that plugin, or writes it to `--out`, which is useful without a display. `--webview <url>` opens one embedded window for inspection, honouring `--webvieww`, `--webviewh` and `--zoom`. `--render-settings` prints the configuration page HTML, or writes it to `--out`; the tray app serves the same page to its own window. `--url` runs one `trayscripter://` command in the running tray, and `--register-scheme` installs the URL handler for this user.
 
 ## Development
 
@@ -188,6 +314,8 @@ cargo +1.99.1 clippy --all-targets -- -D warnings
 cargo +1.99.1 test
 cargo +1.99.1 run -- --plugin-dir testdata/plugins --log-level debug
 ```
+
+On macOS, `cargo build --release` alone produces a binary that macOS will not route a URL to: wrap it with `scripts/bundle-macos.sh` (see [macOS: the app bundle](#macos-the-app-bundle)) and run the copy inside the bundle.
 
 `ARCHITECTURE.md` is the ground truth for the design, feature status and milestones. `AGENTS.md` is the working agreement. `docs/` contains deeper developer material. `PROBLEMS.md` contains only current-milestone problems and is empty once the milestone closes.
 

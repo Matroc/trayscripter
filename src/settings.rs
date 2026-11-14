@@ -8,9 +8,10 @@
 //!
 //! Layout: a tab bar, then — on the plugins tab — a fixed-width plugin list on
 //! the left and the selected plugin's detail on the right. The page polls once
-//! a second and *patches* what it shows: the DOM is rebuilt only when the shape
-//! changes (tab, selection, detail tab), so typing, scroll position and open
-//! disclosures survive a poll.
+//! a second and *patches* what it shows: the frame of the page is built once,
+//! and every pane is a region replaced only when what it shows changed — never
+//! while it holds the caret, an open dropdown or a text selection. Typing, a
+//! scroll position and an open disclosure therefore survive a poll untouched.
 
 pub fn page() -> String {
     // The window is a known size, so the layout viewport is stated instead of
@@ -108,6 +109,9 @@ section.detail{flex:1;min-width:0;display:flex;flex-direction:column}
    whole window. */
 .pane{max-width:none}
 .detail-body .pane{max-width:calc(900 * var(--u))}
+/* An environment is edited in full-width fields, so its pane is not limited the
+   way a plugin's detail is. */
+.detail-body .pane.wide{max-width:none}
 main.pane{max-width:none}
 h3{font-size:calc(13 * var(--u));margin:calc(16 * var(--u)) 0 calc(6 * var(--u))}
 h3:first-child{margin-top:0}
@@ -118,8 +122,20 @@ table{width:100%;border-collapse:collapse;font-size:calc(12 * var(--u))}
 th,td{text-align:left;padding:calc(4 * var(--u)) calc(8 * var(--u));border-bottom:calc(1 * var(--u)) solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:500}
 pre{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);border-radius:calc(6 * var(--u));padding:calc(8 * var(--u));
-overflow:auto;max-height:calc(220 * var(--u));font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));margin:0 0 calc(8 * var(--u))}
-pre.tall{max-height:calc(340 * var(--u))}
+overflow:auto;max-height:calc(220 * var(--u));font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));margin:0 0 calc(8 * var(--u));
+white-space:pre-wrap;overflow-wrap:anywhere}
+pre.tall{max-height:calc(340 * var(--u));min-height:calc(90 * var(--u))}
+pre.code{max-height:calc(300 * var(--u));min-height:calc(90 * var(--u))}
+pre.code .src{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+pre.code .ln{display:inline-block;width:calc(16 * var(--u));margin-right:calc(4 * var(--u));
+color:var(--muted);text-align:right;user-select:none}
+pre.code .warn-line{background:rgba(248,113,113,.16)}
+pre.code .warn-line .ln{color:var(--error)}
+.edit{margin-bottom:calc(10 * var(--u))}
+.edit .row{margin-bottom:calc(4 * var(--u))}
+.edit input.text{width:calc(240 * var(--u))}
+.edit .toggle{display:inline-flex;align-items:center;gap:calc(6 * var(--u));cursor:pointer}
+.edit .toggle input{width:auto;margin:0}
 pre.fill{flex:1;max-height:none;min-height:calc(120 * var(--u))}
 .logs-view{display:flex;flex-direction:column;gap:calc(6 * var(--u));flex:1;min-height:0;padding:calc(12 * var(--u)) calc(16 * var(--u))}
 .logs-view pre{flex:1;min-height:calc(120 * var(--u));max-height:none;overflow:auto;margin:0}
@@ -144,6 +160,13 @@ box-shadow:inset 0 0 0 calc(1 * var(--u)) color-mix(in srgb,var(--accent) 45%,tr
 .setting .control{display:flex;align-items:center;gap:calc(6 * var(--u));flex:0 1 auto}
 .setting .help{flex:1 1 calc(220 * var(--u));min-width:0}
 .setting .control>input,.setting .control>select{width:18em}
+.setting .control>textarea{width:calc(430 * var(--u));min-height:calc(140 * var(--u));
+font-family:ui-monospace,monospace;white-space:pre;resize:vertical}
+.setting .control>textarea.code{min-height:calc(300 * var(--u))}
+/* A body or a runner gets the row to itself and the full width: it is the text
+   read and edited most, and a long line belongs on one screen. */
+.setting.stacked .control{flex:1 1 100%}
+.setting.stacked .control>textarea{width:100%}
 .setting .control>input.text.narrow{width:7em}
 .setting .control>input.text.wide{width:26em}
 .setting .toggle{display:inline-flex;align-items:center;gap:calc(7 * var(--u));cursor:pointer}
@@ -156,6 +179,8 @@ border-radius:calc(6 * var(--u));padding:calc(5 * var(--u)) calc(7 * var(--u))}
 input.text.wide{width:calc(420 * var(--u))}
 input.text.narrow{width:calc(120 * var(--u))}
 input.text.mid{width:calc(260 * var(--u))}
+textarea.text{font:inherit;color:var(--fg);background:var(--bg);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(5 * var(--u)) calc(7 * var(--u))}
 .row{display:flex;gap:calc(6 * var(--u));align-items:center;flex-wrap:wrap;margin-bottom:calc(6 * var(--u))}
 .row .label{min-width:calc(150 * var(--u))}
 .row .index{min-width:calc(150 * var(--u));color:var(--muted);font-size:calc(12 * var(--u))}
@@ -197,18 +222,21 @@ pub const JS: &str = r##""use strict";
 const TOKEN = (document.querySelector('meta[name="trayscripter-token"]') || {}).content || "";
 const POLL_MS = 1000;
 
-/* Everything mutable lives here. The DOM is a pure function of this state: a
-   poll that changes anything rebuilds the DOM and puts focus, carets, scroll
-   and open disclosures back, so a rebuild is invisible to the reader. */
+/* Everything mutable lives here. The DOM is a function of this state, and every
+   pane is patched in place: a region is replaced only when what it shows
+   changed, and never while it holds the reader's caret or selection. */
 const state = {
   snapshot: null,
-  digest: "",
-  shape: "",
   tab: "plugins",
   selection: null,          // {kind:"enabled", id} | {kind:"disabled", path}
   detailTab: "status",
   form: null,               // draft configuration while editing
-  formEpoch: 0,
+  // Which environment of the draft the Environments tab shows; index 0 is the
+  // default entry.
+  envSelection: 0,
+  // The name being typed for that entry, kept in the state rather than in the
+  // DOM so a poll cannot reset it: {index, name}.
+  envNameDraft: null,
   overrideDirs: [],         // command-line plugin directories
   formError: null,
   variableDrafts: {},       // plugin id -> {name: value}
@@ -217,13 +245,22 @@ const state = {
   globalLogFilter: "",
   history: null,            // {text, lines, truncated} | {error}
   historyLoaded: false,
+  historyLoading: false,
   preview: null,            // {url, width, height}
   previewError: null,
-  previewEpoch: 0,
   status: "",
   error: "",
   confirmRemove: null,
-  logPinned: true
+  logPinned: true,
+  sources: {},              // plugin id -> {state:"loading"} | {state:"ready", text, truncated}
+  edit: null,               // the rename draft of the selected plugin
+  // {plugin, tab} from the page URL, applied to the first snapshot: a menu row
+  // that reports problems opens the window on that plugin's diagnostics.
+  deepLink: (() => {
+    const query = new URLSearchParams(location.search);
+    const plugin = query.get("plugin");
+    return plugin ? { plugin, tab: query.get("tab") || "diagnostics" } : null;
+  })()
 };
 
 const LEVELS = ["trace", "debug", "info", "warn", "error"];
@@ -238,17 +275,205 @@ const SETTINGS_FIELDS = [
   ["auto_chmod", "Executable bit", "toggle", "set it on plugin files that lack it", null, ["linux", "macos"]],
   ["log_level", "Log level", "choice", "detail kept in the session log", LEVELS, null],
   ["always_show_app_tray", "App tray icon", "toggle", "always show the gear icon", null, null],
+  ["tray_compact", "Compact items to one icon", "toggle",
+    "draw one glyph instead of the text beside the icon: the item's own icon, else the first character of its text", null, ["macos"]],
   ["menu_renderer", "Menu renderer", "choice", "rich draws styled menus in the app's own window; native uses the desktop's menu; auto picks per menu",
     ["auto", "native", "rich"], null],
   ["menu_backdrop", "Menu backdrop", "choice", "what a rich menu shows behind its panels; auto is transparent wherever the desktop can show through and takes a screenshot on an X11 session, screenshot always grabs, transparent never does",
     ["auto", "screenshot", "transparent"], null],
   ["menu_surface", "Menu surface", "choice", "auto prefers the compositor's layer shell, then a fullscreen window, then X11",
     ["auto", "layer-shell", "fullscreen", "x11"], ["linux"]],
-  ["webview_devtools", "Developer tools", "toggle", "open the web engine's inspector", null, null],
-  ["shell", "Shell", "wide", "command used for bash= actions; empty uses $SHELL", null, ["linux", "macos"]],
-  ["windows_bash", "Windows bash", "wide", "for plugins without a runnable shebang", null, ["windows"]],
-  ["terminal", "Terminal command", "wide", "must contain {script}; {cwd} is optional", null, null]
+  ["menu_shadow", "Menu shadow", "choice", "auto gives the panels a shadow everywhere except macOS, whose transparent windows draw a hairline at a faint shadow's edge; on always, off never",
+    ["auto", "on", "off"], null],
+  ["webview_devtools", "Developer tools", "toggle", "open the web engine's inspector", null, null]
 ];
+
+/* The environment pair and the action pair, per environment: the Environments
+   tab edits these; the default entry is `form.environments[0]`. */
+const ENVIRONMENT_FIELDS = [
+  ["script", "Environment body", "code",
+    "starts a plugin or bash= action; {script} {args} {shebang} {command} {launcher} {cwd} {path}; :raw disables quoting", null, null],
+  ["command", "Environment runner", "area",
+    "argv templates separated by ; tried in order; {launcher} is the script; empty runs the launcher directly", null, null],
+  ["path", "Environment PATH", "wide",
+    "directories prepended to PATH for scripts; ; on Windows, : elsewhere", null, null],
+  ["action_uses_environment", "bash= actions use the environment", "toggle",
+    "off shows the two action fields", null, null],
+  ["action_script", "Action body", "code",
+    "used when the toggle is off; empty inherits the environment body", null, ["@actions"]],
+  ["action_command", "Action runner", "area",
+    "used when the toggle is off; empty inherits the environment runner", null, ["@actions"]]
+];
+
+/* The presentation pair is global: one window style for every environment. */
+const PRESENTATION_FIELDS = [
+  ["presentation_command", "Presentation command", "wide",
+    "shell line; must contain {launcher}; an osascript line runs the presentation body as AppleScript", null, null],
+  ["presentation_script", "Presentation body", "code",
+    "what the window runs; {run} is the full environment command line", null, null]
+];
+
+/* A body that hands the environment line to the window's shell. */
+const SHELL_PRESENTATION_BODY = "#!/bin/sh\nexec {run:raw}\n";
+const BATCH_PRESENTATION_BODY = "@echo off\n{run:raw}\n";
+/* Terminal.app takes a command as input to its login shell, so the window is
+   opened, its shell waited for, and only then the command sent. The wait is
+   bounded so a shell that never settles still gets it. */
+const TERMINAL_APP_BODY = `on run
+  set target to {run}
+  tell application "Terminal"
+    activate
+    set t to do script ""
+    set waited to 0
+    repeat while (busy of t) and waited < 150
+      delay 0.1
+      set waited to waited + 1
+    end repeat
+    do script target in t
+  end tell
+end run
+`;
+
+/* The platform's own templates, so Default is a real reset. */
+function launchDefaults() {
+  const snapshot = state.snapshot;
+  return (snapshot && snapshot.launch_defaults) || {
+    environment_command: "", environment_script: "",
+    presentation_command: "", presentation_script: ""
+  };
+}
+
+/* Named by what they do, because that is what the fields hold: the same three
+   templates, filled in for a place a script can run. Each names the script in
+   the form the place that runs it can read — a path for this machine, a mount
+   for a container, the script itself for a host that cannot read this disk. */
+function environmentPresets() {
+  const defaults = launchDefaults();
+  const body = defaults.environment_script;
+  const fill = (command, path, script) => ({
+    command,
+    script: script === undefined ? body : script,
+    path
+  });
+  // A body that names the script in the form the place reads: the distro sees
+  // this disk under /mnt, the container sees the plugin directory at /w, and a
+  // remote host sees only what arrives on stdin.
+  return [
+    { label: "Default", fields: fill(defaults.environment_command, "") },
+    { label: "MSYS2 — bash and Unix tools from C:/msys64", platforms: ["windows"],
+      fields: fill("C:/msys64/usr/bin/bash.exe {launcher}", "C:/msys64/usr/bin") },
+    { label: "Git for Windows — bash and Unix tools from Git", platforms: ["windows"],
+      fields: fill("\"C:/Program Files/Git/bin/bash.exe\" {launcher}", "C:/Program Files/Git/usr/bin") },
+    { label: "Cygwin — bash and Unix tools from C:/cygwin64", platforms: ["windows"],
+      fields: fill("C:/cygwin64/bin/bash.exe {launcher}", "C:/cygwin64/bin") },
+    { label: "WSL2 — scripts run in the default distro", platforms: ["windows"],
+      fields: fill("wsl -- sh {launcher_posix}", "",
+        "#!/bin/sh\nexec {shebang} {script_posix} {args}\n") },
+    { label: "Docker — scripts run in a container", platforms: null,
+      fields: fill(platformName() === "windows"
+        ? "docker run --rm -v {launcher_dir:slash}:/l:ro -v {cwd:slash}:/w -w /w alpine sh /l/{launcher_name}"
+        : "docker run --rm -v {launcher_dir}:/l:ro -v {cwd}:/w -w /w alpine sh /l/{launcher_name}",
+        "", "#!/bin/sh\nexec sh ./{script_name} {args}\n") },
+    { label: "SSH — scripts run on a remote host", platforms: null,
+      fields: fill("ssh user@host sh {stdin}", "", "{script_body}") },
+    { label: "PuTTY — scripts run on a remote host", platforms: ["windows"],
+      fields: fill("plink user@host sh {stdin}", "", "{script_body}") }
+  ];
+}
+
+/* Named by the window they open. A value of null means the shell body above. */
+function presentationPresets() {
+  const defaults = launchDefaults();
+  const entry = (label, platforms, command, script) => ({
+    label, platforms, fields: {
+      presentation_command: command,
+      presentation_script: script === undefined ? SHELL_PRESENTATION_BODY : script
+    }
+  });
+  return [
+    { label: "Default", fields: {
+      presentation_command: defaults.presentation_command,
+      presentation_script: defaults.presentation_script
+    } },
+    entry("Terminal.app — waits for its shell, then runs the action", ["macos"],
+      "osascript {launcher}", TERMINAL_APP_BODY),
+    entry("kitty — tab in a running instance, else a new window", ["linux", "macos"],
+      "kitten @ launch --type=tab {launcher} 2>/dev/null || kitty --detach {launcher}"),
+    entry("Ghostty — new window", ["linux"], "ghostty -e {launcher}"),
+    entry("Ghostty — new window (macOS)", ["macos"], "open -na Ghostty.app --args -e {launcher}"),
+    entry("WezTerm — new window", ["linux", "macos"], "wezterm start -- {launcher}"),
+    entry("Alacritty — new window", ["linux", "macos"], "alacritty -e {launcher}"),
+    entry("GNOME Terminal — new window", ["linux"], "gnome-terminal -- {launcher}"),
+    entry("Konsole — new window", ["linux"], "konsole -e {launcher}"),
+    entry("foot — new window", ["linux"], "foot {launcher}"),
+    entry("xterm — new window", ["linux"], "xterm -e {launcher}"),
+    entry("Windows Terminal — new window", ["windows"],
+      "wt -d {cwd} cmd /c {launcher}", BATCH_PRESENTATION_BODY)
+  ];
+}
+
+function platformName() {
+  return (state.snapshot && state.snapshot.platform) || "";
+}
+
+/* A row names the platforms it applies to, and `@`-prefixed entries are
+   conditions on the environment being edited rather than platforms: the action
+   templates exist only while actions may use their own environment. */
+function rowVisible(platforms, environment) {
+  if (!platforms) return true;
+  return platforms.every((entry) => entry === "@actions"
+    ? !environment || !environment.action_uses_environment
+    : entry === platformName());
+}
+
+/* The preset that matches `target`, or null when a field was edited by hand. */
+function matchingPreset(presets, target) {
+  if (!target) return null;
+  return presets.find((preset) => Object.keys(preset.fields)
+    .every((key) => String(target[key] === undefined ? "" : target[key]) === preset.fields[key])) || null;
+}
+
+/* The presets that mean something on this machine. */
+function visiblePresets(presets) {
+  return presets.filter((preset) => !preset.platforms || preset.platforms.includes(platformName()));
+}
+
+function presetRow(title, presets, target) {
+  const row = el("div", "setting");
+  row.append(el("label", "name", title));
+  const control = el("span", "control");
+  const select = el("select");
+  select.id = "preset-" + title.toLowerCase();
+  const chosen = matchingPreset(presets, target);
+  for (const preset of presets) {
+    const node = el("option", null, preset.label);
+    node.value = preset.label;
+    if (chosen && chosen.label === preset.label) node.selected = true;
+    select.append(node);
+  }
+  if (!chosen) {
+    const custom = el("option", null, "Custom");
+    custom.value = "";
+    custom.selected = true;
+    select.append(custom);
+  }
+  control.append(select);
+  control.append(button("Apply", () => {
+    const preset = presets.find(entry => entry.label === select.value);
+    if (preset) applyFields(target, preset.fields);
+  }, { disabled: false }));
+  row.append(control);
+  row.append(el("span", "help", chosen ? "" : "edited by hand"));
+  return row;
+}
+
+/* Write every field of a preset into `target`: a whole environment pair, or the
+   presentation pair of the form. */
+function applyFields(target, fields) {
+  if (!target) return;
+  for (const key of Object.keys(fields)) target[key] = fields[key];
+  render(true);
+}
 
 function $(selector, root) { return (root || document).querySelector(selector); }
 function $$(selector, root) { return Array.from((root || document).querySelectorAll(selector)); }
@@ -380,44 +605,134 @@ function runStatus(run) {
   return run && run.status !== null && run.status !== undefined ? String(run.status) : "terminated";
 }
 
-/* ---------- state ---------- */
+/* ---------- regions ---------- */
 
-function shapeKey() {
-  const selection = state.selection
-    ? state.selection.kind + ":" + (state.selection.id || state.selection.path)
-    : "none";
-  return [
-    state.tab,
-    selection,
-    state.detailTab,
-    state.form === null ? "snapshot" : "draft",
-    state.formEpoch,
-    state.confirmRemove ? "dialog" : "",
-    state.previewEpoch,
-    state.historyLoaded ? "history" : "nohistory"
-  ].join("|");
+/* The page is built once and then patched. Everything that shows data is a
+   region: a node replaced only when what it shows actually changed, and never
+   while it holds the reader's caret, an open dropdown or a text selection. A
+   poll that brings news somewhere else therefore leaves every scroll position,
+   every draft and every open disclosure exactly where it was. */
+const regions = new Map();
+const ui = { tab: "", shell: null, parts: {} };
+let replacements = 0;
+let forced = false;
+
+/* What a node shows, as one string: the value a region compares to decide
+   whether it has to be replaced at all. */
+function signature(node) {
+  const parts = [];
+  const walk = (item) => {
+    if (!item || item.nodeType !== 1) return;
+    parts.push(item.tagName, item.id || "", item.className || "");
+    // `attributes` is a NamedNodeMap in a browser, so it is read as a list of
+    // attribute nodes rather than as an object.
+    for (const attribute of Array.from(item.attributes || [])) {
+      parts.push(attribute.name + "=" + attribute.value);
+    }
+    for (const key of Object.keys(item.dataset || {}).sort()) {
+      parts.push("d:" + key + "=" + item.dataset[key]);
+    }
+    if (item.title) parts.push("t=" + item.title);
+    if (item.value !== undefined) parts.push("v=" + item.value);
+    if (item.checked !== undefined) parts.push("c=" + String(item.checked));
+    if (item.selected !== undefined) parts.push("s=" + String(item.selected));
+    if (item.open !== undefined) parts.push("o=" + String(item.open));
+    const children = item.children || [];
+    // Only a leaf carries its own text: a parent reports its descendants'.
+    if (!children.length) parts.push("x=" + (item.textContent === undefined ? "" : item.textContent));
+    for (const child of children) walk(child);
+  };
+  walk(node);
+  return parts.join("|");
+}
+
+/* Whether replacing `node` would take something out from under the reader. A
+   button is not that: the reader clicked it, and it is replaced with its pane. */
+function holdsReaderInput(node) {
+  const active = document.activeElement;
+  if (active && active !== document.body && node.contains && node.contains(active)
+    && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+    return true;
+  }
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && String(selection).length > 0
+    && selection.anchorNode && node.contains && node.contains(selection.anchorNode)) {
+    return true;
+  }
+  return false;
+}
+
+/* Fill `parent` with the pane `create` builds, replacing what is there only when
+   it differs. Returns whether it replaced anything.
+   
+   A pane's view is built on every poll, so it must be idempotent: it may seed a
+   draft or start a cached request, but it must not depend on being the node that
+   is kept. */
+function region(parent, id, create) {
+  const node = create();
+  const mark = signature(node);
+  const kept = regions.get(id);
+  if (kept && kept.node.parentNode === parent) {
+    if (kept.mark === mark) return false;
+    if (!forced && holdsReaderInput(kept.node)) return false;
+    parent.replaceChild(node, kept.node);
+  } else {
+    parent.append(node);
+  }
+  regions.set(id, { mark, node });
+  replacements += 1;
+  return true;
+}
+
+/* A region's DOM was written in place: tell it what is now on screen, so the next
+   poll does not replace the pane for a change it already shows. */
+function syncRegion(id) {
+  const kept = regions.get(id);
+  if (kept) kept.mark = signature(kept.node);
 }
 
 function applySnapshot(snapshot) {
   state.snapshot = snapshot;
   state.overrideDirs = snapshot.plugin_dir_override || [];
+  if (state.deepLink) {
+    const wanted = state.deepLink;
+    state.deepLink = null;
+    if ((snapshot.plugins || []).some((plugin) => plugin.id === wanted.plugin)) {
+      state.tab = "plugins";
+      state.selection = { kind: "enabled", id: wanted.plugin };
+      const tabs = ["status", "output", "source", "info", "variables"];
+      state.detailTab = tabs.includes(wanted.tab) ? wanted.tab : "status";
+    }
+  }
   if (state.selection) {
     const found = state.selection.kind === "enabled"
       ? snapshot.plugins.some((plugin) => plugin.id === state.selection.id)
       : snapshot.disabled_plugins.some((plugin) => plugin.path === state.selection.path);
     if (!found) state.selection = null;
   }
-  if (state.form === null && state.tab === "settings") state.form = draftFrom(snapshot.config);
+  if (state.form === null && (state.tab === "settings" || state.tab === "environments")) {
+    state.form = draftFrom(snapshot.config);
+  }
+  if (state.form) {
+    // A poll can bring a shorter list than the draft had; the selection must
+    // stay inside it.
+    const count = (state.form.environments || []).length;
+    if (!(state.envSelection >= 0 && state.envSelection < count)) state.envSelection = 0;
+  }
   document.title = state.tab + " | trayscripter " + snapshot.version;
 }
 
 async function loadHistory() {
+  // A poll can ask again before the answer arrives; one request is enough.
+  if (state.historyLoading) return;
+  state.historyLoading = true;
   try {
     const body = await send({ type: "log_history" });
     state.history = { text: body.text, lines: body.lines, truncated: body.truncated };
   } catch (e) {
     state.history = { error: e.message };
   }
+  state.historyLoading = false;
   state.historyLoaded = true;
 }
 
@@ -438,7 +753,7 @@ function draftFrom(config) {
 
 /* ---------- render ---------- */
 
-const SCROLL_IDS = ["plugin-list", "detail-body", "settings", "log-pane"];
+const SCROLL_IDS = ["plugin-list", "detail-body", "settings", "environment-list", "environment-body", "log-pane"];
 
 function captureView() {
   const focus = document.activeElement;
@@ -448,7 +763,9 @@ function captureView() {
     saved.focus = {
       id: focus.id,
       start: focus.selectionStart === undefined ? null : focus.selectionStart,
-      end: focus.selectionEnd === undefined ? null : focus.selectionEnd
+      end: focus.selectionEnd === undefined ? null : focus.selectionEnd,
+      scrollTop: focus.scrollTop,
+      scrollLeft: focus.scrollLeft
     };
     saved.focusTag = focus.tagName;
   }
@@ -456,6 +773,9 @@ function captureView() {
     const node = document.getElementById(id);
     if (node) saved.scroll[id] = node.scrollTop;
   }
+  // A log line is long and its pane scrolls both ways; a rebuild every second
+  // must not throw the reader back to the start of it.
+  saved.pres = $$(".detail-body pre").map((node) => [node.scrollTop, node.scrollLeft]);
   for (const node of $$("details[data-detail]")) {
     state.openDetails[node.dataset.detail] = node.open;
   }
@@ -466,88 +786,137 @@ function restoreView(saved) {
   // A tab switch starts at the top; only a rebuild of the same tab keeps the
   // reader where they were.
   const sameTab = saved.tab === state.tab;
+  // Focusing an element scrolls it into view, which would undo the reader's
+  // scroll position on every rebuild: the restore happens afterwards.
+  let again = null;
+  if (saved.focus) {
+    again = document.getElementById(saved.focus.id);
+    if (again) {
+      again.focus({ preventScroll: true });
+      if (saved.focus.start !== null && again.setSelectionRange) {
+        try { again.setSelectionRange(saved.focus.start, saved.focus.end); } catch (e) { /* select */ }
+      }
+    }
+  }
+  // A collapsed disclosure makes its pane shorter, and a scroll offset set while
+  // it is closed is clamped to that shorter height: open them first.
+  for (const node of $$("details[data-detail]")) {
+    if (state.openDetails[node.dataset.detail]) node.open = true;
+  }
   for (const id of SCROLL_IDS) {
     const node = document.getElementById(id);
     if (!node) continue;
     if (sameTab && saved.scroll[id] !== undefined) node.scrollTop = saved.scroll[id];
     if (id === "log-pane" && state.logPinned) node.scrollTop = node.scrollHeight;
   }
-  for (const node of $$("details[data-detail]")) {
-    if (state.openDetails[node.dataset.detail]) node.open = true;
+  if (sameTab && saved.pres) {
+    $$(".detail-body pre").forEach((node, index) => {
+      const kept = saved.pres[index];
+      if (!kept) return;
+      node.scrollTop = kept[0];
+      node.scrollLeft = kept[1];
+    });
   }
-  if (!saved.focus) return;
-  const again = document.getElementById(saved.focus.id);
-  if (!again) return;
-  again.focus();
-  if (saved.focus.start !== null && again.setSelectionRange) {
-    try { again.setSelectionRange(saved.focus.start, saved.focus.end); } catch (e) { /* select */ }
+  // A body being edited scrolls inside itself too, and the rebuilt box starts
+  // at its first line unless the position is put back.
+  if (again && saved.focus.scrollTop !== undefined) {
+    again.scrollTop = saved.focus.scrollTop;
+    again.scrollLeft = saved.focus.scrollLeft;
   }
 }
 
 function render(force) {
   applyScaleCorrection();
-  const shape = shapeKey();
-  const digest = state.snapshot ? JSON.stringify(state.snapshot) : "";
-  // A rebuild while a dropdown is open would close it; the poll waits.
-  const active = document.activeElement;
-  if (!force && active && active.tagName === "SELECT") return;
-  if (!force && shape === state.shape && digest === state.digest) return;
-  state.shape = shape;
-  state.digest = digest;
+  // `force` replaces a pane even when it holds the caret: a control that has
+  // just been used knows its own edit is over.
+  forced = Boolean(force);
+  const saved = captureView();
+  replacements = 0;
   build();
+  if (replacements) restoreView(saved);
 }
 
 function build() {
-  const saved = captureView();
   const app = $("#app");
-  app.replaceChildren();
+  ensureSkeleton(app);
+  for (const tab of ui.nav.children) {
+    tab.setAttribute("aria-selected", String(state.tab === tab.id.slice(4)));
+  }
+  updateMessages();
+  updateMain();
+  region(ui.overlay, "dialog", () => state.confirmRemove ? removeDialog() : el("div"));
+}
 
+/* The frame of the page: a tab bar, a line of messages, the tab itself, the
+   dialog and the toast. Created once, so nothing here is rebuilt by a poll. */
+function ensureSkeleton(app) {
+  if (ui.main) return;
   const header = el("header");
   header.append(el("span", "brand", "trayscripter"));
-  const nav = el("nav");
-  for (const [name, label] of [["plugins", "Plugins"], ["settings", "Settings"], ["logs", "Logs"]]) {
+  ui.nav = el("nav");
+  for (const [name, label] of [["plugins", "Plugins"], ["environments", "Environments"], ["settings", "Settings"], ["logs", "Logs"]]) {
     const tab = el("button", null, label);
     tab.type = "button";
     tab.id = "tab-" + name;
-    tab.setAttribute("aria-selected", String(state.tab === name));
     tab.onclick = () => {
       state.tab = name;
-      if (name === "settings" && state.form === null && state.snapshot) {
+      if ((name === "settings" || name === "environments") && state.form === null && state.snapshot) {
         state.form = draftFrom(state.snapshot.config);
       }
       render(true);
     };
-    nav.append(tab);
+    ui.nav.append(tab);
   }
-  header.append(nav, el("div", "spacer"));
+  header.append(ui.nav, el("div", "spacer"));
   header.append(button("Refresh all", async () => {
     await send({ type: "refresh_all" });
     toast("refreshed every plugin");
     await poll();
   }));
-  app.append(header);
-
-  const messages = el("div", "messages");
-  messages.id = "messages";
-  const lines = [el("div", "hint", scaleReport())];
-  if (state.error) lines.push(el("div", "err", state.error));
-  if (state.status) lines.push(el("div", "ok", state.status));
-  messages.append(...lines);
-  app.append(messages);
-
-  const main = el("main");
-  if (state.tab === "plugins") main.append(pluginsView());
-  if (state.tab === "settings") main.append(settingsView());
-  if (state.tab === "logs") main.append(logsView());
-  app.append(main);
-
-  if (state.confirmRemove) app.append(removeDialog());
-
+  ui.messages = el("div", "messages");
+  ui.messages.id = "messages";
+  ui.messageMark = "";
+  ui.main = el("main");
+  ui.overlay = el("div");
   const toastNode = el("div");
   toastNode.id = "toast";
-  app.append(toastNode);
+  app.append(header, ui.messages, ui.main, ui.overlay, toastNode);
+}
 
-  restoreView(saved);
+/* The status line is one line of text, so it is compared and rewritten in place
+   rather than treated as a pane of its own. */
+function updateMessages() {
+  const lines = [];
+  if (state.error) lines.push(["err", state.error]);
+  if (state.status) lines.push(["ok", state.status]);
+  const mark = lines.map(([kind, text]) => kind + ":" + text).join("\n");
+  if (mark === ui.messageMark) return;
+  ui.messageMark = mark;
+  ui.messages.replaceChildren(...lines.map(([kind, text]) => el("div", kind, text)));
+  replacements += 1;
+}
+
+/* The shell of the current tab, built when the reader switches to it; the panes
+   inside it are refreshed on every poll. */
+function updateMain() {
+  if (state.tab !== ui.tab) {
+    ui.tab = state.tab;
+    ui.parts = {};
+    ui.shell = state.tab === "plugins" ? pluginsView()
+      : state.tab === "environments" ? environmentsView()
+      : state.tab === "logs" ? logsView()
+      : el("div");
+    ui.main.replaceChildren(ui.shell);
+    replacements += 1;
+  }
+  refreshTab();
+}
+
+function refreshTab() {
+  if (state.tab === "plugins") return refreshPlugins();
+  if (state.tab === "environments") return refreshEnvironments();
+  if (state.tab === "logs") return refreshLogs();
+  return region(ui.main, "settings", settingsView);
 }
 
 /* ---------- plugins tab ---------- */
@@ -577,15 +946,24 @@ function pluginsView() {
   wrap.append(toolbar);
 
   const split = el("div", "split");
-  split.append(pluginList(), detailView());
+  const list = el("aside");
+  list.id = "plugin-list";
+  split.append(list);
   wrap.append(split);
+  ui.parts.pluginList = list;
+  ui.parts.pluginSplit = split;
   return wrap;
 }
 
-function pluginList() {
-  const aside = el("aside");
-  aside.id = "plugin-list";
-  if (!state.snapshot) return aside;
+function refreshPlugins() {
+  let changed = region(ui.parts.pluginList, "plugin-rows", pluginRows);
+  changed = region(ui.parts.pluginSplit, "plugin-detail", detailView) || changed;
+  return changed;
+}
+
+function pluginRows() {
+  const box = el("div");
+  if (!state.snapshot) return box;
   const rows = state.snapshot.plugins.map((plugin) => {
     const marker = plugin.error ? "!" : plugin.running ? "*" : " ";
     const row = el("button", "item");
@@ -605,11 +983,11 @@ function pluginList() {
     };
     return row;
   });
-  if (!rows.length) aside.append(el("div", "empty", "No plugins found."));
-  aside.append(...rows);
+  if (!rows.length) box.append(el("div", "empty", "No plugins found."));
+  box.append(...rows);
   const disabled = state.snapshot.disabled_plugins || [];
   if (disabled.length) {
-    aside.append(el("div", "group", "Disabled"));
+    box.append(el("div", "group", "Disabled"));
     for (const plugin of disabled) {
       const row = el("button", "item", plugin.name);
       row.type = "button";
@@ -621,10 +999,10 @@ function pluginList() {
         state.preview = null;
         render(true);
       };
-      aside.append(row);
+      box.append(row);
     }
   }
-  return aside;
+  return box;
 }
 
 function selectedPlugin() {
@@ -663,7 +1041,10 @@ function detailView() {
       state.status = "enabled " + plugin.name;
       await poll();
     }));
-    actions.append(button("Remove", () => { state.confirmRemove = selection.path; render(true); }));
+    actions.append(button("Remove", () => {
+      state.confirmRemove = { path: selection.path, key: plugin.name_part };
+      render(true);
+    }));
     section.append(actions);
     return section;
   }
@@ -674,13 +1055,10 @@ function detailView() {
     state.status = "restarting " + plugin.name;
     await poll();
   }));
-  actions.append(button("Disable", async () => {
-    await send({ type: "set_plugin_enabled", path: plugin.display_path, enabled: false });
-    state.selection = null;
-    state.status = "disabled " + plugin.name;
-    await poll();
+  actions.append(button("Remove", () => {
+    state.confirmRemove = { path: plugin.display_path, key: plugin.name_part };
+    render(true);
   }));
-  actions.append(button("Remove", () => { state.confirmRemove = plugin.display_path; render(true); }));
   actions.append(button("Preview tray", async () => {
     try {
       const body = await send({ type: "preview", plugin: plugin.id });
@@ -696,7 +1074,6 @@ function detailView() {
       state.preview = null;
       state.previewError = e.message;
     }
-    state.previewEpoch += 1;
     render(true);
   }));
   section.append(actions);
@@ -726,7 +1103,7 @@ function detailView() {
   if (state.detailTab === "variables" && !declared) state.detailTab = "status";
   const tabs = el("div", "detail-tabs");
   for (const [key, label] of [["status", "Status"], ["output", "Output & logs"],
-    ["diagnostics", "Diagnostics"], ["info", "Info"], ["variables", "Variables"]]) {
+    ["source", "Source"], ["info", "Info"], ["variables", "Variables"]]) {
     if (key === "variables" && !declared) continue;
     const tab = el("button", "tab", label);
     tab.type = "button";
@@ -742,7 +1119,7 @@ function detailView() {
   const pane = el("div", "pane");
   if (state.detailTab === "status") pane.append(statusView(plugin));
   if (state.detailTab === "output") pane.append(outputView(plugin));
-  if (state.detailTab === "diagnostics") pane.append(diagnosticsView(plugin));
+  if (state.detailTab === "source") pane.append(sourceView(plugin));
   if (state.detailTab === "info") pane.append(infoView(plugin));
   if (state.detailTab === "variables") pane.append(variablesView(plugin));
   body.append(pane);
@@ -761,6 +1138,8 @@ function grid(rows) {
 
 function statusView(plugin) {
   const box = el("div");
+  box.append(environmentSelect(plugin));
+  box.append(editForm(plugin));
   box.append(grid([
     ["title", metadataTitle(plugin)],
     ["version", plugin.metadata.version],
@@ -768,8 +1147,6 @@ function statusView(plugin) {
     ["entry", plugin.entry],
     ["display path", plugin.display_path],
     ["root", plugin.root],
-    ["interval", plugin.interval_secs ? formatInterval(plugin.interval_secs) : "none (filename has no interval)"],
-    ["enabled", plugin.enabled ? "yes" : "no"],
     ["running", plugin.running ? "yes" : "no"],
     ["next due", formatUntil(plugin.next_due_ms)],
     ["last updated", formatAge(plugin.last_updated_ms)],
@@ -794,8 +1171,123 @@ function statusView(plugin) {
   return box;
 }
 
+/// Where this plugin's script runs: the choice applies as soon as it is made,
+/// like the enabled switch, and the page's draft follows it.
+function environmentSelect(plugin) {
+  const name = ((state.snapshot.config.plugin_environments) || {})[plugin.name_part] || "";
+  const environment = (state.snapshot.config.environments || [])
+    .find((entry) => entry.name.toLowerCase() === name.toLowerCase());
+  const select = el("select");
+  select.id = "plugin-environment";
+  for (const [value, label] of [["", "Default"]].concat(
+    (state.snapshot.config.environments || [])
+      .filter((entry) => entry.name.toLowerCase() !== "default")
+      .map((entry) => [entry.name, entry.name]))) {
+    const option = el("option", null, label);
+    option.value = value;
+    if (value === (environment ? environment.name : "")) option.selected = true;
+    select.append(option);
+  }
+  select.onchange = async () => {
+    await send({
+      type: "set_plugin_environment",
+      plugin: plugin.id,
+      environment: select.value || null
+    });
+    if (state.form) {
+      state.form.plugin_environments = state.form.plugin_environments || {};
+      if (select.value) state.form.plugin_environments[plugin.name_part] = select.value;
+      else delete state.form.plugin_environments[plugin.name_part];
+    }
+    state.status = select.value
+      ? plugin.name + " now runs in " + select.value
+      : plugin.name + " now runs in the default environment";
+    await poll();
+  };
+  const row = el("div", "row");
+  row.append(el("span", "label", "environment"), select);
+  row.append(el("span", "hint", "where this plugin's script runs; its bash= actions follow it unless the environment gives them their own"));
+  return row;
+}
+
+/// The rename draft of the selected plugin, kept across the one-second
+/// rebuild so typing survives a poll.
+function editDraft(plugin) {
+  if (!state.edit || state.edit.id !== plugin.id) {
+    state.edit = {
+      id: plugin.id,
+      name: plugin.name_part,
+      interval: plugin.interval_part,
+      enabled: plugin.enabled
+    };
+  }
+  return state.edit;
+}
+
+/// The parts of a plugin file name the window edits. Saving renames the file,
+/// which is what changes the interval, the name and the enabled state.
+function editForm(plugin) {
+  const box = el("div", "edit");
+  const draft = editDraft(plugin);
+  const row = (label, control) => {
+    const line = el("div", "row");
+    line.append(el("span", "label", label), control);
+    return line;
+  };
+  const name = el("input", "text mid");
+  name.id = "edit-name";
+  name.value = draft.name;
+  name.oninput = () => { draft.name = name.value; };
+  box.append(row("name", name));
+
+  const interval = el("input", "text mid");
+  interval.id = "edit-interval";
+  interval.placeholder = "1m, 30s, 1h or empty";
+  interval.value = draft.interval;
+  interval.oninput = () => { draft.interval = interval.value; };
+  box.append(row("interval", interval));
+  box.append(el("div", "hint", "The name and the interval are rewritten into the file name; the plugin keeps its extension."));
+
+  const enabled = el("input");
+  enabled.type = "checkbox";
+  enabled.id = "edit-enabled";
+  enabled.checked = draft.enabled;
+  enabled.onchange = () => { draft.enabled = enabled.checked; };
+  const toggle = el("label", "toggle");
+  toggle.append(enabled, el("span", null, "enabled"));
+  box.append(row("state", toggle));
+
+  box.append(button("Save name and state", async () => {
+    try {
+      const body = await send({
+        type: "edit_plugin",
+        path: plugin.display_path,
+        name: draft.name,
+        interval: draft.interval,
+        enabled: draft.enabled
+      });
+      if (state.form && state.form.plugin_environments && body.name
+        && body.name !== plugin.name_part) {
+        const value = state.form.plugin_environments[plugin.name_part];
+        delete state.form.plugin_environments[plugin.name_part];
+        if (value) state.form.plugin_environments[body.name] = value;
+      }
+      state.detailTab = "status";
+      state.edit = null;
+      state.selection = null;
+      state.status = "renamed to " + body.name;
+      await poll();
+    } catch (e) {
+      state.error = e.message;
+      render(true);
+    }
+  }));
+  return box;
+}
+
 function outputView(plugin) {
   const box = el("div");
+  const diagnostics = (plugin.output && plugin.output.diagnostics) || [];
   box.append(el("h3", null, "Script output"));
   const run = plugin.last_run;
   if (!run) {
@@ -805,9 +1297,14 @@ function outputView(plugin) {
     if (run.timed_out) box.append(el("div", "err", "timed out"));
     if (run.stdout_truncated) box.append(el("div", "warn", "stdout truncated"));
     box.append(el("div", "hint", "stdout"));
-    box.append(el("pre", null, run.stdout || ""));
+    box.append(numberedOutput(run.stdout || "", diagnostics));
     box.append(el("div", "hint", "stderr"));
     box.append(el("pre", null, run.stderr || ""));
+  }
+  // A diagnostic names a line of the output, so it belongs next to it.
+  if (diagnostics.length) {
+    box.append(el("h3", null, "Diagnostics"));
+    box.append(diagnosticsTable(diagnostics));
   }
   box.append(el("h3", null, "Parsed output"));
   box.append(el("pre", "tall", outputTree(plugin.output)));
@@ -830,13 +1327,25 @@ function outputView(plugin) {
   return box;
 }
 
-function diagnosticsView(plugin) {
-  const box = el("div");
-  const diagnostics = (plugin.output && plugin.output.diagnostics) || [];
-  if (!diagnostics.length) {
-    box.append(el("div", "hint", "No diagnostics"));
-    return box;
+function numberedOutput(text, diagnostics) {
+  const marked = new Set();
+  for (const diagnostic of diagnostics || []) {
+    if (diagnostic.line > 0) marked.add(diagnostic.line);
   }
+  const pre = el("pre", "code");
+  const lines = text.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  lines.forEach((line, index) => {
+    const row = el("span", "src" + (marked.has(index + 1) ? " warn-line" : ""));
+    row.append(el("span", "ln", String(index + 1)));
+    row.append(el("span", "src-text", line === "" ? " " : line));
+    pre.append(row);
+  });
+  if (!lines.length) pre.append(el("span", "hint", "(no output)"));
+  return pre;
+}
+
+function diagnosticsTable(diagnostics) {
   const table = el("table");
   const head = el("tr");
   head.append(el("th", null, "line"), el("th", null, "severity"), el("th", null, "message"));
@@ -848,7 +1357,38 @@ function diagnosticsView(plugin) {
       el("td", null, diagnostic.message));
     table.append(row);
   }
-  box.append(table);
+  return table;
+}
+
+function sourceView(plugin) {
+  const box = el("div");
+  const cached = state.sources[plugin.id];
+  if (!cached) {
+    state.sources[plugin.id] = { state: "loading" };
+    send({ type: "plugin_source", plugin: plugin.id }).then((body) => {
+      state.sources[plugin.id] = { state: "ready", text: body.text, truncated: body.truncated };
+      render(true);
+    }).catch((error) => {
+      state.sources[plugin.id] = { state: "error", error: error.message };
+      render(true);
+    });
+    box.append(el("div", "hint", "Loading " + plugin.entry + "…"));
+    return box;
+  }
+  if (cached.state === "loading") {
+    box.append(el("div", "hint", "Loading " + plugin.entry + "…"));
+    return box;
+  }
+  if (cached.state === "error") {
+    box.append(el("div", "err", cached.error));
+    return box;
+  }
+  box.append(el("div", "hint", plugin.entry + (cached.truncated ? " (first 256 KiB)" : "")));
+  box.append(el("pre", "tall", cached.text));
+  box.append(button("Reload", () => {
+    delete state.sources[plugin.id];
+    render(true);
+  }));
   return box;
 }
 
@@ -865,6 +1405,7 @@ function infoView(plugin) {
     ["run in bash", String(plugin.metadata.run_in_bash)],
     ["refresh on open", String(plugin.metadata.refresh_on_open)],
     ["always visible", String(plugin.metadata.always_visible)],
+    ["drop types", (plugin.metadata.droptypes || []).join(", ") || "—"],
     ["renderer", plugin.rendering
       ? plugin.rendering.renderer + " — " + plugin.rendering.reason
       : "not drawn yet"]
@@ -973,12 +1514,15 @@ function removeDialog() {
   const box = el("div", "box");
   box.append(el("h2", null, "Remove plugin"));
   box.append(el("div", null, "This permanently deletes the file or bundle:"));
-  box.append(el("div", "path", state.confirmRemove));
+  box.append(el("div", "path", state.confirmRemove.path));
   const row = el("div", "row");
   row.append(button("Cancel", () => { state.confirmRemove = null; render(true); }));
   row.append(button("Remove and delete file", async () => {
-    const path = state.confirmRemove;
+    const { path, key } = state.confirmRemove;
     await send({ type: "remove_plugin", path });
+    if (state.form && state.form.plugin_environments) {
+      delete state.form.plugin_environments[key];
+    }
     state.confirmRemove = null;
     state.selection = null;
     state.status = "removed " + path;
@@ -989,7 +1533,269 @@ function removeDialog() {
   return overlay;
 }
 
+/* ---------- environments tab ---------- */
+
+/* A mapping value as compared: trimmed, lowercased, "" for the default. */
+function envNameOf(value) {
+  const text = String(value || "").trim().toLowerCase();
+  return text === "default" ? "" : text;
+}
+
+/* Every plugin the snapshot knows, with its mapping key and whether it is
+   disabled. */
+function pluginKeys() {
+  return (state.snapshot.plugins || []).map((plugin) => ({
+    name: plugin.name, key: plugin.name_part, disabled: false
+  })).concat((state.snapshot.disabled_plugins || []).map((plugin) => ({
+    name: plugin.name, key: plugin.name_part, disabled: true
+  })));
+}
+
+/* A name no entry has yet, so a new environment is usable before it is named. */
+function nextEnvironmentName(environments) {
+  for (let number = environments.length + 1; ; number += 1) {
+    const candidate = "environment " + number;
+    if (!environments.some((entry) => entry.name.toLowerCase() === candidate)) return candidate;
+  }
+}
+
+function environmentsView() {
+  const wrap = el("div");
+  wrap.style.cssText = "display:flex;flex-direction:column;flex:1;min-height:0";
+
+  const toolbar = el("div", "toolbar");
+  toolbar.append(button("Add environment", () => {
+    const form = state.form;
+    if (!form) return;
+    form.environments = form.environments || [];
+    const base = form.environments[0] || {};
+    form.environments.push({
+      name: nextEnvironmentName(form.environments),
+      command: base.command,
+      script: base.script,
+      path: base.path,
+      action_uses_environment: base.action_uses_environment,
+      action_command: base.action_command,
+      action_script: base.action_script
+    });
+    state.envSelection = form.environments.length - 1;
+    state.envNameDraft = null;
+    render(true);
+  }));
+  wrap.append(toolbar);
+
+  const split = el("div", "split");
+  const list = el("aside");
+  list.id = "environment-list";
+  split.append(list);
+  wrap.append(split);
+  ui.parts.environmentList = list;
+  ui.parts.environmentSplit = split;
+  return wrap;
+}
+
+function refreshEnvironments() {
+  let changed = region(ui.parts.environmentList, "environment-rows", environmentRows);
+  changed = region(ui.parts.environmentSplit, "environment-detail", environmentDetail) || changed;
+  return changed;
+}
+
+function environmentRows() {
+  const box = el("div");
+  const environments = (state.form && state.form.environments) || [];
+  for (const [index, environment] of environments.entries()) {
+    const row = el("button", "item");
+    row.type = "button";
+    row.id = "environment-row-" + index;
+    row.setAttribute("aria-selected", String(state.envSelection === index));
+    row.append(el("span", null, environment.name));
+    // The default entry is the one every unmapped plugin runs in.
+    if (index === 0) row.append(el("span", "interval", " (default)"));
+    row.onclick = () => {
+      state.envSelection = index;
+      render(true);
+    };
+    box.append(row);
+  }
+  return box;
+}
+
+function environmentDetail() {
+  const section = el("section", "detail");
+  const body = el("div", "detail-body");
+  body.id = "environment-body";
+  section.append(body);
+  const form = state.form;
+  const environment = form && form.environments ? form.environments[state.envSelection] : null;
+  if (!environment) {
+    body.append(el("div", "hint", "Waiting for the application…"));
+    return section;
+  }
+  const pane = el("div", "pane wide");
+  pane.append(el("h2", null, environment.name));
+  if (state.envSelection === 0) {
+    pane.append(el("div", "hint",
+      "The default environment. Every plugin runs here unless it chooses another, and it cannot be deleted."));
+    const row = el("div", "row");
+    row.append(el("span", "label", "name"), el("span", null, "Default"));
+    pane.append(row);
+  } else {
+    // The name is typed into a draft of its own: a poll must not reset it, and
+    // only a committed name reaches the configuration.
+    if (!state.envNameDraft || state.envNameDraft.index !== state.envSelection) {
+      state.envNameDraft = { index: state.envSelection, name: environment.name };
+    }
+    const draft = state.envNameDraft;
+    const row = el("div", "row");
+    const input = el("input", "text mid");
+    input.id = "environment-name";
+    input.value = draft.name;
+    input.oninput = () => { draft.name = input.value; };
+    // Every mapping that pointed at the old name follows the committed one.
+    input.onchange = () => {
+      const target = form.environments[state.envSelection];
+      const next = draft.name.trim();
+      if (!next || next === target.name) {
+        draft.name = target.name;
+        input.value = target.name;
+        return;
+      }
+      const previous = target.name;
+      target.name = next;
+      draft.name = next;
+      form.plugin_environments = form.plugin_environments || {};
+      for (const key of Object.keys(form.plugin_environments)) {
+        if (form.plugin_environments[key] === previous) form.plugin_environments[key] = next;
+      }
+      render(true);
+    };
+    row.append(el("span", "label", "name"), input);
+    row.append(button("Delete", () => {
+      const deleted = form.environments[state.envSelection].name;
+      form.environments.splice(state.envSelection, 1);
+      form.plugin_environments = form.plugin_environments || {};
+      for (const key of Object.keys(form.plugin_environments)) {
+        if (form.plugin_environments[key] === deleted) delete form.plugin_environments[key];
+      }
+      state.envSelection = 0;
+      state.envNameDraft = null;
+      render(true);
+    }));
+    pane.append(row);
+  }
+  pane.append(presetRow("Environment", visiblePresets(environmentPresets()), environment));
+  environmentFields(pane, environment);
+  pane.append(environmentUsers(environment));
+  applySection(pane);
+  body.append(pane);
+  return section;
+}
+
+/* The six rows of one environment: the pair, the path, and the action pair. */
+function environmentFields(pane, environment) {
+  for (const [key, label, kind, description, options, platforms] of ENVIRONMENT_FIELDS) {
+    if (!rowVisible(platforms, environment)) continue;
+    settingRow(pane, environment, key, label, kind, description, options);
+  }
+}
+
+/* Which plugins the draft maps here, and which mappings name a plugin that is
+   not in the list any more. */
+function environmentUsers(environment) {
+  const box = el("div");
+  box.append(el("h3", null, "Plugins using this environment"));
+  const form = state.form;
+  const mappings = (form && form.plugin_environments) || {};
+  const wanted = envNameOf(environment.name);
+  const known = new Set();
+  const rows = [];
+  for (const entry of pluginKeys()) {
+    known.add(entry.key);
+    if (envNameOf(mappings[entry.key]) !== wanted) continue;
+    rows.push(el("div", null, entry.name + (entry.disabled ? " (disabled)" : "")));
+  }
+  for (const key of Object.keys(mappings)) {
+    if (known.has(key) || envNameOf(mappings[key]) !== wanted) continue;
+    rows.push(el("div", null, key + " (not found)"));
+  }
+  if (!rows.length) box.append(el("div", "hint", "No plugin uses this environment."));
+  else box.append(...rows);
+  return box;
+}
+
 /* ---------- settings tab ---------- */
+
+/* One setting row: its name, its control, then what it does. `target` is the
+   object it reads and writes — the draft configuration, or one environment of
+   it — so the same rows serve the Settings and Environments tabs. */
+function settingRow(wrap, target, key, label, kind, description, options) {
+  const row = el("div", "setting");
+  // A body or a runner is read and edited far more than a one-line value, so
+  // its row gives the box the whole width.
+  if (kind === "area" || kind === "code") row.classList.add("stacked");
+  // The config key stays discoverable without being the visible name.
+  row.title = key;
+  const id = "setting-" + key;
+  const name = el("label", "name", label);
+  name.htmlFor = id;
+  row.append(name);
+
+  const control = el("span", "control");
+  const value = target[key];
+  let input;
+  if (kind === "toggle") {
+    // The checkbox carries its own text, so it reads as one sentence.
+    const toggle = el("label", "toggle");
+    input = el("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = Boolean(value);
+    input.onchange = () => {
+      target[key] = input.checked;
+      // The action fields appear and disappear with this switch.
+      if (key === "action_uses_environment") render(true);
+    };
+    toggle.append(input, el("span", null, description || label));
+    control.append(toggle);
+  } else if (kind === "choice") {
+    input = el("select");
+    input.id = id;
+    for (const choice of options) {
+      const node = el("option", null, choice);
+      node.value = choice;
+      if (String(value).toLowerCase() === choice) node.selected = true;
+      input.append(node);
+    }
+    input.onchange = () => {
+      target[key] = input.value;
+      render(true);
+    };
+    control.append(input);
+  } else if (kind === "area" || kind === "code") {
+    input = el("textarea", "text " + kind);
+    input.id = id;
+    input.rows = kind === "code" ? 12 : 6;
+    input.spellcheck = false;
+    input.value = value === undefined || value === null ? "" : value;
+    input.oninput = () => { target[key] = input.value; };
+    control.append(input);
+  } else {
+    input = el("input", "text " + kind);
+    input.id = id;
+    input.value = value === undefined || value === null ? "" : value;
+    input.oninput = () => { target[key] = input.value; };
+    control.append(input);
+  }
+  row.append(control);
+
+  const help = el("span", "help");
+  // A toggle already carries its sentence beside the box; the row tooltip
+  // names the configuration key for everything.
+  if (kind !== "toggle") help.textContent = description || "";
+  row.append(help);
+  wrap.append(row);
+  return row;
+}
 
 function settingsView() {
   const wrap = el("div");
@@ -1053,69 +1859,19 @@ function settingsView() {
   wrap.append(dirActions);
 
   wrap.append(el("h3", null, "Settings"));
-  const setting = (key, label, kind, description, options) => {
-    const row = el("div", "setting");
-    // The config key stays discoverable without being the visible name.
-    row.title = key;
-    const id = "setting-" + key;
-    const name = el("label", "name", label);
-    name.htmlFor = id;
-    row.append(name);
-
-    const control = el("span", "control");
-    const value = form[key];
-    let input;
-    if (kind === "toggle") {
-      // The checkbox carries its own text, so it reads as one sentence.
-      const toggle = el("label", "toggle");
-      input = el("input");
-      input.type = "checkbox";
-      input.id = id;
-      input.checked = Boolean(value);
-      input.onchange = () => { form[key] = input.checked; };
-      toggle.append(input, el("span", null, description || label));
-      control.append(toggle);
-    } else if (kind === "choice") {
-      input = el("select");
-      input.id = id;
-      for (const choice of options) {
-        const node = el("option", null, choice);
-        node.value = choice;
-        if (String(value).toLowerCase() === choice) node.selected = true;
-        input.append(node);
-      }
-      input.onchange = () => {
-        form[key] = input.value;
-        render(true);
-      };
-      control.append(input);
-    } else {
-      input = el("input", "text " + kind);
-      input.id = id;
-      input.value = value === undefined || value === null ? "" : value;
-      if (key === "terminal" && state.snapshot) input.placeholder = state.snapshot.terminal_default;
-      input.oninput = () => { form[key] = input.value; };
-      control.append(input);
-    }
-    row.append(control);
-
-    const help = el("span", "help");
-    // A toggle already carries its sentence beside the box; the row tooltip
-    // names the configuration key for everything.
-    if (kind !== "toggle") help.textContent = description || "";
-    if (key === "terminal") {
-      help.append(button("Reset to platform default", () => {
-        form.terminal = state.snapshot ? state.snapshot.terminal_default : "";
-        render(true);
-      }));
-    }
-    row.append(help);
-    wrap.append(row);
-  };
-  const platform = (state.snapshot && state.snapshot.platform) || "";
   for (const [key, label, kind, description, options, platforms] of SETTINGS_FIELDS) {
-    if (platforms && !platforms.includes(platform)) continue;
-    setting(key, label, kind, description, options);
+    if (!rowVisible(platforms, form)) continue;
+    settingRow(wrap, form, key, label, kind, description, options);
+  }
+
+  wrap.append(el("h3", null, "Presentation"));
+  wrap.append(el("div", "hint",
+    "The presentation decides which window shows a terminal action, wrapping whatever environment the plugin runs in. "
+    + "A preset fills the pair — editing any field afterwards shows Custom."));
+  wrap.append(presetRow("Presentation", visiblePresets(presentationPresets()), form));
+  for (const [key, label, kind, description, options, platforms] of PRESENTATION_FIELDS) {
+    if (!rowVisible(platforms, form)) continue;
+    settingRow(wrap, form, key, label, kind, description, options);
   }
 
   if (state.snapshot && state.snapshot.rich_unavailable) {
@@ -1178,39 +1934,50 @@ function settingsView() {
   }));
   wrap.append(overrideActions);
 
+  applySection(wrap);
+  return wrap;
+}
+
+/* The controls of the draft, at the bottom of the form on both tabs that edit
+   it. */
+function applySection(wrap) {
   wrap.append(el("h3", null, "Apply"));
   const actions = el("div", "row");
-  actions.append(button("Save and reload", async () => {
-    let config;
-    try {
-      config = configFrom(form);
-    } catch (e) {
-      state.formError = e.message;
-      render(true);
-      return;
-    }
-    state.formError = null;
-    await send({ type: "save_config", config });
-    state.form = null;
-    state.formEpoch += 1;
-    state.status = "configuration saved";
-    await poll();
-  }));
-  actions.append(button("Revert from snapshot", () => {
-    state.form = state.snapshot ? draftFrom(state.snapshot.config) : null;
-    state.formError = null;
-    state.formEpoch += 1;
-    render(true);
-  }));
+  actions.append(button("Save and reload", saveDraft));
+  actions.append(button("Revert from snapshot", revertDraft));
   actions.append(button("Open config folder", async () => { await send({ type: "open_config_folder" }); }));
   wrap.append(actions);
   if (state.formError) wrap.append(el("div", "err", state.formError));
   if (state.snapshot) wrap.append(el("div", "hint", state.snapshot.config_path));
-  return wrap;
 }
 
-/** Strict conversion, as the previous window's form did: a value that is not
-    a whole number is refused, not truncated. */
+/* Save the draft, and put the page back to the snapshot it came from. Both tabs
+   that edit the configuration use them. */
+async function saveDraft() {
+  if (!state.form) return;
+  let config;
+  try {
+    config = configFrom(state.form);
+  } catch (e) {
+    state.formError = e.message;
+    render(true);
+    return;
+  }
+  state.formError = null;
+  await send({ type: "save_config", config });
+  state.form = null;
+  state.envNameDraft = null;
+  state.status = "configuration saved";
+  await poll();
+}
+
+function revertDraft() {
+  state.form = state.snapshot ? draftFrom(state.snapshot.config) : null;
+  state.formError = null;
+  state.envNameDraft = null;
+  render(true);
+}
+
 /// A scale setting: a slider over 0.25..4 in 0.05 steps and a field that takes
 /// any positive number, kept in step with each other.
 function scaleRow(form, key, label, apply, initial) {
@@ -1252,6 +2019,8 @@ function scaleRow(form, key, label, apply, initial) {
   return row;
 }
 
+/** Strict conversion, as the previous window's form did: a value that is not
+    a whole number is refused, not truncated. */
 function configFrom(form) {
   const config = JSON.parse(JSON.stringify(form));
   const raw = String(config.timeout_secs).trim();
@@ -1269,6 +2038,34 @@ function configFrom(form) {
     config.plugin_dirs = [fallback];
   }
   config.overrides = (config.overrides || []).filter((over) => String(over.path).trim() !== "");
+  // A mapping is a name, so it follows the trimmed one and never says
+  // "default": an absent entry already means the default.
+  config.plugin_environments = config.plugin_environments || {};
+  for (const key of Object.keys(config.plugin_environments)) {
+    const value = String(config.plugin_environments[key] || "").trim();
+    if (!value || value.toLowerCase() === "default") delete config.plugin_environments[key];
+    else config.plugin_environments[key] = value;
+  }
+  config.environments = (config.environments || []).map((env) => ({
+    ...env, name: String(env.name || "").trim()
+  }));
+  const seen = new Set();
+  config.environments.forEach((env, index) => {
+    const key = env.name.toLowerCase();
+    // The first entry is the default and is named `Default` by construction;
+    // the page never renames it.
+    if (index === 0) {
+      if (key !== "default") throw new Error("the first environment must be named \"Default\"");
+      seen.add(key);
+      return;
+    }
+    if (!env.name) throw new Error("an environment needs a name");
+    if (env.name.length > 64) throw new Error("an environment name is too long: " + env.name);
+    if (/\p{Cc}/u.test(env.name)) throw new Error("an environment name must not contain control characters: " + env.name);
+    if (key === "default") throw new Error("\"Default\" is a reserved environment name");
+    if (seen.has(key)) throw new Error("environment names must be unique: " + env.name);
+    seen.add(key);
+  });
   return config;
 }
 
@@ -1294,16 +2091,21 @@ function logText() {
 
 function logsView() {
   const wrap = el("div", "logs-view");
+  wrap.append(el("div", "hint", scaleReport()));
 
   const bar = el("div", "row");
   const filter = el("input", "text mid");
   filter.id = "log-filter";
   filter.placeholder = "substring";
   filter.value = state.globalLogFilter;
+  // The pane follows the keystroke in place, so the filter never loses its
+  // caret; the region is told what is on screen now.
   filter.oninput = () => {
     state.globalLogFilter = filter.value;
     const pane = $("#log-pane");
-    if (pane) pane.textContent = logText();
+    if (!pane) return;
+    pane.textContent = logText();
+    syncRegion("log-pane");
   };
   bar.append(el("span", "label", "Filter"), filter);
   bar.append(button("Reload earlier runs", async () => {
@@ -1315,18 +2117,33 @@ function logsView() {
   bar.append(button("Open log folder", async () => { await send({ type: "open_log_folder" }); }));
   wrap.append(bar);
   if (state.snapshot) wrap.append(el("div", "hint", "Log file: " + state.snapshot.log_path));
-  if (state.history && state.history.truncated) {
-    wrap.append(el("div", "warn", "earlier runs truncated: showing the most recent lines"));
-  }
-  if (state.history && state.history.error) {
-    wrap.append(el("div", "err", state.history.error));
-  }
+  ui.parts.logs = wrap;
+  return wrap;
+}
 
+function refreshLogs() {
+  // The earlier runs are read once, and again on demand.
+  if (!state.historyLoaded) loadHistory().then(() => render(true));
+  let changed = region(ui.parts.logs, "log-status", logStatus);
+  changed = region(ui.parts.logs, "log-pane", logPane) || changed;
+  return changed;
+}
+
+function logStatus() {
+  const box = el("div");
+  if (state.history && state.history.truncated) {
+    box.append(el("div", "warn", "earlier runs truncated: showing the most recent lines"));
+  }
+  if (state.history && state.history.error) box.append(el("div", "err", state.history.error));
+  // An empty box still takes a gap in the column.
+  if (!box.children.length) box.style.cssText = "display:none";
+  return box;
+}
+
+function logPane() {
   const pane = el("pre", "logs");
   pane.id = "log-pane";
   pane.textContent = logText();
-  wrap.append(pane);
-
   // Follow the tail unless the reader scrolled up.
   const pinned = state.logPinned;
   requestAnimationFrame(() => {
@@ -1335,9 +2152,7 @@ function logsView() {
   pane.addEventListener("scroll", () => {
     state.logPinned = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 24;
   });
-
-  if (!state.historyLoaded) loadHistory().then(() => render(true));
-  return wrap;
+  return pane;
 }
 
 /* ---------- scale ---------- */
@@ -1488,25 +2303,58 @@ mod tests {
         );
     }
 
-    /// A poll rebuilds only when something changed, and the rebuild puts focus,
-    /// carets and scroll back, so an idle poll costs nothing and a busy one is
-    /// invisible.
+    /// A poll patches: every pane is a region, replaced only when what it shows
+    /// changed and never while it holds the reader's caret or selection, so an
+    /// idle poll costs nothing and a busy one leaves the view alone where it
+    /// matters. What does get replaced is put back: focus, caret, scroll and
+    /// open disclosures.
     #[test]
-    fn polling_rebuilds_only_on_change_and_restores_the_view() {
-        assert!(JS.contains("digest === state.digest"));
+    fn polling_patches_a_pane_only_when_it_changed() {
+        assert!(JS.contains("function region("));
+        assert!(
+            JS.contains("kept.mark === mark"),
+            "an unchanged pane is kept"
+        );
+        assert!(
+            JS.contains("Array.from(item.attributes"),
+            "the signature reads attribute nodes, which is how aria-selected counts"
+        );
+        assert!(
+            JS.contains("parent.replaceChild(node, kept.node)"),
+            "a changed pane replaces its own node, not the page"
+        );
+        assert!(
+            JS.contains("function holdsReaderInput("),
+            "a pane holding the caret or a selection must not be replaced"
+        );
+        assert!(
+            JS.contains("function ensureSkeleton("),
+            "the frame of the page is built once"
+        );
         assert!(JS.contains("function captureView()"));
         assert!(JS.contains("function restoreView("));
         assert!(JS.contains("setSelectionRange"));
+        assert!(JS.contains("focus({ preventScroll: true })"));
         assert!(JS.contains("node.scrollTop = saved.scroll[id]"));
+        // The disclosures are opened before the scroll is put back: a collapsed
+        // one clamps the value it would be restored to.
+        let opens = JS.find("if (state.openDetails[node.dataset.detail]) node.open = true;");
+        let scroll = JS.find(
+            "if (sameTab && saved.scroll[id] !== undefined) node.scrollTop = saved.scroll[id];",
+        );
+        assert!(
+            opens.is_some() && scroll.is_some() && opens < scroll,
+            "the open disclosures must be restored before the scroll position"
+        );
     }
 
-    /// The page holds the form, the variable drafts and the open disclosures,
-    /// so a rebuild cannot discard an edit.
+    /// The page holds the form, the variable drafts, the name being typed and the
+    /// open disclosures, so a rebuild cannot discard an edit.
     #[test]
     fn editable_state_lives_outside_the_dom() {
         assert!(JS.contains("variableDrafts"));
         assert!(JS.contains("openDetails"));
-        assert!(JS.contains("formEpoch"));
+        assert!(JS.contains("envNameDraft"));
     }
 
     /// The token reaches the page and nothing else changes: it is in no URL, no
@@ -1543,17 +2391,13 @@ mod tests {
     /// every platform can ask for it, and says so when the screen cannot be read.
     #[test]
     fn settings_rows_are_offered_only_where_they_apply() {
-        assert!(JS.contains("state.snapshot.platform"));
-        assert!(JS.contains("platforms.includes(platform)"));
+        assert!(JS.contains("platformName()"));
+        assert!(JS.contains("function rowVisible"));
         // (needle, what it proves)
         let rows = [
             (
                 r#"["auto", "layer-shell", "fullscreen", "x11"]"#,
                 "the menu surface row",
-            ),
-            (
-                r#"for plugins without a runnable shebang"#,
-                "the Windows bash row",
             ),
             (
                 r#""set it on plugin files that lack it", null, ["linux", "macos"]"#,
@@ -1568,14 +2412,62 @@ mod tests {
             assert!(JS.contains(needle), "{what} is missing: {needle}");
         }
         // The platform lists themselves: the compositor surfaces belong to
-        // Linux, the bash path to Windows.
+        // Linux, the MSYS2 preset to Windows.
         assert!(
             JS.contains(r#""x11"], ["linux"]"#),
             "the menu surface row is not gated to Linux"
         );
         assert!(
-            JS.contains(r#"shebang", null, ["windows"]"#),
-            "the Windows bash row is not gated to Windows"
+            JS.contains(r#"fields: fill("C:/msys64/usr/bin/bash.exe {launcher}""#),
+            "the MSYS2 preset is missing"
         );
+        // The launch rows: the templates are text areas, and the action pair is
+        // a condition on the environment being edited rather than a platform.
+        assert!(JS.contains(r#""Environment body", "code""#));
+        assert!(JS.contains(r#""presentation_script", "Presentation body", "code""#));
+        assert!(JS.contains(r#"["@actions"]"#));
+        // Named environments: a tab of their own, and the plugin's choice on
+        // its Status page.
+        assert!(JS.contains(r#"["environments", "Environments"]"#));
+        assert!(JS.contains("set_plugin_environment"));
+        // Compact items are a macOS choice: only a menu bar has a title to drop.
+        assert!(
+            JS.contains(r#""tray_compact", "Compact items to one icon", "toggle""#),
+            "the compact-items row is missing"
+        );
+        assert!(JS.contains(r#"null, ["macos"]]"#), "it is gated to macOS");
+    }
+
+    /// The Environments form is edited the way the rest of the page is: the
+    /// one-second poll must not reset a name being typed, a body or a runner
+    /// gets the whole width, and the draft's controls sit at the end of it.
+    #[test]
+    fn the_environments_form_keeps_edits_and_applies_at_the_end() {
+        assert!(
+            JS.contains("envNameDraft"),
+            "a typed environment name has to survive a rebuild"
+        );
+        assert!(
+            JS.contains(r#"active.tagName === "TEXTAREA""#),
+            "a pane holding a body being edited must not be replaced"
+        );
+        assert!(
+            JS.contains("focus({ preventScroll: true })"),
+            "restoring focus must not scroll the form"
+        );
+        assert!(
+            JS.contains("saved.focus.scrollTop"),
+            "the box a body is scrolled to has to be put back"
+        );
+        assert!(
+            JS.contains(r#"row.classList.add("stacked")"#),
+            "a body or runner row spans the form"
+        );
+        assert!(CSS.contains(".setting.stacked .control>textarea{width:100%}"));
+        assert!(CSS.contains(".detail-body .pane.wide{max-width:none}"));
+        // The controls of a draft are at its end on both tabs that have one.
+        assert!(JS.contains("function applySection("));
+        assert!(JS.contains("applySection(pane)"));
+        assert!(JS.contains("applySection(wrap)"));
     }
 }

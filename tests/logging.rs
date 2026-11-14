@@ -1,6 +1,7 @@
 mod common;
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 #[test]
@@ -26,7 +27,13 @@ fn log_path_is_under_a_platform_root() {
 }
 
 /// Where the child process must put its log file, given the redirected HOME and
-/// XDG/LOCALAPPDATA directories, per the platform rules.
+/// XDG directories, per the platform rules.
+///
+/// Unix only: the platform directories there are read from the environment, so a
+/// test can redirect them. On Windows they come from the shell's known-folder
+/// API, which ignores the environment — a test could only assert on the
+/// developer's real log file.
+#[cfg(unix)]
 fn expected_log(dir: &std::path::Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -41,15 +48,12 @@ fn expected_log(dir: &std::path::Path) -> PathBuf {
             .join("trayscripter")
             .join("trayscripter.log")
     }
-    #[cfg(windows)]
-    {
-        dir.join("data")
-            .join("trayscripter")
-            .join("logs")
-            .join("trayscripter.log")
-    }
 }
 
+/// Unix only, for the reason on [`expected_log`]. The mode half is Unix's
+/// anyway; the Windows half would be a single "a log file exists somewhere under
+/// the real data root", which `log_path_is_under_a_platform_root` already says.
+#[cfg(unix)]
 #[test]
 fn startup_creates_a_private_log_file() {
     let dir = common::temp_dir("logging-startup");

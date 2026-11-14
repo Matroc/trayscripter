@@ -29,6 +29,10 @@ pub struct Args {
     /// Run a menu action of the running tray and exit: an action id, or
     /// `<plugin>:<row title>`. This is what a compositor's key binding runs.
     pub trigger: Option<String>,
+    /// Run a `trayscripter://` command in the running tray and exit.
+    pub url: Option<String>,
+    /// Install the `trayscripter://` URL handler for this user.
+    pub register_scheme: bool,
     /// Run the configuration window in its own process (internal: the tray
     /// starts it, and it asks for its page URL over the control protocol).
     pub settings_window: bool,
@@ -61,6 +65,11 @@ Options:
   --trigger <action>       Run a menu action of the running tray and exit:
                            an action id, or <plugin>:<row title>. Point a
                            compositor's key binding at this.
+  --url <url>              Run a trayscripter:// command in the running tray:
+                           refreshallplugins, refreshplugin, enableplugin,
+                           disableplugin, toggleplugin, addplugin, notify,
+                           setephemeralplugin
+  --register-scheme        Install the trayscripter:// URL handler for this user
   --version                Print version
   --help                   Print this help
 ";
@@ -81,6 +90,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         render_settings: false,
         open_settings: false,
         trigger: None,
+        url: None,
+        register_scheme: false,
         settings_window: false,
         menu_window: None,
         version: false,
@@ -113,6 +124,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
             "--render-settings" => parsed.render_settings = true,
             "--open-settings" => parsed.open_settings = true,
             "--trigger" => parsed.trigger = Some(value(&mut args, "--trigger")?),
+            "--url" => parsed.url = Some(value(&mut args, "--url")?),
+            "--register-scheme" => parsed.register_scheme = true,
             "--settings-window" => parsed.settings_window = true,
             "--menu-window" => {
                 parsed.menu_window =
@@ -154,7 +167,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     if one_shots.len() > 1 {
         bail!("{} cannot be combined", one_shots.join(" and "));
     }
-    if (parsed.open_settings || parsed.trigger.is_some())
+    let talks_to_tray = parsed.open_settings
+        || parsed.trigger.is_some()
+        || parsed.url.is_some()
+        || parsed.register_scheme;
+    if talks_to_tray
         && (parsed.dump.is_some()
             || parsed.render_tray.is_some()
             || parsed.render_menu.is_some()
@@ -162,8 +179,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
             || parsed.render_settings)
     {
         bail!(
-            "--open-settings and --trigger talk to the running tray and cannot be combined with an output command"
+            "--open-settings, --trigger, --url and --register-scheme talk to the running tray and cannot be combined with an output command"
         );
+    }
+    if parsed.url.is_some() && (parsed.open_settings || parsed.trigger.is_some()) {
+        bail!("--url cannot be combined with --open-settings or --trigger");
+    }
+    // Registration returns before any command that talks to the tray, so the
+    // combination would silently drop the other one.
+    if parsed.register_scheme
+        && (parsed.open_settings || parsed.trigger.is_some() || parsed.url.is_some())
+    {
+        bail!("--register-scheme cannot be combined with --open-settings, --trigger or --url");
     }
     if parsed.render_settings
         && (parsed.dump.is_some()
@@ -226,8 +253,18 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
         let mut state = crate::scheduler::PluginState::new(plugin.clone(), true);
         state.output = Some(output);
         let theme = theme::current();
-        let model = crate::menu::model(0, std::slice::from_ref(&state), &[], false, theme, 2.0)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", plugin.name))?;
+        let model = crate::menu::model(
+            0,
+            std::slice::from_ref(&state),
+            &[],
+            false,
+            theme,
+            2.0,
+            // What the dropdown shows on this platform, not the reference view:
+            // a compact item's menu starts with the line it stands for.
+            crate::tray::compact_items(config),
+        )
+        .map_err(|e| anyhow::anyhow!("{}: {e}", plugin.name))?;
         let html = crate::menu::html::document(
             &plugin,
             &model.nodes,
@@ -239,6 +276,8 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             false,
             crate::webview::system_font_px(),
             false,
+            // Inspection shows the page as the platform would: `auto` decides.
+            config.menu_shadow_enabled(),
         );
         match &args.out {
             Some(out) => std::fs::write(out, html)
@@ -297,6 +336,7 @@ fn execute(plugin: &Plugin, config: &Config) -> (runner::RunResult, Option<crate
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         data_root: None,
         cache_root: None,
+        url_env: std::collections::BTreeMap::new(),
     };
     let result = runner::run(&request, &child);
     let output =
@@ -313,6 +353,8 @@ fn actions_for(params: &Params) -> Vec<&'static str> {
     for action in crate::menu::action::plan(params) {
         match action {
             crate::menu::action::Action::OpenUrl(_) => actions.push("href"),
+            // The dump names the parameter, and a scheme row is an `href`.
+            crate::menu::action::Action::Scheme(_) => actions.push("href"),
             crate::menu::action::Action::WebView(_) => actions.push("webview"),
             crate::menu::action::Action::RunBash { .. } => actions.push("bash"),
             crate::menu::action::Action::Stdin(_) => actions.push("stdin"),

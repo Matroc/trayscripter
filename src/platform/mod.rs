@@ -12,12 +12,20 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+pub use imp::default_environment_command;
 pub use imp::default_plugin_dir;
-pub use imp::default_terminal_command;
+pub use imp::default_presentation_command;
+pub use imp::default_presentation_script;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use imp::display_env;
 pub use imp::open_url;
 pub use imp::os_version;
+
+/// The default environment body: a POSIX shell script, which is what every
+/// environment that can run a plugin reads.
+pub fn default_environment_script() -> String {
+    "#!/bin/sh\nexec {shebang} {script} {args}\n".to_string()
+}
 
 /// Path of the central application log file.
 pub fn log_file_path() -> PathBuf {

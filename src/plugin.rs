@@ -431,6 +431,144 @@ fn parse_interval_component(component: &str) -> Option<Duration> {
     value.checked_mul(millis).map(Duration::from_millis)
 }
 
+/// The plugin's own source text, for the Source tab.
+///
+/// Bounded like the metadata read, and only text: a binary plugin has no source
+/// to show and is reported instead.
+pub fn source_text(path: &Path, limit: usize) -> Result<(String, bool), String> {
+    let (bytes, truncated) =
+        read_capped(path, limit).ok_or_else(|| format!("cannot read {}", path.display()))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not text", path.display()))?;
+    Ok((text, truncated))
+}
+
+/// The name and interval a plugin file name carries.
+///
+/// The schedule reads every interval component in the name; the window edits
+/// one name and one interval, so all of them are stripped from the name and the
+/// shortest (the one that schedules the plugin) is reported.
+pub fn name_parts(display_path: &Path) -> (String, String) {
+    let mut file = display_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Some(stripped) = file.strip_suffix(".disabled") {
+        file = stripped.to_string();
+    }
+    let mut parts: Vec<&str> = file.split('.').collect();
+    // The extension is the last component unless that component is an interval
+    // (`error.1m` has an interval and no extension).
+    if parts.len() > 1 && parse_interval_component(parts[parts.len() - 1]).is_none() {
+        parts.pop();
+    }
+    let mut shortest: Option<Duration> = None;
+    while parts.len() > 1 {
+        let Some(duration) = parse_interval_component(parts[parts.len() - 1]) else {
+            break;
+        };
+        shortest = Some(match shortest {
+            Some(current) => current.min(duration),
+            None => duration,
+        });
+        parts.pop();
+    }
+    let name = parts.join(".");
+    let interval = shortest.map(format_interval_component).unwrap_or_default();
+    (name, interval)
+}
+
+/// The key a plugin's environment mapping uses: the name part of its file name,
+/// without interval components, extension or `.disabled` suffix.
+pub fn environment_key(display_path: &Path) -> String {
+    name_parts(display_path).0
+}
+
+/// The file-name spelling of an interval, as `parse_interval_component` reads it.
+fn format_interval_component(duration: Duration) -> String {
+    let millis = duration.as_millis().max(1) as u64;
+    for (unit, size) in [
+        ("d", 86_400_000u64),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1_000),
+    ] {
+        if millis.is_multiple_of(size) {
+            return format!("{}{unit}", millis / size);
+        }
+    }
+    format!("{millis}ms")
+}
+
+/// Rename a plugin to a new name, interval and enabled state.
+///
+/// The file name is the plugin's only storage: its name, its schedule and its
+/// `.disabled` suffix all live there, so one rename expresses all three. The
+/// extension is kept, and an existing file is never overwritten.
+pub fn apply_edit(
+    path: &Path,
+    name: &str,
+    interval: &str,
+    enabled: bool,
+    plugin_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    ensure_inside(path, plugin_dirs, "modify").map_err(|e| format!("{e:#}"))?;
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.ends_with(".vars.json")
+        || name.ends_with(".off")
+        || name.ends_with(".disabled")
+    {
+        return Err(format!("invalid plugin name {name:?}"));
+    }
+    let interval = interval.trim();
+    if !interval.is_empty() && parse_interval_component(interval).is_none() {
+        return Err(format!(
+            "invalid interval {interval:?}: use 500ms, 30s, 1m, 1h or 1d"
+        ));
+    }
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut stem = file.clone();
+    if let Some(stripped) = stem.strip_suffix(".disabled") {
+        stem = stripped.to_string();
+    }
+    let extension = match stem.rfind('.') {
+        Some(index) if index > 0 && parse_interval_component(&stem[index + 1..]).is_none() => {
+            stem[index..].to_string()
+        }
+        _ => String::new(),
+    };
+    let mut target_name = if interval.is_empty() {
+        format!("{name}{extension}")
+    } else {
+        format!("{name}.{interval}{extension}")
+    };
+    if !enabled {
+        target_name.push_str(".disabled");
+    }
+    let target = path.with_file_name(&target_name);
+    if target == path {
+        return Ok(path.to_path_buf());
+    }
+    if target.exists() {
+        return Err(format!("plugin already exists: {}", target.display()));
+    }
+    std::fs::rename(path, &target).map_err(|e| {
+        format!(
+            "cannot rename {} to {}: {e}",
+            path.display(),
+            target.display()
+        )
+    })?;
+    Ok(target)
+}
+
 /// Load a single plugin path for one-shot CLI commands.
 pub fn load_one(path: &Path, config: &Config) -> Result<Plugin> {
     let canonical = path
@@ -507,6 +645,9 @@ pub fn load_state_from(path: &Path) -> StateFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisabledPlugin {
     pub name: String,
+    /// The name part of the file name, which is the key its environment
+    /// mapping uses.
+    pub name_part: String,
     pub path: PathBuf,
 }
 
@@ -722,7 +863,12 @@ fn walk_disabled(
         }
         if let Some(stripped) = name_str.strip_suffix(".disabled") {
             let name = stripped.split('.').next().unwrap_or_default().to_string();
-            disabled.push(DisabledPlugin { name, path });
+            let name_part = environment_key(&path);
+            disabled.push(DisabledPlugin {
+                name,
+                name_part,
+                path,
+            });
             continue;
         }
         if path.is_dir() {
@@ -849,6 +995,48 @@ mod tests {
             interval_from_name("a.2h.swiftbar"),
             Some(Duration::from_secs(7200))
         );
+    }
+
+    /// The file name is the plugin's only storage: the window edits the name
+    /// and the interval, and a save renames the file to both plus its state.
+    #[test]
+    fn a_file_name_round_trips_through_its_name_and_interval() {
+        let parts = |name: &str| name_parts(Path::new(name));
+        assert_eq!(parts("/p/error.1m.sh"), ("error".into(), "1m".into()));
+        assert_eq!(parts("/p/vars.sh"), ("vars".into(), "".into()));
+        assert_eq!(parts("/p/a.1m.30s.sh"), ("a".into(), "30s".into()));
+        assert_eq!(
+            parts("/p/demo.1h.sh.disabled"),
+            ("demo".into(), "1h".into())
+        );
+
+        let dir = std::env::temp_dir().join(format!("trayscripter-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.1m.sh");
+        std::fs::write(&path, "#!/bin/sh\necho hi\n").unwrap();
+
+        let roots = vec![dir.clone()];
+        let target = apply_edit(&path, "renamed", "5m", false, &roots).expect("a rename");
+        assert_eq!(target, dir.join("renamed.5m.sh.disabled"));
+        assert!(target.exists());
+        assert!(!path.exists());
+
+        // Back to enabled with no interval.
+        let back = apply_edit(&target, "renamed", "", true, &roots).expect("a second rename");
+        assert_eq!(back, dir.join("renamed.sh"));
+        assert!(back.exists());
+
+        // A name or interval that is not one is refused, and nothing moves.
+        assert!(apply_edit(&back, "../x", "", true, &roots).is_err());
+        assert!(apply_edit(&back, "x", "soon", true, &roots).is_err());
+        assert!(back.exists());
+
+        // An existing target is never overwritten.
+        std::fs::write(dir.join("taken.sh"), "x").unwrap();
+        assert!(apply_edit(&back, "taken", "", true, &roots).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("taken.sh")).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

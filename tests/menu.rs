@@ -43,6 +43,20 @@ fn build_with(
     disabled: &[trayscripter::plugin::DisabledPlugin],
     control: bool,
 ) -> menu::MenuModel {
+    build_all(state, disabled, control, false)
+}
+
+/// The same model as a tray item with one glyph and no text builds it.
+fn build_compact(state: &PluginState) -> menu::MenuModel {
+    build_all(state, &[], false, true)
+}
+
+fn build_all(
+    state: &PluginState,
+    disabled: &[trayscripter::plugin::DisabledPlugin],
+    control: bool,
+    compact: bool,
+) -> menu::MenuModel {
     menu::model(
         0,
         std::slice::from_ref(state),
@@ -50,8 +64,24 @@ fn build_with(
         control,
         Theme::Light,
         2.0,
+        compact,
     )
     .unwrap()
+}
+
+/// A compact item shows one glyph, so the line behind it is repeated at the top
+/// of its menu — unless the item already shows all of the text.
+#[test]
+fn a_compact_item_repeats_the_header_line_it_stands_for() {
+    let titles = |model: &menu::MenuModel| model.nodes.iter().map(text).collect::<Vec<_>>();
+    let line = state("Test\n---\nA");
+    assert_eq!(titles(&build_compact(&line))[0], "Test");
+    // An item with a title shows the whole line, so nothing is repeated.
+    assert_eq!(titles(&build(&line))[0], "A");
+
+    // One character is the whole of a monogram, so it is not repeated either.
+    let single = state("T\n---\nA");
+    assert_eq!(titles(&build_compact(&single))[0], "A");
 }
 
 fn text(node: &MenuNode) -> String {
@@ -194,7 +224,8 @@ fn variables_submenu_lists_values_and_edit_action() {
     let variables = find_submenu(&model.nodes, "Variables");
     let texts = labels(&variables.children);
     assert_eq!(texts[0], "NAME = World");
-    assert_eq!(texts[1], "Edit variables file");
+    // The row opens the window's Variables tab; it no longer opens the file.
+    assert_eq!(texts[1], "Edit variables…");
 }
 
 #[test]
@@ -308,7 +339,7 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     let mut second = state("H2\n---\nB | bash=/bin/true");
     second.plugin.name = "other".into();
     let states = [first, second];
-    let model = menu::model(0, &states, &[], false, Theme::Light, 2.0).unwrap();
+    let model = menu::model(0, &states, &[], false, Theme::Light, 2.0, false).unwrap();
     let plugins = find_submenu(&model.nodes, "Plugins");
     let titles: Vec<String> = plugins.children.iter().map(text).collect();
     assert_eq!(titles, ["[p]", "[other]"]);
@@ -351,6 +382,7 @@ fn disabled_plugins_get_an_enable_entry() {
     let state = state("H\n---\nA | bash=/bin/true");
     let disabled = vec![trayscripter::plugin::DisabledPlugin {
         name: "sleepy".into(),
+        name_part: "sleepy".into(),
         path: PathBuf::from("/tmp/sleepy.1m.sh.disabled"),
     }];
     let model = build_with(&state, &disabled, false);
@@ -423,6 +455,7 @@ fn menu_signature_tracks_rendered_content_only() {
     // Disabled entries are part of every menu, so they change the signature.
     let disabled = vec![trayscripter::plugin::DisabledPlugin {
         name: "sleepy".into(),
+        name_part: "sleepy".into(),
         path: PathBuf::from("/tmp/sleepy.1m.sh.disabled"),
     }];
     let with_disabled = menu::plugin_menu_signature(0, states, &disabled, false, Theme::Light);
@@ -601,6 +634,8 @@ fn row_style_carries_the_rich_parameters() {
     assert_eq!(row.style.badge.as_deref(), Some("3"));
     assert_eq!(row.style.tooltip.as_deref(), Some("why"));
     assert_eq!(row.style.shortcut.as_deref(), Some("ctrl+k"));
+    // The page matches a keydown against this spelling, so it must be canonical.
+    assert_eq!(row.style.shortcut_chord.as_deref(), Some("ctrl+k"));
     assert_eq!(row.style.spans[0], trayscripter::model::Span::text("Row"));
     assert!(entries.iter().any(|entry| !entry.style.rich));
     let _ = entries;
@@ -619,4 +654,209 @@ fn anchor_points_are_converted_only_when_they_are_device_pixels() {
     let document = trayscripter::menu::html::anchor_attribute(anchor);
     assert!(document.contains("data-x=\"234\""), "{document}");
     assert!(document.contains("data-y=\"850\""), "{document}");
+}
+
+/// The six parameters §3 deferred. Each one is read at the model, and the two
+/// that change markup are checked in the rendered body.
+#[test]
+fn alternate_fold_and_always_visible_are_read() {
+    let state = state(
+        "H\n---\nBase | color=red\nAlt | alternate=true bash=/bin/true\n\
+         Fold | fold=true\n-- Child | bash=/bin/true\nAlways | alwaysvisible=true",
+    );
+    let model = build(&state);
+    assert!(entry(&model.nodes, "Alt").style.alternate);
+    assert!(entry(&model.nodes, "Always").style.always_visible);
+    let folded = find_submenu(&model.nodes, "Fold");
+    assert!(folded.style.fold);
+
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    assert!(html.contains("class=\"row alt\""), "{html}");
+    // Hiding the base row means `hidden` must beat `.row{display:flex}`: the
+    // author rule wins over the UA `[hidden]` rule, so the page carries one.
+    let document = trayscripter::menu::html::document(
+        &state.plugin,
+        &model.nodes,
+        trayscripter::menu::html::MenuAnchor::Click { x: 0.0, y: 0.0 },
+        Theme::Light,
+        2.0,
+        1.0,
+        false,
+        16.0,
+        false,
+        true,
+    );
+    assert!(
+        document.contains(".row[hidden]{display:none}"),
+        "{document}"
+    );
+    assert!(html.contains("class=\"row sub fold\""), "{html}");
+    assert!(html.contains("data-fold=\"fold"), "{html}");
+    // The block's id and the row's `data-fold` must be the same string: the
+    // page toggles `getElementById(row.dataset.fold)`, so a mismatch leaves
+    // every folded row inert.
+    let fold_id = html
+        .split("data-fold=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a data-fold attribute")
+        .to_string();
+    assert!(
+        html.contains(&format!("<div class=\"folded\" id=\"{fold_id}\" hidden>")),
+        "the folded block id must match data-fold={fold_id:?}: {html}"
+    );
+    // A folded group has no panel of its own: it expands in place.
+    let fold_row = html
+        .split("class=\"row sub fold\"")
+        .nth(1)
+        .expect("the folded row");
+    let row_tag = fold_row.split('>').next().unwrap_or_default();
+    assert!(!row_tag.contains("data-panel"), "{row_tag}");
+}
+
+#[test]
+fn always_visible_alone_does_not_need_the_rich_renderer() {
+    let state = state("H\n---\nRow | alwaysvisible=true");
+    let model = build(&state);
+    assert!(!model.needs_rich(), "there is nothing to style");
+    assert!(entry(&model.nodes, "Row").style.always_visible);
+}
+
+#[test]
+fn sfconfig_colours_and_scale_reach_the_symbol() {
+    let state = state(
+        "H\n---\n:gear: Styled | \
+         sfconfig=eyJjb2xvcnMiOiBbIiNmZjAwMDAiLCAiIzAwZmYwMCJdLCAic2NhbGUiOiAibGFyZ2UifQ==",
+    );
+    let model = build(&state);
+    let styled = entry(&model.nodes, "Styled");
+    assert_eq!(styled.style.symbol_palette, vec!["#ff0000", "#00ff00"]);
+    assert_eq!(styled.style.symbol_scale, Some(1.5));
+
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    assert!(
+        html.contains("linear-gradient(180deg,#ff0000 0%,#00ff00 100%)"),
+        "{html}"
+    );
+    // 1.23em is the icon box; `large` is 1.5 of it.
+    assert!(html.contains("width:1.845em"), "{html}");
+}
+
+#[test]
+fn an_unreadable_sfconfig_is_dropped() {
+    let state = state("H\n---\n:gear: Styled | sfconfig=bm90IGpzb24=");
+    let model = build(&state);
+    let styled = entry(&model.nodes, "Styled");
+    assert!(styled.style.symbol_palette.is_empty());
+    assert_eq!(styled.style.symbol_scale, None);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    assert!(!html.contains("linear-gradient"), "{html}");
+    assert!(html.contains("background-color:"), "{html}");
+}
+
+#[test]
+fn sfvalue_fills_part_of_the_symbol() {
+    let partial = state("H\n---\n:gear: Partial | sfvalue=0.4");
+    let model = build(&partial);
+    assert_eq!(
+        entry(&model.nodes, "Partial").style.symbol_variable,
+        Some(0.4)
+    );
+
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    assert!(html.contains("source-in"), "{html}");
+    assert!(html.contains("40%"), "{html}");
+    // Out of range is clamped to a fraction, rather than inverted by the page.
+    let over = state("H\n---\n:gear: Over | sfvalue=3");
+    let model = build(&over);
+    assert_eq!(entry(&model.nodes, "Over").style.symbol_variable, Some(1.0));
+}
+
+#[test]
+fn droptypes_as_a_row_parameter_is_ignored() {
+    // The metadata tag is what carries drop types; the parameter has no
+    // meaning and must not change the menu.
+    let plain = build(&state("H\n---\nRow | bash=/bin/true"));
+    let with_param = build(&state("H\n---\nRow | bash=/bin/true droptypes=public.png"));
+    let plain_html = trayscripter::menu::html::body(&plain.nodes, Theme::Light, 2.0);
+    let param_html = trayscripter::menu::html::body(&with_param.nodes, Theme::Light, 2.0);
+    assert!(!plain_html.contains("public.png"));
+    assert!(!param_html.contains("public.png"));
+    assert!(!with_param.needs_rich());
+}
+
+/// A plugin whose output carries parse diagnostics says so in its own menu,
+/// and the row leads to the diagnostics view; nothing else does.
+#[test]
+fn parse_diagnostics_get_a_row_that_opens_them() {
+    let broken = state("H\n---\nRow | length=banana bash=/bin/true");
+    let model = build(&broken);
+    match &model.nodes[0] {
+        MenuNode::Entry(entry) => assert_eq!(entry.text, "1 problem with this plugin"),
+        _ => panic!("expected the problems row first"),
+    }
+    let id = format!("{}:problems", broken.plugin.fnv8());
+    assert!(matches!(
+        model.actions.get(&id),
+        Some(ClickAction::Diagnostics { plugin: 0 })
+    ));
+
+    // A clean plugin has no such row.
+    let clean = build(&state("H\n---\nRow | bash=/bin/true"));
+    let has_row = clean.nodes.iter().any(
+        |node| matches!(node, MenuNode::Entry(entry) if entry.text.contains("with this plugin")),
+    );
+    assert!(!has_row, "no diagnostics, no row");
+}
+
+/// A `key=` row answers that chord in the rich menu too: the row carries the
+/// canonical chord, and the modifier order is the one the page builds.
+#[test]
+fn a_shortcut_row_carries_a_page_chord() {
+    let shortcut = state("H\n---\nRow | key=CMD+SHIFT+K bash=echo param1=x terminal=false");
+    let model = build(&shortcut);
+    assert_eq!(
+        entry(&model.nodes, "Row").style.shortcut_chord.as_deref(),
+        Some("shift+cmd+k")
+    );
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    assert!(html.contains("data-key=\"shift+cmd+k\""), "{html}");
+
+    // A chord the page cannot express (an unknown modifier) stays display-only.
+    let odd = state("H\n---\nRow | key=hyper+k bash=echo param1=x terminal=false");
+    assert_eq!(entry(&build(&odd).nodes, "Row").style.shortcut_chord, None);
+}
+
+/// The guide promises that `overview.1m.sh` is plain, so `menu_renderer =
+/// "auto"` draws it natively. A rich parameter added to the demo would silently
+/// break that checkpoint.
+#[cfg(unix)]
+#[test]
+fn the_overview_demo_is_plain_so_auto_stays_native() {
+    let demo =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/manual/overview.1m.sh");
+    // Through a shell: the flake's source copy does not keep the executable
+    // bit, and the demo is a `#!/bin/sh` script either way.
+    let output = std::process::Command::new("/bin/sh")
+        .arg(&demo)
+        .output()
+        .expect("the demo runs");
+    let state = state(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        !build(&state).needs_rich(),
+        "overview must stay native under auto: {demo:?}"
+    );
+}
+
+/// A malformed value the renderer would drop must not pick the renderer. The
+/// `error.1m.sh` demo's unterminated quote leaves a junk `color`, and the menu
+/// used to open rich with nothing styled while the page reported native.
+#[test]
+fn a_junk_style_value_does_not_choose_the_rich_renderer() {
+    let broken = state("H\n---\nRow | color=\"red bash=true terminal=false");
+    let model = build(&broken);
+    assert!(!model.needs_rich(), "the colour cannot be applied");
+    // A usable value still chooses rich.
+    let styled = state("H\n---\nRow | color=#ff0000 bash=true terminal=false");
+    assert!(build(&styled).needs_rich());
 }

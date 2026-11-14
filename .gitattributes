@@ -1,0 +1,4 @@
+# Plugin scripts carry a POSIX shebang; a CRLF checkout makes the kernel line
+# `#!/bin/sh\r` and no interpreter resolves it, on any platform that runs the
+# file directly. Keep the line endings the scripts were written with.
+*.sh text eol=lf

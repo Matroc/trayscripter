@@ -287,3 +287,35 @@ fn truncation_keeps_spans_and_tooltips_the_full_text() {
     assert_eq!(line.inline.len(), 1);
     assert_eq!(line.inline[0].index, 3);
 }
+
+/// Render hints are plugin output, so a malformed one is a diagnostic, not a
+/// log line raised when a menu is built.
+#[test]
+fn render_hints_are_diagnostics() {
+    let output = trayscripter::parse::parse_output(
+        "H\n---\nRow | sfconfig=!!! bash=/bin/true\nBad | sfvalue=soon bash=/bin/true",
+    );
+    let messages: Vec<&str> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.starts_with("sfconfig:")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.starts_with("sfvalue is not a number")),
+        "{messages:?}"
+    );
+
+    // A well-formed payload and a numeric sfvalue say nothing.
+    let clean = trayscripter::parse::parse_output(
+        "H\n---\nRow | sfconfig=eyJjb2xvcnMiOlsiI2ZmMDAwMCJdfQ== sfvalue=0.4",
+    );
+    assert!(clean.diagnostics.is_empty(), "{:?}", clean.diagnostics);
+}

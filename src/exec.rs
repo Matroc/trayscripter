@@ -1,0 +1,879 @@
+//! Launch templates: the environment layer and the presentation layer.
+//!
+//! A plugin or a `bash=` action runs in two composed layers. The *environment*
+//! pair (`command`, `script`, per named environment) decides where the script
+//! runs — the local shell, MSYS2, WSL2, a container, a remote host. The
+//! *presentation* pair (`presentation_command`, `presentation_script`) decides
+//! which window shows a `terminal=true` action, and wraps the environment:
+//! presentation → environment → script.
+//!
+//! Both are text the user can read and edit, so a platform quirk (Terminal.app
+//! needs its shell warmed up before it takes a command) is visible in the
+//! template instead of being a branch in this program.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+/// Age at which a launcher left behind by a crashed run is deleted.
+const LAUNCHER_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// Largest shebang line read from a script.
+const SHEBANG_CAP: usize = 4096;
+
+/// Largest script body a template may embed. A plugin's entry is read into
+/// memory only for a template that asks for it.
+const SCRIPT_BODY_CAP: usize = 1_048_576;
+
+/// How a substituted value is protected for whoever reads the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quoting {
+    /// One POSIX shell word: `'…'`.
+    Shell,
+    /// One AppleScript string literal: `"…"`.
+    AppleScript,
+    /// One `cmd.exe` argument: bare when simple, otherwise `"…"`.
+    Cmd,
+    /// Nothing: the value is one argv entry already.
+    Argv,
+}
+
+/// The language a launcher body is written in, which picks its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    /// POSIX shell, run by `sh`.
+    Shell,
+    /// AppleScript, run by `osascript`.
+    AppleScript,
+    /// A `cmd.exe` batch file.
+    Batch,
+}
+
+impl Language {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Shell => "sh",
+            Self::AppleScript => "applescript",
+            Self::Batch => "cmd",
+        }
+    }
+}
+
+/// Which layer a template belongs to. A placeholder valid in one context is an
+/// error in the other, so a presentation body cannot name `{command}` and an
+/// environment body cannot name `{run}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    Environment,
+    Presentation,
+}
+
+/// Placeholders both layers understand.
+const SHARED_NAMES: [&str; 16] = [
+    "script",
+    "script_dir",
+    "script_name",
+    "script_posix",
+    "script_dir_posix",
+    "args",
+    "cwd",
+    "cwd_posix",
+    "launcher",
+    "launcher_posix",
+    "launcher_dir",
+    "launcher_name",
+    "path",
+    "shebang",
+    "shebang_abs",
+    "shebang_raw",
+];
+
+/// Environment-only placeholders.
+const ENVIRONMENT_ONLY: [&str; 3] = ["command", "stdin", "script_body"];
+
+/// Presentation-only placeholders.
+const PRESENTATION_ONLY: [&str; 1] = ["run"];
+
+/// Names `:slash` applies to: converting a path's separators only means
+/// something for a path.
+const PATH_NAMES: [&str; 9] = [
+    "script",
+    "script_dir",
+    "script_posix",
+    "cwd",
+    "cwd_posix",
+    "launcher",
+    "launcher_dir",
+    "launcher_name",
+    "path",
+];
+
+/// The values a template is rendered with.
+pub struct Values<'a> {
+    /// The script the environment body runs.
+    pub script: &'a Path,
+    /// The directory the script runs in.
+    pub cwd: &'a Path,
+    /// The launcher file this body is being written to.
+    pub launcher: &'a Path,
+    /// The item arguments.
+    pub args: &'a [String],
+    /// The interpreter, as a word: a name, or the login shell with `-l`.
+    pub shebang: &'a str,
+    /// The interpreter resolved on `PATH` or in `dirs`, else the same name.
+    pub shebang_abs: &'a str,
+    /// The script's first line without `#!`.
+    pub shebang_raw: &'a str,
+    /// The script's own text, for an environment that has to hand the script
+    /// itself somewhere: a remote shell reached over `{stdin}`.
+    pub script_body: &'a str,
+    /// The environment's `path` directories, prepended to the child's `PATH`.
+    pub dirs: &'a [PathBuf],
+    /// The rendered environment line. Presentation only.
+    pub run: &'a str,
+}
+
+/// Every placeholder `context` accepts, for an error message.
+fn supported(context: Context) -> Vec<&'static str> {
+    let mut names = SHARED_NAMES.to_vec();
+    match context {
+        Context::Environment => names.extend(ENVIRONMENT_ONLY),
+        Context::Presentation => names.extend(PRESENTATION_ONLY),
+    }
+    names
+}
+
+/// A placeholder split into its name and modifiers, checked against `context`.
+fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), String> {
+    let mut parts = token.split(':');
+    let name = parts.next().unwrap_or_default();
+    let (mut raw, mut slash) = (false, false);
+    for modifier in parts {
+        match modifier {
+            "raw" => raw = true,
+            "slash" => slash = true,
+            other => return Err(format!("unknown modifier :{other} in {{{token}}}")),
+        }
+    }
+    let names = supported(context);
+    if !names.contains(&name) {
+        return Err(format!(
+            "unknown placeholder {{{name}}}; supported here: {}",
+            names.join(", ")
+        ));
+    }
+    if slash && !PATH_NAMES.contains(&name) {
+        return Err(format!(":slash converts a path, and {{{name}}} is not one"));
+    }
+    Ok((name, raw, slash))
+}
+
+/// Replace every placeholder in `text`, leaving `${…}` alone because that is
+/// shell text, not ours.
+fn map_placeholders(
+    text: &str,
+    mut render: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(at) = rest.find('{') else {
+            out.push_str(rest);
+            return Ok(out);
+        };
+        if at > 0 && rest.as_bytes()[at - 1] == b'$' {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(end) = after.find('}') else {
+            return Err(format!("unterminated placeholder in {text:?}"));
+        };
+        out.push_str(&render(&after[..end])?);
+        rest = &after[end + 1..];
+    }
+}
+
+/// Check a template without rendering it: unknown names, unknown modifiers and
+/// placeholders used in the wrong layer are reported by name.
+pub fn validate_in(text: &str, context: Context) -> Result<(), String> {
+    map_placeholders(text, |token| {
+        check_token(token, context)?;
+        Ok(String::new())
+    })
+    .map(|_| ())
+}
+
+/// Render `text` for `values`.
+pub fn substitute(
+    text: &str,
+    values: &Values,
+    quoting: Quoting,
+    context: Context,
+) -> Result<String, String> {
+    map_placeholders(text, |token| insert(token, values, quoting, context))
+}
+
+fn insert(
+    token: &str,
+    values: &Values,
+    quoting: Quoting,
+    context: Context,
+) -> Result<String, String> {
+    let (name, raw, slash) = check_token(token, context)?;
+    // A shebang is a code fragment: a name from the script's own first line,
+    // checked to be a plain word, so it needs no quoting layer.
+    if name == "shebang" {
+        return Ok(values.shebang.to_string());
+    }
+    if name == "shebang_raw" {
+        return Ok(values.shebang_raw.to_string());
+    }
+    // Script text, not a value: it is inserted as written and never quoted.
+    if name == "script_body" {
+        return Ok(values.script_body.to_string());
+    }
+    if name == "args" {
+        if raw {
+            return Ok(values.args.join(" "));
+        }
+        let words: Vec<String> = values.args.iter().map(|arg| quote(arg, quoting)).collect();
+        return Ok(words.join(" "));
+    }
+    if name == "stdin" {
+        return Err(
+            "{stdin} removes an argument from the environment command; a script body cannot use it"
+                .to_string(),
+        );
+    }
+    // `command` and `run` are command lines already, so a shell quotes them as
+    // one word while AppleScript, a batch file and an argv entry take them as
+    // written.
+    let text = match name {
+        "command" => command_line(values),
+        "run" => values.run.to_string(),
+        other => plain_value(other, values, slash),
+    };
+    if raw {
+        return Ok(text);
+    }
+    Ok(match name {
+        "command" | "run" => quote_line(&text, quoting),
+        _ => quote(&text, quoting),
+    })
+}
+
+fn plain_value(name: &str, values: &Values, slash: bool) -> String {
+    let path = |value: &Path| separator_fix(value, slash);
+    let parent = |value: &Path| separator_fix(value.parent().unwrap_or(value), slash);
+    let name_of = |value: &Path| {
+        value
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    match name {
+        "script" => path(values.script),
+        "script_dir" => parent(values.script),
+        "script_name" => name_of(values.script),
+        "script_posix" => posix_path(values.script),
+        "script_dir_posix" => posix_path(values.script.parent().unwrap_or(values.script)),
+        "cwd" => path(values.cwd),
+        "cwd_posix" => posix_path(values.cwd),
+        "launcher" => path(values.launcher),
+        "launcher_posix" => posix_path(values.launcher),
+        "launcher_dir" => parent(values.launcher),
+        "launcher_name" => name_of(values.launcher),
+        "path" => values
+            .dirs
+            .iter()
+            .map(|dir| separator_fix(dir, slash))
+            .collect::<Vec<_>>()
+            .join(":"),
+        _ => values.shebang_abs.to_string(),
+    }
+}
+
+/// A path with `\` written as `/` when asked, so a tool that rejects Windows
+/// separators (Docker's volume arguments) still gets a usable path.
+fn separator_fix(value: &Path, slash: bool) -> String {
+    let text = value.to_string_lossy();
+    if slash {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// The same path as a WSL2 distro sees it: `C:\a\b` is `/mnt/c/a/b`.
+pub fn posix_path(value: &Path) -> String {
+    let text = value.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        return format!("/mnt/{drive}/{}", text[3..].replace('\\', "/"));
+    }
+    text.replace('\\', "/")
+}
+
+/// The script's first line without `#!`, when it is a shebang.
+pub fn shebang_of(script: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buffer = [0u8; SHEBANG_CAP];
+    let mut file = std::fs::File::open(script).ok()?;
+    let read = file.read(&mut buffer).ok()?;
+    let text = String::from_utf8_lossy(&buffer[..read]);
+    let line = text.lines().next()?.trim_start();
+    line.strip_prefix("#!").map(|rest| rest.trim().to_string())
+}
+
+/// A script's own text, up to [`SCRIPT_BODY_CAP`] bytes.
+///
+/// Used only by a body that embeds the script (`{script_body}`), which is how a
+/// remote shell receives a script it cannot read from this filesystem.
+fn read_script(script: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(script)
+        .map_err(|e| format!("cannot read {}: {e}", script.display()))?;
+    let mut bytes = Vec::new();
+    file.take(SCRIPT_BODY_CAP as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", script.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The interpreter a shebang names, as a plain word.
+///
+/// `#!/usr/bin/env python3` and `#!/bin/sh -e` both reduce to a name; a line
+/// that names something other than a plain word is refused, because the name is
+/// written into a shell command unquoted.
+pub fn interpreter_of(shebang: &str) -> Option<String> {
+    let mut words = shebang.split_whitespace();
+    let first = words.next()?;
+    let program = if Path::new(first).file_name()? == "env" {
+        words
+            .find(|word| !word.starts_with('-') && !word.contains('='))?
+            .to_string()
+    } else {
+        first.to_string()
+    };
+    let name = Path::new(&program)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    is_interpreter_name(&name).then_some(name)
+}
+
+fn is_interpreter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+
+/// The login shell a plugin that asks to run in bash gets, as a word.
+///
+/// It keeps `-l` for the shells that open their profile that way: a tray
+/// started by the desktop has a minimal `PATH`, and the profile is where the
+/// user's own `PATH` comes from.
+pub fn login_shell() -> String {
+    #[cfg(windows)]
+    {
+        "bash -l".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        let name = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.is_empty())
+            .and_then(|shell| {
+                Path::new(&shell)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .filter(|name| is_interpreter_name(name))
+            .unwrap_or_else(|| "sh".to_string());
+        if matches!(
+            name.as_str(),
+            "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh"
+        ) {
+            format!("{name} -l")
+        } else {
+            name
+        }
+    }
+}
+
+/// `{shebang} {script} {args}`, the command the default environment body runs.
+pub fn command_line(values: &Values) -> String {
+    let mut words = vec![
+        values.shebang.to_string(),
+        crate::runner::shell_quote(&values.script.to_string_lossy()),
+    ];
+    words.extend(
+        values
+            .args
+            .iter()
+            .map(|arg| crate::runner::shell_quote(arg)),
+    );
+    words.join(" ")
+}
+
+fn quote(value: &str, quoting: Quoting) -> String {
+    match quoting {
+        Quoting::Shell => crate::runner::shell_quote(value),
+        Quoting::AppleScript => applescript_literal(value),
+        Quoting::Cmd => cmd_quote(value),
+        Quoting::Argv => value.to_string(),
+    }
+}
+
+fn quote_line(text: &str, quoting: Quoting) -> String {
+    match quoting {
+        Quoting::Shell => crate::runner::shell_quote(text),
+        Quoting::AppleScript => applescript_literal(text),
+        Quoting::Cmd | Quoting::Argv => text.to_string(),
+    }
+}
+
+fn applescript_literal(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// One `cmd.exe` argument. Only the characters that mean nothing special to
+/// `cmd` are left bare.
+fn cmd_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/:\\+=".contains(c))
+    {
+        return value.to_string();
+    }
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+/// The candidates of a `;`-separated command list, trimmed and non-empty.
+pub fn split_command(list: &str) -> Vec<&str> {
+    list.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// One command template as argv, honouring single and double quotes. There is
+/// no escape processing: a Windows path keeps its backslashes.
+pub fn parse_argv(template: &str) -> Result<Vec<String>, String> {
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut quoted_word = false;
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                quoted_word = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == c {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                if !closed {
+                    return Err(format!("unbalanced {c} in {template:?}"));
+                }
+            }
+            c if c.is_whitespace() => {
+                if quoted_word || !current.is_empty() {
+                    argv.push(std::mem::take(&mut current));
+                    quoted_word = false;
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if quoted_word || !current.is_empty() {
+        argv.push(current);
+    }
+    Ok(argv)
+}
+
+/// Resolve a program the way the platform's loader would: an absolute or
+/// separator-bearing name is a path, a bare name is looked for in `dirs`
+/// (with `PATHEXT` on Windows) and then on `PATH`.
+pub fn find_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.is_absolute() || name.contains('/') || name.contains('\\') {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        for extension in program_extensions() {
+            let candidate = dir.join(format!("{name}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    on_path(name)
+}
+
+fn program_extensions() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::platform::find_executable(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+}
+
+/// Prepend `dirs` to a child's `PATH`: the Unix tools a script assumes, without
+/// those directories in the tray's own environment.
+pub fn with_environment_path(command: &mut Command, dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let mut parts: Vec<PathBuf> = dirs.to_vec();
+    if let Some(existing) = std::env::var_os("PATH") {
+        parts.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(parts) {
+        command.env("PATH", joined);
+    }
+}
+
+/// Directory launchers are written to, under `base` when the caller names one
+/// (tests do, so a sandbox never needs the user's cache directory).
+pub fn launcher_dir(base: Option<&Path>) -> PathBuf {
+    base.map(Path::to_path_buf)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("trayscripter")
+        .join("run")
+}
+
+static LAUNCHER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A path for a new launcher. One per spawn: `{args}` varies per activation, so
+/// a launcher cannot be reused.
+pub fn launcher_path(dir: &Path, language: Language) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let counter = LAUNCHER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        "run-{}-{stamp}-{counter}.{}",
+        std::process::id(),
+        language.extension()
+    ))
+}
+
+/// Write a launcher body, making it executable on Unix.
+pub fn write_launcher(path: &Path, body: &str) -> Result<(), String> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    crate::fsutil::create_private_dir(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    prune_launchers(parent);
+    crate::fsutil::write_private(path, body.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot make {} executable: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Delete launchers a crashed run left behind. A per-file error is logged and
+/// does not stop the write.
+fn prune_launchers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let stale = now
+            .duration_since(modified)
+            .map(|age| age > LAUNCHER_MAX_AGE)
+            .unwrap_or(false);
+        if !stale {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(entry.path()) {
+            log::debug!(
+                "cannot remove stale launcher {}: {e}",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+/// The environment layer for one launch.
+pub struct Environment<'a> {
+    /// The body, a template: the environment's `script`.
+    pub template: &'a str,
+    /// `;`-separated argv templates, tried in order: the environment's
+    /// `command`.
+    pub command: &'a str,
+    /// The script the body runs.
+    pub script: &'a Path,
+    /// Its working directory.
+    pub cwd: &'a Path,
+    /// Its arguments.
+    pub args: &'a [String],
+    /// Directories prepended to its `PATH`.
+    pub dirs: &'a [PathBuf],
+    /// Run the login shell instead of the script's interpreter.
+    pub login: bool,
+}
+
+/// A child command, and the body to give it on stdin when the environment asked
+/// for it there (`{stdin}`).
+pub struct Prepared {
+    pub command: Command,
+    pub stdin_body: Option<String>,
+}
+
+/// What a launcher body is rendered from, with everything owned that the
+/// template may name.
+#[derive(Clone)]
+struct Rendered<'a> {
+    script: &'a Path,
+    cwd: &'a Path,
+    args: &'a [String],
+    dirs: &'a [PathBuf],
+    launcher: PathBuf,
+    shebang: String,
+    shebang_abs: String,
+    shebang_raw: String,
+    script_body: String,
+    run: String,
+}
+
+impl Rendered<'_> {
+    fn values(&self) -> Values<'_> {
+        Values {
+            script: self.script,
+            cwd: self.cwd,
+            launcher: &self.launcher,
+            args: self.args,
+            shebang: &self.shebang,
+            shebang_abs: &self.shebang_abs,
+            shebang_raw: &self.shebang_raw,
+            script_body: &self.script_body,
+            dirs: self.dirs,
+            run: &self.run,
+        }
+    }
+}
+
+impl Environment<'_> {
+    fn rendered(&self, dir: &Path, language: Language) -> Result<Rendered<'_>, String> {
+        // A script removed between discovery and this run is a clear failure,
+        // not a shell's "cannot open" three layers down.
+        if !self.script.is_file() {
+            return Err(format!(
+                "cannot start plugin: {} is not there",
+                self.script.display()
+            ));
+        }
+        let raw = shebang_of(self.script).unwrap_or_default();
+        let shebang = if self.login {
+            login_shell()
+        } else {
+            interpreter_of(&raw).unwrap_or_else(|| "sh".to_string())
+        };
+        let absolute = find_program(
+            shebang.split_whitespace().next().unwrap_or(&shebang),
+            self.dirs,
+        )
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| shebang.clone());
+        // The entry is read only for a body that embeds it: the usual body
+        // names a path, and a plugin script is not worth holding in memory
+        // twice on every refresh.
+        let script_body = if self.template.contains("{script_body") {
+            read_script(self.script)?
+        } else {
+            String::new()
+        };
+        Ok(Rendered {
+            script: self.script,
+            cwd: self.cwd,
+            args: self.args,
+            dirs: self.dirs,
+            launcher: launcher_path(dir, language),
+            shebang,
+            shebang_abs: absolute,
+            shebang_raw: raw,
+            script_body,
+            run: String::new(),
+        })
+    }
+
+    /// Render the body around `script` and write it as a launcher.
+    fn prepare_launcher(&self, dir: &Path) -> Result<(Rendered<'_>, String), String> {
+        let rendered = self.rendered(dir, Language::Shell)?;
+        let body = substitute(
+            self.template,
+            &rendered.values(),
+            Quoting::Shell,
+            Context::Environment,
+        )?;
+        write_launcher(&rendered.launcher, &body)?;
+        Ok((rendered, body))
+    }
+
+    /// The headless command: the first candidate of the environment command
+    /// that resolves, or the launcher itself when the command is empty.
+    pub fn prepare(&self, dir: &Path) -> Result<Prepared, String> {
+        let (rendered, body) = self.prepare_launcher(dir)?;
+        let values = rendered.values();
+        let candidates = split_command(self.command);
+        if candidates.is_empty() {
+            let mut command = Command::new(&rendered.launcher);
+            with_environment_path(&mut command, self.dirs);
+            return Ok(Prepared {
+                command,
+                stdin_body: None,
+            });
+        }
+        for candidate in candidates {
+            let tokens = match parse_argv(candidate) {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    log::debug!("environment command {candidate:?}: {e}; skipped");
+                    continue;
+                }
+            };
+            let mut argv: Vec<String> = Vec::new();
+            let mut wants_body = false;
+            for token in tokens {
+                if token == "{stdin}" {
+                    wants_body = true;
+                } else if token == "{args}" {
+                    argv.extend(self.args.iter().cloned());
+                } else {
+                    argv.push(substitute(
+                        &token,
+                        &values,
+                        Quoting::Argv,
+                        Context::Environment,
+                    )?);
+                }
+            }
+            let Some(program) = argv.first() else {
+                continue;
+            };
+            let Some(path) = find_program(program, self.dirs) else {
+                log::debug!("environment command {candidate:?}: {program} is not here; skipped");
+                continue;
+            };
+            let mut command = Command::new(&path);
+            command.args(&argv[1..]);
+            with_environment_path(&mut command, self.dirs);
+            crate::platform::hide_console(&mut command);
+            log::debug!(
+                "environment: {} via {}",
+                rendered.launcher.display(),
+                path.display()
+            );
+            return Ok(Prepared {
+                command,
+                stdin_body: wants_body.then_some(body),
+            });
+        }
+        Err(format!(
+            "no environment command from {:?} could be started; set the environment's command or path",
+            self.command
+        ))
+    }
+
+    /// Write both launchers — environment inside presentation — and return the
+    /// line the host runs to open the window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn presentation(
+        &self,
+        dir: &Path,
+        command: &str,
+        body: &str,
+        body_language: Language,
+        quoting: Quoting,
+        run_quoting: Quoting,
+    ) -> Result<String, String> {
+        let (rendered, _) = self.prepare_launcher(dir)?;
+        let run = environment_line(self.command, &rendered.values(), run_quoting)?;
+        let mut outer = rendered;
+        outer.run = run;
+        outer.launcher = launcher_path(dir, body_language);
+        let text = substitute(body, &outer.values(), quoting, Context::Presentation)?;
+        write_launcher(&outer.launcher, &text)?;
+        substitute(command, &outer.values(), quoting, Context::Presentation)
+    }
+}
+
+/// The environment command as one line, for a window to type: the candidates
+/// joined with `||` so the shell inside the window does the fallback, and one
+/// AppleScript literal when the caller is an AppleScript body.
+pub fn environment_line(
+    command: &str,
+    values: &Values,
+    quoting: Quoting,
+) -> Result<String, String> {
+    let candidates = split_command(command);
+    let line = if candidates.is_empty() {
+        quote(&values.launcher.to_string_lossy(), Quoting::Shell)
+    } else {
+        let mut parts = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            parts.push(substitute(
+                candidate,
+                values,
+                Quoting::Shell,
+                Context::Environment,
+            )?);
+        }
+        parts.join(" || ")
+    };
+    Ok(match quoting {
+        Quoting::AppleScript => applescript_literal(&line),
+        Quoting::Shell | Quoting::Cmd | Quoting::Argv => line,
+    })
+}

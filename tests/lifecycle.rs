@@ -213,14 +213,16 @@ fn legacy_state_entries_are_migrated_and_the_file_removed() {
     let file = managed.join("old.1m.sh");
     common::write(&file, "#!/bin/sh\n");
     let state = managed.join("state.json");
-    common::write_raw(
-        &state,
-        &format!(
-            "{{\"disabled\":[\"{}\",\"{}\"]}}",
-            file.display(),
-            managed.join("missing.1m.sh").display()
-        ),
-    );
+    // Built as JSON rather than pasted: a Windows path is full of backslashes,
+    // and `"C:\Temp\x.sh"` is not a JSON string.
+    let body = serde_json::json!({
+        "disabled": [
+            file.display().to_string(),
+            managed.join("missing.1m.sh").display().to_string(),
+        ],
+    })
+    .to_string();
+    common::write_raw(&state, &body);
 
     let config = config(&[&managed]);
     plugin::migrate_legacy_disabled_at(&config, &state);
@@ -359,7 +361,9 @@ fn the_legacy_migration_runs_once() {
     let victim = managed.join("victim.1m.sh");
     common::write(&victim, "#!/bin/sh\n");
     let state = managed.join("state.json");
-    let contents = format!("{{\"disabled\":[\"{}\"]}}", victim.display());
+    // Built as JSON rather than pasted: a Windows path is full of backslashes,
+    // and `"C:\Temp\x.sh"` is not a JSON string.
+    let contents = serde_json::json!({"disabled": [victim.display().to_string()]}).to_string();
     common::write_raw(&state, &contents);
     let config = config(&[&managed]);
 

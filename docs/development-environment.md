@@ -129,6 +129,41 @@ both interfaces and checks the backdrop grab, the refusal being reported, and
 an activation reaching the application. The live portal is checked by hand on a
 desktop.
 
+## URL scheme harness
+
+A scheme command is a control request, so the running tray needs nothing but a display for the parts it draws. Build first (`cargo build`), start a tray against a scratch data root, and drive the scheme through the binary rather than through the bus, because that is the path a browser takes:
+
+```sh
+mkdir -p /tmp/m5/{plugins,data,config,cache}
+printf '#!/bin/sh\necho Hi\n---\necho Body\n' > /tmp/m5/plugins/demo.1m.sh
+chmod +x /tmp/m5/plugins/demo.1m.sh
+DISPLAY=:99 XDG_DATA_HOME=/tmp/m5/data XDG_CONFIG_HOME=/tmp/m5/config XDG_CACHE_HOME=/tmp/m5/cache \
+  ./target/debug/trayscripter --config /tmp/m5/config/trayscripter.toml --plugin-dir /tmp/m5/plugins \
+  > /tmp/m5/app.log 2>&1 &
+sleep 3
+XDG_DATA_HOME=/tmp/m5/data ./target/debug/trayscripter --url 'trayscripter://refreshallplugins'; echo "exit $?"
+XDG_DATA_HOME=/tmp/m5/data ./target/debug/trayscripter --url 'trayscripter://setephemeralplugin?name=demo2&content=echo%20Hi%20there&exitafter=3'
+ls -l /tmp/m5/data/trayscripter/ephemeral/     # demo2.sh, mode 700, gone after 4 s
+XDG_DATA_HOME=/tmp/m5/data ./target/debug/trayscripter --url 'trayscripter://bogus'; echo "exit $?"   # 1, unknown url command
+```
+
+The downloads are the deferred half: the command answers as soon as the tray accepts it, and the outcome is one line in the tray log. A loopback server keeps the check off the network:
+
+```sh
+python3 -m http.server 8099 --bind 127.0.0.1 --directory /tmp/m5/serve &
+XDG_DATA_HOME=/tmp/m5/data ./target/debug/trayscripter --url 'trayscripter://addplugin?src=http://127.0.0.1:8099/hi.1m.sh'
+grep 'added plugin' /tmp/m5/app.log
+```
+
+Registration is checked with a scratch `XDG_DATA_HOME`, so the machine's own handler list is untouched:
+
+```sh
+XDG_DATA_HOME=/tmp/m5/reg ./target/debug/trayscripter --register-scheme
+cat /tmp/m5/reg/applications/trayscripter-url.desktop     # Exec=<exe> --url %u
+```
+
+A row whose `href` names the scheme needs none of that: it is planned as an in-process action (`cargo test --test actions`) and runs through the same `run_scheme_command` the control request reaches.
+
 ## Webview verification harness
 
 The embedded window and the rich menu popup are checked on three sessions, because they behave differently: a Wayland session draws a rich menu in a menu process (its own window on the compositor) and can still open document windows, an X11 session draws the popup itself, and an X11 toolkit *inside* a Wayland session (`GDK_BACKEND=x11` with `WAYLAND_DISPLAY` set, which is what every XWayland client has) is the one that mixes both: the window needs the X11 damage workaround while no grab of the screen is possible. That third combination is set by exporting both variables over an Xvfb display and checking the tray log line `in-process menu page: …`: the backdrop must be `Transparent` and `damage` must be `true` for `auto` and `screenshot`.
@@ -184,3 +219,215 @@ mkdir -p /tmp/ver/plugins
 printf '#!/bin/sh\nprintf "# H\n---\nOne\nGroup\n-- Child A | bash=/bin/touch param1=/tmp/ver/child terminal=false\n-- Deep\n---- Deepest\n"\n' > /tmp/ver/plugins/c.1m.sh
 chmod +x /tmp/ver/plugins/c.1m.sh
 ```
+
+### Windows: builds without a working crates.io connection
+
+cargo and rustup share one transport (libcurl with Schannel on Windows), so a
+network that resets TLS handshakes fails both. The failure mode is `os error
+10054` / `SSL connect error (Recv failure: Connection was reset)` on some
+attempts and success on others. Before changing anything, find the layer:
+
+`curl` in PowerShell is an alias for `Invoke-WebRequest` and accepts none of
+curl's options; every command below names `curl.exe` explicitly.
+
+```powershell
+# path MTU: a fragment error means the 1500-byte default is too large here
+ping.exe -f -l 1472 crates.io
+netsh interface ipv4 show subinterfaces
+
+# transport: repeat and count failures; %{http_code} tells a handshake reset
+# (000) from a response
+1..10 | % { curl.exe -4 -s -o NUL -w "%{http_code}`n" https://index.crates.io/config.json }
+curl.exe -V
+
+# TLS generation and HTTP version, one at a time
+curl.exe -s -o NUL -w "%{http_code}`n" --tls-max 1.2 https://index.crates.io/config.json
+curl.exe -s -o NUL -w "%{http_code}`n" --tlsv1.3    https://index.crates.io/config.json
+curl.exe -s -o NUL -w "%{http_code}`n" --http1.1    https://index.crates.io/config.json
+
+# adapter offloads (Killer and some Realtek drivers reset long-lived TLS)
+Get-NetAdapterAdvancedProperty | ? DisplayName -match 'Offload|RSC|LSO'
+```
+
+A client that works where `curl.exe` fails narrows the layer. `Invoke-WebRequest`
+speaks Schannel at TLS 1.2; when it succeeds while `curl.exe` fails, the
+`--tls-max 1.2` / `--tlsv1.3` pair says whether the handshake generation is the
+difference — if only TLS 1.3 fails, turn it off for Schannel (administrator, then
+reboot) and curl, rustup and cargo use 1.2 again:
+
+```powershell
+$key = "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.3\Client"
+New-Item -Path $key -Force | Out-Null
+New-ItemProperty -Path $key -Name Enabled -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $key -Name DisabledByDefault -Value 1 -PropertyType DWord -Force | Out-Null
+```
+
+- Handshakes fail while a small request over IPv4 succeeds → path MTU or a
+  middlebox (TLS inspection, traffic shaper): lower the adapter MTU
+  (`netsh interface ipv4 set subinterface "Wi-Fi" mtu=1400 store=persistent`),
+  disable the vendor's network service, or try a different network.
+- **Fresh handshakes fail but one process's repeats succeed.** A loop that runs
+  `curl.exe` once per iteration pays a handshake every time; a client that keeps
+  its connection does not. Confirm before drawing conclusions:
+  ```powershell
+  # one process, one handshake, ten requests
+  curl.exe -s -o NUL -w "%{http_code}`n" https://index.crates.io/config.json `
+      https://index.crates.io/config.json https://index.crates.io/config.json
+  # a different Fastly site, ten fresh handshakes
+  1..10 | % { curl.exe -s -o NUL -w "%{http_code}`n" https://www.fastly.com }
+  ```
+  Ten `200`s in the first and failures in the second point at the network path
+  for that CDN; failures in both point at this machine.
+- **One host fails from curl while another is perfect, and the reset lands
+  before any server byte.** Then the edge serving that name resets particular
+  ClientHellos, and the test is per edge address, not per client:
+  ```powershell
+  # which address of the four behaves
+  "151.101.2.137","151.101.66.137","151.101.130.137","151.101.194.137" | % {
+    $ip = $_
+    1..10 | % { curl.exe --resolve "index.crates.io:443:$ip" -s -o NUL -w "$ip %{http_code}`n" https://index.crates.io/config.json }
+  }
+  # and whether ALPN is the trigger
+  1..10 | % { curl.exe --no-alpn -s -o NUL -w "%{http_code}`n" https://index.crates.io/config.json }
+  ```
+  An address that answers ten times out of ten is the workaround: pin it in
+  `C:\Windows\System32\drivers\etc\hosts`. cargo and rustup resolve the same
+  names, so a pinned edge fixes both without touching either tool.
+- **The browser opens the same URL every time while curl and rustup fail.** The
+  URL is not what differs — the transport is. `Invoke-WebRequest` working tells
+  you it is not "every non-browser client": it speaks Schannel at TLS 1.2 with
+  HTTP/1.1, so the pair of `--tls-max 1.2` / `--tlsv1.3` runs above isolates
+  whether a TLS generation is reset on the path. A reset during the handshake,
+  with no HTTP response, is a middlebox, not a challenge from the server.
+- Handshakes succeed and only cargo fails → turn off HTTP/2 and raise the
+  retries in `%USERPROFILE%\.cargo\config.toml`:
+  ```toml
+  [http]
+  multiplexing = false
+  check-revoke = false
+  timeout = 600
+  low-speed-limit = 1
+
+  [net]
+  retry = 10
+  ```
+- **Every client fails on fresh handshakes to one CDN while another CDN is
+  perfect** → the path to that CDN is broken, and no cargo or rustup setting
+  reaches it: a loop of separate processes (one handshake each) fails from
+  `curl.exe`, from `Invoke-WebRequest` and from the browser's first connection,
+  while another host answers ten times out of ten. Stop measuring and build
+  elsewhere: a CI job for the Windows target, or the vendor directory below.
+- Nothing helps → build from a vendor directory: run `cargo vendor` where the
+  network works, copy `vendor/` beside the checkout, and point cargo at it:
+  ```toml
+  [source.crates-io]
+  replace-with = "vendored-sources"
+
+  [source.vendored-sources]
+  directory = "vendor"
+  ```
+  No download happens at build time. Building inside WSL2 is the other reliable
+  route, since it uses the Linux network stack on the same machine.
+
+### Windows: the shell that runs plugin scripts
+
+Plugins are `#!/bin/sh` scripts. Windows has no such shell, so the environment
+template names one: `command` is a `;`-separated list of argv templates, tried
+in order, and the default tries Git for Windows' bash, then MSYS2's, then any
+`bash` on `PATH`. Neither installer puts its `usr/bin` on `PATH`, and that is
+deliberate — adding `C:\msys64\usr\bin` or `C:\Program Files\Git\usr\bin`
+globally shadows Windows' own `find.exe`, `sort.exe` and friends and breaks
+native builds. The environment's `path` names it for the scripts only.
+
+`Settings → Environments` has the presets for this, which is the shortest
+route:
+
+| Preset | Fills |
+|---|---|
+| `MSYS2 — bash and Unix tools from C:/msys64` | `C:/msys64/usr/bin/bash.exe {launcher}` and `C:/msys64/usr/bin` |
+| `Git for Windows — bash and Unix tools from Git` | the same pair for `C:\Program Files\Git` |
+| `Cygwin — bash and Unix tools from C:/cygwin64` | the same pair for Cygwin |
+| `WSL2 — scripts run in the default distro` | `wsl -- sh {launcher_posix}`, no `path` |
+
+By hand, the same thing:
+
+```toml
+# The shell whose tools the plugins expect; the directory is not a PATH entry
+# of the tray itself.
+[[environments]]
+name = "Default"
+command = "C:/msys64/usr/bin/bash.exe {launcher}"
+path = "C:/msys64/usr/bin"        # or C:/Program Files/Git/usr/bin
+```
+
+The environment's `path` is `;`-separated on Windows and is prepended to each
+script process's `PATH`, so the Unix tools a script assumes are found without
+those directories shadowing `find.exe`/`sort.exe` for everything else. The
+interpreter a shebang names (`sh`, `python3`, `bash`) is resolved through those
+directories first, then `PATH`.
+
+`bash.exe` from MSYS2 is `C:\msys64\usr\bin\bash.exe` (winget's package installs
+there too); `msys2_shell.cmd` in `C:\msys64` opens a terminal but is not a shell
+for the tray. Check with `Test-Path C:\msys64\usr\bin\bash.exe`.
+
+The environment body is a POSIX shell script, so it names the script in the form
+its shell reads: MSYS2 and Cygwin bash take `C:/a/b.sh` and `C:\a\b.sh` alike,
+and `{script_posix}` is there for a distro, which needs `/mnt/c/a/b.sh`. A
+`.gitattributes` keeps `*.sh` at LF, because a CRLF shebang resolves to no
+interpreter at all.
+
+### Windows: no C toolchain beyond MSVC
+
+`cargo build` on Windows needs Visual Studio's build tools and nothing else: the
+`ureq` download client uses the system's Schannel through the `native-tls`
+feature there, so `ring` — which needs clang to assemble its ARM64 code — is not
+in a Windows build. If a Windows build asks for `clang` anyway, the checkout
+predates that split; update `Cargo.toml` and `Cargo.lock` together.
+
+### Windows: `os error 50` while building on a mapped drive
+
+`failed to remove temporary directory: The request is not supported. (os error
+50)` from rustc means the build directory is not on a native filesystem — a
+virtual-machine shared folder, a mapped `Z:` from the host, SMB or a synced
+folder. rustc archives each crate through a temporary directory it then
+removes, and those filesystems do not implement the operation; linking there
+fails as well.
+
+Keep the sources wherever they are edited and move the output to the local disk:
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\trayscripter-target"
+cargo build --release
+```
+
+Leave `TEMP`/`TMP` alone: the default is already on the system disk. Pointing
+them at a directory that does not exist makes `link.exe` fail with
+`LNK1104: cannot open file '…\tmp\lnk{…}.tmp'` — it writes its scratch file
+there. If you do move them, create the directory first
+(`New-Item -ItemType Directory -Force C:\trayscripter-target\tmp`).
+
+`cargo vendor` writes into the tree, so a vendor directory for a Windows build
+belongs on `C:` too; copying the checkout to `C:\src\trayscripter` and building
+there is the simplest arrangement.
+
+### macOS: the app must be known to LaunchServices
+
+Notifications and the URL scheme are keyed to the app's bundle, and macOS only
+knows a bundle that LaunchServices has registered. A binary executed from
+`Contents/MacOS` directly, or a copy under a Nix store path that nothing has
+registered, is invisible to both: the permission request goes unanswered (no
+prompt, no entry in System Settings → Notifications) and a `trayscripter://`
+link finds no running tray. The tray registers its own bundle at startup, and
+`--register-scheme` registers it on demand; the state is visible with:
+
+```sh
+open result/Applications/Trayscripter.app   # a path; `open -a` wants an app name
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -c Trayscripter
+```
+
+A non-zero count means the bundle is registered. The bundle must also carry a
+signature — `codesign -dv <path to Trayscripter.app>` prints `Signature=adhoc`
+for this project's bundles, and `UNUserNotificationCenter` refuses an unsigned
+one with `UNErrorDomain Code=1`. The tray's log then says `trayscripter:
+notifications allowed` or records the authorization status, which is what
+distinguishes a denied permission from a bundle the system does not accept.

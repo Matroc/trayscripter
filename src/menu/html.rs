@@ -95,22 +95,27 @@ pub fn document(
     opaque: bool,
     font_px: f32,
     damage: bool,
+    // Whether the panels cast a shadow: macOS's transparent windows render a
+    // hairline at the edge of a faint one, so the caller can leave it out.
+    shadow: bool,
 ) -> String {
     let mut html = String::new();
     let mut counter = 0usize;
     render_nodes(nodes, theme, scale, &mut counter, &mut html);
     format!(
         "<html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head>\
-         <body class=\"{}\" style=\"{}\"><div class=\"panel root\" id=\"menu\"{}>{}</div>\
+         <body class=\"{}\" style=\"{}\"><div class=\"shade\" id=\"menu-shade\">\
+         <div class=\"surface\"></div></div>\
+         <div class=\"panel root\" id=\"menu\"{}>{}</div>\
          <script>{}</script></body></html>",
         escape(&plugin.name),
         if opaque {
-            css(font_px).replace(
+            css(font_px, shadow).replace(
                 "html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;",
                 "html,body{margin:0;padding:0;width:100%;height:100%;background:var(--bg);",
             )
         } else {
-            css(font_px)
+            css(font_px, shadow)
         },
         if theme.is_dark() {
             "trayscripter-dark"
@@ -165,14 +170,31 @@ fn render_nodes(
             MenuNode::Entry(entry) => entry_html(entry, &entry.style, theme, scale, html),
             MenuNode::Submenu(submenu) => {
                 let id = format!("panel{}", *counter);
+                let fold = format!("fold{}", *counter);
                 *counter += 1;
+                if !submenu.style.fold {
+                    // Before the row, so the panel's previous sibling stays the
+                    // row that owns it, and still painted behind it.
+                    html.push_str(&format!(
+                        "<div class=\"shade\" id=\"{id}-shade\" hidden>\
+                         <div class=\"surface\"></div></div>"
+                    ));
+                }
                 html.push_str("<div class=\"row sub");
                 if !submenu.enabled {
                     html.push_str(" disabled");
                 }
-                html.push_str("\" data-panel=\"");
-                html.push_str(&id);
+                if submenu.style.fold {
+                    html.push_str(" fold");
+                }
                 html.push('"');
+                if submenu.style.fold {
+                    // A folded group expands inside the root panel, so it owns
+                    // no panel of its own.
+                    html.push_str(&format!(" data-fold=\"{fold}\""));
+                } else {
+                    html.push_str(&format!(" data-panel=\"{id}\""));
+                }
                 if let Some(tooltip) = &submenu.style.tooltip {
                     html.push_str(&format!(" title=\"{}\"", escape(tooltip)));
                 }
@@ -192,9 +214,12 @@ fn render_nodes(
                 // The panel is the row's next sibling, so a whole chain is one
                 // subtree and `previousElementSibling` finds the row that owns
                 // a panel.
-                html.push_str("<div class=\"panel\" id=\"");
-                html.push_str(&id);
-                html.push_str("\" hidden>");
+                let (class, target) = if submenu.style.fold {
+                    ("folded", fold.as_str())
+                } else {
+                    ("panel", id.as_str())
+                };
+                html.push_str(&format!("<div class=\"{class}\" id=\"{target}\" hidden>"));
                 render_nodes(&submenu.children, theme, scale, counter, html);
                 html.push_str("</div>");
             }
@@ -207,10 +232,16 @@ fn entry_html(entry: &MenuEntry, style: &EntryStyle, theme: Theme, scale: f32, h
     if !entry.enabled {
         html.push_str(" disabled");
     }
+    if style.alternate {
+        html.push_str(" alt");
+    }
     html.push('"');
     if let Some(id) = &entry.id {
         if entry.enabled {
             html.push_str(&format!(" data-id=\"{}\"", escape(id)));
+            if let Some(chord) = &style.shortcut_chord {
+                html.push_str(&format!(" data-key=\"{}\"", escape(chord)));
+            }
         }
     }
     if let Some(tooltip) = &style.tooltip {
@@ -252,7 +283,7 @@ fn push_row_icon(
             .as_deref()
             .and_then(|value| theme_value(value, theme))
             .unwrap_or_else(|| "var(--fg)".to_string());
-        push_symbol(name, *filled, &colour, scale, html);
+        push_symbol(name, *filled, style, &colour, scale, html);
         return;
     }
     if let Some(image) = &entry.icon {
@@ -331,25 +362,80 @@ fn spans(spans: &[Span], style: &EntryStyle, theme: Theme, scale: f32, html: &mu
                     .and_then(|value| theme_value(value, theme))
                     .unwrap_or_else(|| "var(--fg)".to_string());
                 symbol_index += 1;
-                push_symbol(name, *filled, &colour, scale, html);
+                push_symbol(name, *filled, style, &colour, scale, html);
             }
         }
     }
 }
 
-/// An inline symbol as a CSS mask over a solid colour: the rasterised glyph is
-/// white, so `background-color` decides how it appears.
-fn push_symbol(name: &str, filled: bool, colour: &str, scale: f32, html: &mut String) {
+/// An inline symbol as a CSS mask over a solid colour or a gradient: the
+/// rasterised glyph is white, so the background decides how it appears.
+///
+/// `sfconfig` turns the paint into a gradient, `sfvalue` fills only part of the
+/// glyph, and `sfconfig`'s `scale` resizes the box.
+fn push_symbol(
+    name: &str,
+    filled: bool,
+    style: &EntryStyle,
+    colour: &str,
+    scale: f32,
+    html: &mut String,
+) {
     let Some(uri) = crate::icons::symbol_image_white(name, filled, 18.0 * scale)
         .as_ref()
         .and_then(png_data_uri)
     else {
         return;
     };
-    html.push_str(&format!(
-        "<span class=\"icon\" style=\"background-color:{colour};\
-         -webkit-mask-image:url({uri});mask-image:url({uri});mask-size:100% 100%\"></span>"
+    let mut declarations = String::new();
+    let mut size = String::new();
+    if let Some(factor) = style.symbol_scale {
+        let edge = number(1.23 * factor);
+        size = format!("width:{edge}em;height:{edge}em;");
+    }
+    match style.symbol_palette.len() {
+        0 => declarations.push_str(&format!("background-color:{colour};")),
+        1 => declarations.push_str(&format!("background-color:{};", style.symbol_palette[0])),
+        count => {
+            let stops: Vec<String> = style
+                .symbol_palette
+                .iter()
+                .enumerate()
+                .map(|(index, colour)| {
+                    format!("{colour} {:.0}%", index as f32 * 100.0 / (count - 1) as f32)
+                })
+                .collect();
+            declarations.push_str(&format!(
+                "background-image:linear-gradient(180deg,{});",
+                stops.join(",")
+            ));
+        }
+    }
+    let mask_image = match style.symbol_variable {
+        // Two layers: the glyph, and a hard stop that hides the part of it
+        // past `sfvalue`.
+        Some(value) => format!(
+            "url({uri}),linear-gradient(90deg,#000 {}%,transparent {}%)",
+            number(value * 100.0),
+            number(value * 100.0)
+        ),
+        None => format!("url({uri})"),
+    };
+    declarations.push_str(&format!(
+        "{size}-webkit-mask-image:{mask_image};mask-image:{mask_image};mask-size:100% 100%"
     ));
+    if style.symbol_variable.is_some() {
+        declarations.push_str(";-webkit-mask-composite:source-in;mask-composite:intersect");
+    }
+    html.push_str(&format!(
+        "<span class=\"icon\" style=\"{declarations}\"></span>"
+    ));
+}
+
+/// A CSS number: four decimals at most, and no trailing zeros.
+fn number(value: f32) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn png_data_uri(image: &image::RgbaImage) -> Option<String> {
@@ -389,7 +475,7 @@ fn row_style(style: &EntryStyle, theme: Theme) -> String {
 
 /// A font family list: names, spaces and commas. A CSS declaration needs `;`
 /// and `url(` to escape its slot, and neither can appear here.
-fn css_font_family(value: &str) -> Option<String> {
+pub(crate) fn css_font_family(value: &str) -> Option<String> {
     let value = value.trim();
     let valid = !value.is_empty()
         && value.len() <= 128
@@ -402,7 +488,7 @@ fn css_font_family(value: &str) -> Option<String> {
 /// `light,dark` picks by theme; a single value is used for both. The chosen
 /// half must be a colour, so a value that cannot be one is dropped instead of
 /// reaching a style attribute.
-fn theme_value(value: &str, theme: Theme) -> Option<String> {
+pub(crate) fn theme_value(value: &str, theme: Theme) -> Option<String> {
     let (light, dark) = split_theme_pair(value);
     let chosen = match (theme.is_dark(), dark) {
         (true, Some(dark)) if !dark.trim().is_empty() => dark.trim(),
@@ -431,7 +517,7 @@ fn split_theme_pair(value: &str) -> (&str, Option<&str>) {
 /// the grammar is what a colour needs and nothing more — no quotes, semicolons
 /// or braces can reach the attribute, and an unknown name is dropped by CSS
 /// itself.
-fn css_color(value: &str) -> Option<String> {
+pub(crate) fn css_color(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.len() > 64 {
         return None;
@@ -473,29 +559,53 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn css(font_px: f32) -> String {
+fn css(font_px: f32, shadow: bool) -> String {
+    let shadow = if shadow {
+        "box-shadow:0 1.08em 2.9em rgba(0,0,0,.5);"
+    } else {
+        ""
+    };
     // The page is transparent: the panel is the only opaque part, so the rest
     // of the screen keeps showing what is behind it. Every metric is in `em`
     // around the desktop's own font size, so one setting (the user's) decides
     // how large the whole menu is at any resolution and scale.
     format!(
         ":root{{--fg:#fff;--bg:#1e1e1e;--accent:#3b82f6;--muted:rgba(255,255,255,.6);\
-         --edge:rgba(255,255,255,.28)}}\
+         --edge:rgba(255,255,255,.18)}}\
          body.trayscripter-light{{--fg:#000;--bg:#f5f5f5;--muted:rgba(0,0,0,.6);\
-         --edge:rgba(0,0,0,.32)}}\
+         --edge:rgba(0,0,0,.18)}}\
          html,body{{margin:0;padding:0;width:100%;height:100%;background:transparent;\
          overflow:hidden;user-select:none}}\
          body{{font:{font_px}px/1.4 system-ui;color:var(--fg)}}\
+         /* The surface and its shadow live on a `.shade` behind the panel, not
+            on the panel itself: WebKit's `box-shadow` on a rounded box leaves a
+            thin line where the blur is cut, and `filter: drop-shadow` is its
+            fix — but a filter on the panel would make it the containing block
+            of the submenu panels nested in it, which are `position: fixed`.
+            The shade has no children, so the filter is safe there. The panel is
+            rows only, and its overflow keeps them inside the rounded corners. */
          .panel{{position:fixed;min-width:15em;max-width:43em;background:var(--bg);\
-         border:1px solid var(--edge);border-radius:.54em;padding:.3em 0;\
-         box-shadow:0 1.08em 2.9em rgba(0,0,0,.5),0 0 0 1px rgba(0,0,0,.18);\
-         max-height:calc(100vh - .62em);overflow-y:auto;overscroll-behavior:contain}}\
-         .panel[hidden]{{display:none}}\
+         border-radius:.54em;padding:.3em 0;max-height:calc(100vh - .62em);\
+         overflow-y:auto;overscroll-behavior:contain}}\
+         .panel[hidden],.shade[hidden]{{display:none}}\
+         /* The surface is a plain element of its own: no `overflow`, no
+            scrolling, no filter. It carries the theme hairline and the shadow,
+            and the panel above it is rows only — a shadow on the scrolling
+            panel, or behind a filter, is what WebKit rendered with a thin
+            rounded line where the blur met its bound. */
+         .shade{{position:fixed;pointer-events:none}}\
+         .shade>.surface{{position:absolute;box-sizing:border-box;\
+         border:1px solid var(--edge);border-radius:.54em;background:var(--bg);{shadow}}}\
          .row{{display:flex;align-items:center;gap:.62em;min-height:2.15em;\
          padding:0 .77em;white-space:nowrap;cursor:default}}\
          .row:hover,.row.open{{background:var(--accent);color:#fff}}\
          .row.disabled{{opacity:.45}}\
          .row.disabled:hover{{background:none;color:var(--fg)}}\
+         .row[hidden]{{display:none}}\
+         .row.alt{{display:none}}\
+         body.option .row.alt{{display:flex}}\
+         .folded{{margin-left:1.08em}}\
+         .folded[hidden]{{display:none}}\
          .check{{width:1.08em;flex:none}}\
          .icon{{width:1.23em;height:1.23em;flex:none;display:inline-block}}\
          .row .text{{overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}}\
@@ -524,34 +634,70 @@ fn script(damage: bool) -> String {
      let hoverTimer=null;\
      const unmark=(panel)=>{const row=panel.previousElementSibling;\
      if(row&&row.classList)row.classList.remove('open');};\
+     /* The surface and its shadow are drawn by a `.shade` behind each panel,
+        because a filter on the panel itself would become the containing block
+        of the submenu panels nested in it. A shade follows its panel's box. */\
+     const shadeOf=(panel)=>document.getElementById(panel.id+'-shade');\
+     const syncShade=(panel)=>{const shade=shadeOf(panel);if(!shade)return;\
+     if(panel.hidden){shade.hidden=true;return;}\
+     shade.hidden=false;\
+     /* The shadow reaches ~4em; the surface sits that far inside the shade so\
+        the engine's filter region is never in the shadow's way. */\
+     const pad=80,r=panel.getBoundingClientRect();\
+     shade.style.left=(r.left-pad)+'px';shade.style.top=(r.top-pad)+'px';\
+     shade.style.width=(r.width+2*pad)+'px';shade.style.height=(r.height+2*pad)+'px';\
+     const surface=shade.firstElementChild;\
+     if(surface){surface.style.left=pad+'px';surface.style.top=pad+'px';\
+     surface.style.width=r.width+'px';surface.style.height=r.height+'px';}};\
      const hide=(panel)=>{if(!panel)return;\
      panel.querySelectorAll('.panel').forEach((child)=>{if(!child.hidden)hide(child);});\
-     panel.hidden=true;unmark(panel);};\
+     panel.hidden=true;syncShade(panel);unmark(panel);};\
      const closeBelow=(level)=>{if(!level)return;\
      level.querySelectorAll(':scope > .panel').forEach((child)=>{if(!child.hidden)hide(child);});};\
      const placeRoot=()=>{const a=root.dataset.anchor;\
      const x=parseFloat(root.dataset.x)||0,y=parseFloat(root.dataset.y)||0;\
-     if(!a){root.style.left='0px';root.style.top='0px';return;}\
+     if(!a){root.style.left='0px';root.style.top='0px';syncShade(root);return;}\
      let left,top;\
      if(a==='tray'){const w=parseFloat(root.dataset.w)||0,h=parseFloat(root.dataset.h)||0;\
      left=x+w/2-root.offsetWidth/2;\
      top=(y+h+root.offsetHeight<=innerHeight-MARGIN)?y+h-GAP:y-root.offsetHeight+GAP;}\
      else{left=x;top=y;}\
      root.style.left=Math.max(MARGIN,Math.min(left,innerWidth-root.offsetWidth-MARGIN))+'px';\
-     root.style.top=Math.max(MARGIN,Math.min(top,innerHeight-root.offsetHeight-MARGIN))+'px';};\
+     root.style.top=Math.max(MARGIN,Math.min(top,innerHeight-root.offsetHeight-MARGIN))+'px';\
+     syncShade(root);};\
      const placePanel=(row,panel)=>{panel.hidden=false;panel.style.visibility='hidden';\
-     panel.style.left='0px';panel.style.top='0px';\
+     panel.style.left='0px';panel.style.top='0px';syncShade(panel);\
      const r=row.getBoundingClientRect();let left=r.right+GAP;\
      if(left+panel.offsetWidth>innerWidth-MARGIN){left=r.left-panel.offsetWidth-GAP;}\
      const top=Math.max(MARGIN,Math.min(r.top,innerHeight-panel.offsetHeight-MARGIN));\
      panel.style.left=Math.max(MARGIN,Math.min(left,innerWidth-panel.offsetWidth-MARGIN))+'px';\
-     panel.style.top=top+'px';panel.style.visibility='';};\
+     panel.style.top=top+'px';panel.style.visibility='';syncShade(panel);};\
      const openAt=(row)=>{if(row.classList.contains('disabled'))return;\
      const panel=document.getElementById(row.dataset.panel);if(!panel)return;\
      if(!panel.hidden)return;\
      row.parentElement.querySelectorAll(':scope > .row.sub').forEach((sibling)=>{if(sibling!==row){\
      const other=document.getElementById(sibling.dataset.panel);if(other)hide(other);}});\
      placePanel(row,panel);row.classList.add('open');};\
+     /* A live update replaces the rows; an open submenu is part of what the
+        reader is looking at, so it is reopened after the replacement. */\
+     window.trayscripterSetRows=(html)=>{const open=[...document.querySelectorAll('.panel')]\
+     .filter((panel)=>panel!==root&&!panel.hidden).map((panel)=>panel.id);\
+     root.innerHTML=html;\
+     open.forEach((id)=>{const panel=document.getElementById(id);\
+     const row=panel&&panel.previousElementSibling;\
+     if(panel&&row){placePanel(row,panel);row.classList.add('open');}});\
+     placeRoot();};\
+     const toggleFold=(row)=>{const block=document.getElementById(row.dataset.fold);\
+     if(!block)return;block.hidden=!block.hidden;\
+     row.classList.toggle('open',!block.hidden);syncShade(root);};\
+     /* Option-held rows: the alternate row replaces the one above it. */\
+     const optionMode=(on)=>{document.body.classList.toggle('option',on);\
+     root.querySelectorAll('.row.alt').forEach((alt)=>{const previous=alt.previousElementSibling;\
+     if(previous&&previous.classList&&previous.classList.contains('row'))previous.hidden=on;});\
+     syncShade(root);};\
+     document.addEventListener('keydown',(e)=>{if(e.key==='Alt'){e.preventDefault();optionMode(true);}});\
+     document.addEventListener('keyup',(e)=>{if(e.key==='Alt')optionMode(false);});\
+     window.addEventListener('blur',()=>optionMode(false));\
      placeRoot();\
      /* Layout can still settle after the script runs (a surface gets its\
         size, fonts finish loading): place again rather than showing an\
@@ -566,12 +712,28 @@ fn script(damage: bool) -> String {
      document.documentElement.addEventListener('mouseleave',()=>{clearTimeout(hoverTimer);\
      closeBelow(root);});\
      document.addEventListener('click',(e)=>{clearTimeout(hoverTimer);\
+     const folded=e.target.closest('.row.fold');\
+     if(folded){toggleFold(folded);return;}\
      const sub=e.target.closest('.row.sub');\
      if(sub){openAt(sub);return;}\
      const row=e.target.closest('[data-id]');\
      if(row){post({activate:row.getAttribute('data-id')});return;}\
      if(!e.target.closest('.panel'))post({close:true});});\
-     document.addEventListener('keydown',(e)=>{if(e.key==='Escape')post({close:true});});\
+     /* A row that carries `key=` answers that chord while the menu is open; the
+        native renderer hands it to the toolkit, the page matches it itself. */\
+     const chordOf=(e)=>{const parts=[];\
+     if(e.shiftKey)parts.push('shift');if(e.ctrlKey)parts.push('ctrl');\
+     if(e.altKey)parts.push('alt');if(e.metaKey)parts.push('cmd');\
+     const named={' ':'space',enter:'return',tab:'tab',backspace:'backspace',delete:'delete',\
+     home:'home',end:'end',pageup:'pageup',pagedown:'pagedown',\
+     arrowup:'up',arrowdown:'down',arrowleft:'left',arrowright:'right'};\
+     const key=named[(e.key||'').toLowerCase()]||(e.key||'').toLowerCase();\
+     if(key.length>1&&!/^f[0-9]{1,2}$/.test(key)&&!Object.values(named).includes(key))return null;\
+     parts.push(key);return parts.join('+');};\
+     document.addEventListener('keydown',(e)=>{if(e.key==='Escape'){post({close:true});return;}\
+     const chord=chordOf(e);if(!chord)return;\
+     const row=root.querySelector('[data-key=\"'+chord+'\"]');\
+     if(row&&row.dataset.id){e.preventDefault();post({activate:row.dataset.id});}});\
      document.addEventListener('contextmenu',(e)=>e.preventDefault());\
      /* A surface can change size after the page loads (a window going\
         fullscreen, a panel moving): place the menu again when it does. */\
@@ -673,6 +835,7 @@ mod tests {
             false,
             13.0,
             false,
+            true,
         );
         assert!(!without.contains("trayscripter-repaint"), "{without}");
         let with = document(
@@ -684,6 +847,7 @@ mod tests {
             1.0,
             false,
             13.0,
+            true,
             true,
         );
         assert!(with.contains("trayscripter-repaint"), "{with}");
@@ -705,6 +869,7 @@ mod tests {
             false,
             13.0,
             false,
+            true,
         );
         assert!(!plain.contains("zoom:"), "{plain}");
         let scaled = document(
@@ -717,6 +882,7 @@ mod tests {
             false,
             13.0,
             false,
+            true,
         );
         assert!(scaled.contains("zoom:1.5"), "{scaled}");
     }
@@ -734,6 +900,7 @@ mod tests {
             false,
             13.0,
             false,
+            true,
         );
         assert!(
             transparent_page.contains("background:transparent"),
@@ -751,22 +918,50 @@ mod tests {
             true,
             13.0,
             false,
+            true,
         );
         assert!(!opaque.contains("background:transparent"), "{opaque}");
         assert!(opaque.contains("background:var(--bg)"), "{opaque}");
         assert!(opaque.contains(".panel{"), "{opaque}");
-        // Panels need a visible edge: stacked menus are otherwise hard to tell
-        // apart.
+        // The surface and its shadow are on the shade behind the panel: a
+        // filter on the panel would become the containing block of the submenu
+        // panels nested in it. `drop-shadow` respects the rounded shape, which
+        // `box-shadow` in WebKit does not (it cuts the blur at its extent).
         assert!(
-            transparent_page.contains("border:1px solid var(--edge)"),
+            transparent_page.contains(".shade>.surface{position:absolute;box-sizing:border-box;"),
             "{transparent_page}"
         );
         assert!(
-            transparent_page.contains("--edge:rgba(255,255,255,.28)"),
+            transparent_page.contains("box-shadow:0 1.08em 2.9em rgba(0,0,0,.5)"),
             "{transparent_page}"
         );
+        // `menu_shadow = "off"` (the macOS default through `auto`) leaves the
+        // panels with their hairline border only.
+        let unshadowed = document(
+            &plugin,
+            &[],
+            MenuAnchor::Click { x: 0.0, y: 0.0 },
+            Theme::Light,
+            2.0,
+            1.0,
+            false,
+            13.0,
+            false,
+            false,
+        );
+        assert!(!unshadowed.contains("box-shadow:"), "{unshadowed}");
+        assert!(unshadowed.contains("border:1px solid var(--edge)"));
+        // The panel scrolls and holds the nested panels: it must not be the
+        // element carrying the shadow.
         assert!(
-            transparent_page.contains("--edge:rgba(0,0,0,.32)"),
+            !transparent_page.contains(".panel{position:fixed;min-width:15em;max-width:43em;background:var(--bg);border-radius:.54em;padding:.3em 0;max-height:calc(100vh - .62em);overflow-y:auto;overscroll-behavior:contain;box-shadow"),
+            "{transparent_page}"
+        );
+        // One shade per panel, the root's included, each holding its surface.
+        assert!(
+            transparent_page.contains(
+                "<div class=\"shade\" id=\"menu-shade\"><div class=\"surface\"></div></div>"
+            ),
             "{transparent_page}"
         );
         assert!(

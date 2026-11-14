@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use trayscripter::config::Config;
+use trayscripter::config::{Config, Environment};
 use trayscripter::plugin::{self, Plugin};
 use trayscripter::runner::{self, RunRequest};
 use trayscripter::scheduler::RefreshReason;
@@ -23,6 +23,7 @@ fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResul
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         data_root: Some(plugin.root.join(".test-data")),
         cache_root: Some(plugin.root.join(".test-cache")),
+        url_env: std::collections::BTreeMap::new(),
     };
     runner::run(&request, &Arc::new(Mutex::new(None)))
 }
@@ -105,6 +106,7 @@ fn environment_contract_and_reason() {
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         data_root: Some(root.join("data")),
         cache_root: Some(root.join("cache")),
+        url_env: std::collections::BTreeMap::new(),
     };
     let result = runner::run(&dark, &Arc::new(Mutex::new(None)));
     assert_eq!(result.stdout.trim(), "MenuOpen|Dark|true|1|1");
@@ -248,6 +250,176 @@ fn direct_execution_honours_the_shebang() {
     let plugin = common::load(&root, "py.1m.sh");
     let result = run(&plugin, &common::config_for(&root), RefreshReason::Manual);
     assert_eq!(result.stdout.trim(), "direct");
+}
+
+/// The environment body runs before the script: it is the layer that decides
+/// where the script runs, so anything it prints is the plugin's output too.
+#[test]
+fn the_environment_body_wraps_the_plugin() {
+    let root = common::temp_dir("runner-body");
+    common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
+    let config = Config {
+        environments: vec![Environment {
+            script: "#!/bin/sh\nprintf 'BODY-RAN\\n'\nexec {shebang} {script} {args}\n".into(),
+            command: "{launcher}".into(),
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "BODY-RAN\nMARKER\n");
+}
+
+/// A runner that is not installed is skipped rather than fatal: the next
+/// candidate runs, so one configuration file works on a machine with only some
+/// of the shells it names.
+#[test]
+fn a_missing_environment_runner_falls_through_to_the_next() {
+    let root = common::temp_dir("runner-fallback");
+    common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
+    let config = Config {
+        environments: vec![Environment {
+            command: "definitely-not-a-runner {launcher}; {launcher}".into(),
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "MARKER\n");
+}
+
+#[test]
+fn no_runnable_environment_runner_names_the_settings() {
+    let root = common::temp_dir("runner-none");
+    common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
+    let config = Config {
+        environments: vec![Environment {
+            command: "definitely-not-a-runner {launcher}".into(),
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert!(result.stdout.is_empty());
+    assert!(
+        result.stderr.contains("no environment command from"),
+        "{:?}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("environment's command"),
+        "{:?}",
+        result.stderr
+    );
+}
+
+/// `{stdin}` hands the body to the child on its stdin, which is how a remote
+/// shell receives a script without a local file.
+#[test]
+fn the_body_reaches_a_runner_that_asks_for_it_on_stdin() {
+    let root = common::temp_dir("runner-stdin");
+    let marker = root.join("written");
+    common::write(
+        &root.join("a.sh"),
+        &format!(
+            "#!/bin/sh\nprintf done > {}\n",
+            root.join("ignored").display()
+        ),
+    );
+    let config = Config {
+        environments: vec![Environment {
+            command: "sh {stdin}".into(),
+            script: format!(
+                "#!/bin/sh\nprintf written > {}\n",
+                trayscripter::runner::shell_quote(&marker.to_string_lossy())
+            ),
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert!(marker.exists(), "the body did not reach the child's stdin");
+    // The body is the whole program: the script it would have wrapped is never
+    // named, so it never runs.
+    assert!(!root.join("ignored").exists());
+}
+
+/// A remote host cannot read this disk, so the script itself is what travels:
+/// a body of `{script_body}` makes the body the plugin.
+#[test]
+fn the_script_itself_can_be_the_stdin_body() {
+    let root = common::temp_dir("runner-script-body");
+    common::write(
+        &root.join("a.sh"),
+        "#!/bin/sh\nprintf 'FROM-THE-SCRIPT\\n'\n",
+    );
+    let config = Config {
+        environments: vec![Environment {
+            command: "sh {stdin}".into(),
+            script: "{script_body}".into(),
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "FROM-THE-SCRIPT\n");
+}
+
+/// A plugin mapped to a named environment runs in that one's body, and one with
+/// no mapping runs in the default's.
+#[test]
+fn a_plugin_runs_in_its_named_environment() {
+    let root = common::temp_dir("runner-named");
+    common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
+    let mut config = Config {
+        environments: vec![
+            Environment {
+                script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {script} {args}\n".into(),
+                command: "{launcher}".into(),
+                ..Environment::default_entry()
+            },
+            Environment {
+                name: "docker".into(),
+                script: "#!/bin/sh\nprintf 'DOCKER\\n'\nexec {shebang} {script} {args}\n".into(),
+                command: "{launcher}".into(),
+                ..Environment::default_entry()
+            },
+        ],
+        plugin_environments: [("a".to_string(), "docker".to_string())].into(),
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "DOCKER\nMARKER\n");
+
+    config.plugin_environments.clear();
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "DEFAULT\nMARKER\n");
+}
+
+/// A mapping to an environment that no longer exists cannot fail every run of
+/// the plugin: the default environment takes it back.
+#[test]
+fn a_mapping_to_a_missing_environment_runs_in_the_default() {
+    let root = common::temp_dir("runner-missing-env");
+    common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
+    let config = Config {
+        environments: vec![Environment {
+            script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {script} {args}\n".into(),
+            command: "{launcher}".into(),
+            ..Environment::default_entry()
+        }],
+        plugin_environments: [("a".to_string(), "gone".to_string())].into(),
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "DEFAULT\nMARKER\n");
 }
 
 #[test]

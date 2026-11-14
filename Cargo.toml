@@ -20,7 +20,7 @@ tao = "=0.37.2"
 fontdue = "=0.9.5"
 fontdb = "=0.24.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
-base64 = "=0.23.0"
+base64 = "=0.23.1"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 toml = "=1.1.0"
@@ -67,6 +67,23 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time"] }
 ksni = { version = "=0.3.7", features = ["blocking"] }
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 gtk = { version = "=0.18.2", optional = true }
+
+# `src/notify_macos.m` is compiled only on macOS, into the same binary, so the
+# notification carries this app's identity.
+# The `addplugin?src=` and `setephemeralplugin?src=` downloads. Off Windows
+# `rustls` picks the ring provider and the bundled webpki roots, so no system TLS
+# library or `pkg-config` target is involved; gzip, charset and cookies are
+# irrelevant to fetching a script. Windows uses its own Schannel through
+# `native-tls`, because `ring` needs clang to assemble its ARM64 code and a
+# Windows test machine should need no C toolchain beyond MSVC.
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "=3.5.1", default-features = false, features = ["native-tls"] }
+
+[build-dependencies]
+cc = "=1.11.0"
 
 [profile.release]
 lto = "thin"

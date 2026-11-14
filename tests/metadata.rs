@@ -180,3 +180,14 @@ fn refresh_delay_accepts_seconds_and_ignores_junk() {
     );
     assert!(parse("<swiftbar.refreshOnOpen>yes</swiftbar.refreshOnOpen>").refresh_on_open);
 }
+
+#[test]
+fn drop_types_are_split_into_entries() {
+    let metadata = parse("<xbar.droptypes>public.png, public.file-url</xbar.droptypes>");
+    assert_eq!(metadata.droptypes, ["public.png", "public.file-url"]);
+    assert_eq!(metadata.drop_types, "public.png, public.file-url");
+    // Spaces separate as readily as commas, and empty entries are dropped.
+    let metadata = parse("<swiftbar.dropTypes> public.png  ,,  text/plain </swiftbar.dropTypes>");
+    assert_eq!(metadata.droptypes, ["public.png", "text/plain"]);
+    assert!(parse("").droptypes.is_empty());
+}

@@ -37,6 +37,7 @@ pub struct StreamRequest {
     pub cancel: Arc<AtomicBool>,
     pub data_root: Option<PathBuf>,
     pub cache_root: Option<PathBuf>,
+    pub url_env: std::collections::BTreeMap<String, String>,
 }
 
 pub enum StreamEvent {
@@ -79,9 +80,10 @@ fn run_stream(
         cancel: Arc::clone(&req.cancel),
         data_root: req.data_root.clone(),
         cache_root: req.cache_root.clone(),
+        url_env: req.url_env.clone(),
     };
-    let mut command = match runner::prepared_command(&request, Stdio::piped()) {
-        Ok(command) => command,
+    let mut prepared = match runner::prepared_command(&request, Stdio::piped()) {
+        Ok(prepared) => prepared,
         Err(e) => {
             crate::logging::plugin_log(
                 &plugin_id,
@@ -96,7 +98,7 @@ fn run_stream(
             return;
         }
     };
-    let mut child = match command.spawn() {
+    let mut child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(e) => {
             crate::logging::plugin_log(
@@ -115,7 +117,16 @@ fn run_stream(
 
     let pid = child.id();
     runner::store_slot(&child_slot, request.seq, pid);
-    if let Some(handle) = child.stdin.take() {
+    if let Some(body) = prepared.stdin_body.take() {
+        // The environment command put the body on stdin, so there is no pipe
+        // left for frames from this side.
+        runner::write_stdin_body(&mut child, &body);
+        crate::logging::plugin_log(
+            &plugin_id,
+            log::Level::Warn,
+            format_args!("the environment command uses {{stdin}}: streamable input is unavailable"),
+        );
+    } else if let Some(handle) = child.stdin.take() {
         if let Ok(mut slot) = stdin.lock() {
             *slot = Some(handle);
         }

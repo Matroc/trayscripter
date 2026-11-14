@@ -307,6 +307,11 @@ pub struct MenuPopup {
     /// and the page has nothing to paint behind the panels.
     pub transparent: bool,
     pub monitor: (f64, f64, f64, f64),
+    /// The rows last pushed, so an update that changes nothing does not rebuild
+    /// the DOM (which would close an open submenu).
+    last_rows: String,
+    /// The theme the rows were pushed with; a theme change alone still repaints.
+    last_dark: Option<bool>,
 }
 
 /// Where a menu belongs: only its monitor and the in-page anchor matter now,
@@ -640,6 +645,8 @@ mod window {
             backdrop,
             transparent,
             monitor: spec.monitor,
+            last_rows: String::new(),
+            last_dark: None,
         })
     }
 
@@ -660,11 +667,15 @@ mod window {
     /// It runs at document start and again on `DOMContentLoaded`, because the
     /// body may not exist yet.
     pub(super) fn paint_script(uri: &str) -> String {
+        // Idempotent on purpose: a menu that is reused for a later open runs
+        // this again to paint the screen as it is now.
         format!(
-            "const paint=()=>{{document.body.style.backgroundImage=\"url('{uri}')\";\
+            "window.trayscripterPaint=()=>{{if(!document.body)return;\
+             document.body.style.backgroundImage=\"url('{uri}')\";\
              document.body.style.backgroundSize='100% 100%';\
              document.body.style.backgroundRepeat='no-repeat';}};\
-             document.addEventListener('DOMContentLoaded',paint);"
+             document.addEventListener('DOMContentLoaded',()=>window.trayscripterPaint());\
+             window.trayscripterPaint();"
         )
     }
 
@@ -853,15 +864,35 @@ mod window {
         /// This never shows the window: a menu that was dismissed must stay
         /// dismissed even though its content keeps arriving from the plugin.
         pub fn set_rows(&mut self, body_html: &str, dark: bool) -> Result<(), String> {
-            let rows = serde_json::to_string(body_html).map_err(|e| e.to_string())?;
             let class = if dark {
                 "trayscripter-dark"
             } else {
                 "trayscripter-light"
             };
+            // Identical rows would rebuild the DOM for nothing, which closes an
+            // open submenu; only a real change goes through the page.
+            if body_html == self.last_rows {
+                if self.last_dark != Some(dark) {
+                    let _ = self
+                        .webview
+                        .evaluate_script(&format!("document.body.className = '{class}';"));
+                    self.last_dark = Some(dark);
+                    self.redraw();
+                }
+                return Ok(());
+            }
+            self.last_rows = body_html.to_string();
+            self.last_dark = Some(dark);
+            let rows = serde_json::to_string(body_html).map_err(|e| e.to_string())?;
             self.webview
                 .evaluate_script(&format!(
-                    "document.getElementById('menu').innerHTML = {rows};\
+                    // The page reopens a submenu the reader had open: only a
+                    // dismissal or a different row closes one.
+                    "if (typeof trayscripterSetRows === 'function') {{\
+                       trayscripterSetRows({rows});\
+                     }} else {{\
+                       document.getElementById('menu').innerHTML = {rows};\
+                     }}\
                      document.body.className = '{class}';\
                      if (typeof placeRoot === 'function') placeRoot();\
                      if (typeof trayscripterDamage === 'function') trayscripterDamage();"
@@ -878,6 +909,16 @@ mod window {
         /// The popup is cached between presentations, so the monitor, size and
         /// page anchor are refreshed here: a display rearrangement or a tray
         /// icon that moved would otherwise leave it on the old monitor.
+        /// Paint the screen as it is now into a menu that is being reused.
+        ///
+        /// The picture is taken when a menu opens, not when it was created: the
+        /// desktop behind it has moved on since.
+        pub fn refresh_backdrop(&self, script: &str) {
+            if let Err(e) = self.webview.evaluate_script(script) {
+                log::debug!("cannot repaint the menu backdrop: {e}");
+            }
+        }
+
         pub fn present(
             &mut self,
             monitor: (f64, f64, f64, f64),
@@ -1083,6 +1124,14 @@ impl SettingsWindow {
         self.window.set_focus();
     }
 
+    /// Load another page URL in this window, which is how a deep link reaches
+    /// a window that is already open.
+    pub fn load(&self, url: &str) -> Result<(), String> {
+        self.webview
+            .load_url(url)
+            .map_err(|e| format!("cannot load the configuration page: {e}"))
+    }
+
     pub fn id(&self) -> Option<tao::window::WindowId> {
         Some(self.window.id())
     }
@@ -1099,6 +1148,9 @@ pub struct Document {
 pub struct MenuPopup {
     pub window: tao::window::Window,
     pub plugin: String,
+    /// Which surface this build would have drawn; the tray compares it to
+    /// decide whether a reused menu repaints its backdrop.
+    pub backdrop: Backdrop,
 }
 
 #[cfg(not(feature = "webview"))]
@@ -1106,6 +1158,8 @@ impl MenuPopup {
     pub fn set_rows(&mut self, _body_html: &str, _dark: bool) -> Result<(), String> {
         Err(NOT_COMPILED.to_string())
     }
+
+    pub fn refresh_backdrop(&self, _script: &str) {}
 
     pub fn present(
         &mut self,
@@ -1155,6 +1209,11 @@ pub struct SettingsWindow;
 #[cfg(not(feature = "webview"))]
 impl SettingsWindow {
     pub fn focus(&self) {}
+
+    /// The window never exists in this build; the call sites stay typed.
+    pub fn load(&self, _url: &str) -> Result<(), String> {
+        Err(NOT_COMPILED.to_string())
+    }
 
     /// A build without the feature never creates a configuration window, so no
     /// window event can match it.
@@ -1856,10 +1915,16 @@ mod menu_process {
     }
 }
 
-/// A build without the engine has no configuration window process.
+/// The window process exists on Linux only: elsewhere the tray draws the
+/// configuration window itself, so the flag has nothing to start.
 #[cfg(not(all(feature = "webview", target_os = "linux")))]
 pub fn run_settings_window() -> anyhow::Result<()> {
-    anyhow::bail!("the configuration window needs the webview feature")
+    let reason = if cfg!(feature = "webview") {
+        "this platform draws the configuration window in the tray's own process; --settings-window is Linux-only"
+    } else {
+        "the configuration window needs the webview feature"
+    };
+    anyhow::bail!("{reason}")
 }
 
 /// The configuration window process: ask the tray for a one-use page URL and
@@ -1872,8 +1937,14 @@ pub fn run_settings_window() -> anyhow::Result<()> {
 pub fn run_settings_window() -> anyhow::Result<()> {
     let endpoint = crate::control::read_endpoint()
         .map_err(|e| anyhow::anyhow!("no running tray to ask for a page: {e}"))?;
-    let url = match crate::control::send(&endpoint, &crate::control::ControlRequest::SettingsPage)
-        .map_err(|e| anyhow::anyhow!("cannot reach the tray: {e}"))?
+    let url = match crate::control::send(
+        &endpoint,
+        &crate::control::ControlRequest::SettingsPage {
+            plugin: None,
+            tab: None,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("cannot reach the tray: {e}"))?
     {
         crate::control::ControlResponse::SettingsUrl { url } => url,
         crate::control::ControlResponse::Error { message } => anyhow::bail!("{message}"),
@@ -1965,6 +2036,20 @@ pub(crate) struct BackdropPlan {
 /// A screenshot is only a backdrop where the screen can actually be read. Where
 /// it cannot and the desktop composites the window, the menu shows the desktop
 /// live; where neither is possible, it carries the flat dark sheet.
+/// A script that paints the screen behind the panels, grabbed now.
+///
+/// A menu that is reused for a later open runs it again, so each open shows the
+/// desktop as it is.
+#[cfg(feature = "webview")]
+pub(crate) fn fresh_backdrop_script(monitor: (f64, f64, f64, f64)) -> Option<String> {
+    window::backdrop_script(monitor)
+}
+
+#[cfg(not(feature = "webview"))]
+pub(crate) fn fresh_backdrop_script(_monitor: (f64, f64, f64, f64)) -> Option<String> {
+    None
+}
+
 pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -> BackdropPlan {
     #[cfg(feature = "webview")]
     {

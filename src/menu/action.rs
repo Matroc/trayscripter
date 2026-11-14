@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +11,9 @@ use crate::plugin::Plugin;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     OpenUrl(String),
+    /// An `href` that names the `trayscripter://` scheme: run it here, so the
+    /// row works without an OS registration and without a second process.
+    Scheme(String),
     /// `webview=true`: show the URL in an embedded window.
     WebView(crate::webview::DocumentRequest),
     RunBash {
@@ -30,7 +33,11 @@ pub fn plan(params: &Params) -> Vec<Action> {
         actions.push(Action::WebView(request));
     } else if let Some(href) = params.get("href").map(str::trim) {
         if !href.is_empty() && href != "." {
-            actions.push(Action::OpenUrl(href.to_string()));
+            if href.to_ascii_lowercase().starts_with("trayscripter://") {
+                actions.push(Action::Scheme(href.to_string()));
+            } else {
+                actions.push(Action::OpenUrl(href.to_string()));
+            }
         }
     }
     if let Some(command) = params
@@ -90,6 +97,8 @@ pub(crate) struct ActionContext<'a> {
     pub stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
     /// Where an embedded webview request goes; `None` outside the tray app.
     pub webview: Option<crate::webview::Sink>,
+    /// Where a `trayscripter://` row goes; `None` outside the tray app.
+    pub scheme: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 /// Execute actions synchronously. Intended to run on a worker thread.
@@ -101,6 +110,22 @@ pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut
                 ran_external = true;
                 if let Err(e) = crate::platform::open_url(url) {
                     log::warn!("cannot open {url}: {e}");
+                }
+            }
+            Action::Scheme(url) => {
+                // A scheme command can change plugins or files, so it settles
+                // like an external action before a following `refresh=true`
+                // runs.
+                ran_external = true;
+                match &context.scheme {
+                    Some(sink) => sink(url.clone()),
+                    // No event loop to run it in (a library caller): the OS
+                    // opener reaches a registered handler if there is one.
+                    None => {
+                        if let Err(e) = crate::platform::open_url(url) {
+                            log::warn!("cannot open {url}: {e}");
+                        }
+                    }
                 }
             }
             Action::WebView(request) => {
@@ -208,6 +233,18 @@ fn send_stdin(value: &str, context: &ActionContext) {
     }
 }
 
+/// Environment names are written into shell scripts, where only portable
+/// identifiers survive: a name with `-`, `;` or whitespace would not be
+/// exported, and an unquoted name could inject a command.
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Environment for an action: the plugin environment, then the variable
 /// values for keys the environment does not already define. Names that are not
 /// portable identifiers are dropped, so a variable declaration cannot inject a
@@ -222,7 +259,7 @@ fn action_environment(context: &ActionContext) -> BTreeMap<String, String> {
         environment.entry(key).or_insert(value);
     }
     environment.retain(|key, _| {
-        let valid = crate::terminal::valid_env_name(key);
+        let valid = valid_env_name(key);
         if !valid {
             crate::logging::plugin_log(
                 &context.plugin.id,
@@ -235,16 +272,93 @@ fn action_environment(context: &ActionContext) -> BTreeMap<String, String> {
     environment
 }
 
+/// The script a `bash=` action runs: its working directory, the plugin's
+/// environment, then the action itself.
+///
+/// It is written as a file of its own instead of being pasted into the
+/// environment body, so the environment template stays text the user wrote and
+/// any environment (a container, a remote host) can be handed the same script.
+fn action_script(
+    path: &std::path::Path,
+    command: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut text = String::from("#!/bin/sh\n");
+    text.push_str(&format!(
+        "cd {} || exit 1\n",
+        crate::runner::shell_quote(&cwd.to_string_lossy())
+    ));
+    for (key, value) in environment {
+        if !valid_env_name(key) {
+            continue;
+        }
+        text.push_str(&format!(
+            "export {}={}\n",
+            key,
+            crate::runner::shell_quote(value)
+        ));
+    }
+    let mut words = vec![crate::runner::shell_quote(command)];
+    words.extend(args.iter().map(|arg| crate::runner::shell_quote(arg)));
+    text.push_str(&format!("exec {}\n", words.join(" ")));
+    crate::exec::write_launcher(path, &text)
+}
+
 fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionContext) {
+    run_bash_in(
+        &crate::exec::launcher_dir(None),
+        command,
+        args,
+        terminal,
+        context,
+    )
+}
+
+/// The same action with its launcher directory named by the caller, so it can
+/// be exercised without the user's cache location — which does not exist in a
+/// build sandbox.
+fn run_bash_in(
+    dir: &std::path::Path,
+    command: &str,
+    args: &[String],
+    terminal: bool,
+    context: &ActionContext,
+) {
     let environment = action_environment(context);
+    let key = crate::plugin::environment_key(&context.plugin.display_path);
+    let launch = context
+        .config
+        .environment(context.config.plugin_environment(&key))
+        .action;
+    let dirs = launch.dirs();
+    let script = crate::exec::launcher_path(dir, crate::exec::Language::Shell);
+    if let Err(e) = action_script(
+        &script,
+        command,
+        args,
+        context.plugin.working_dir(),
+        &environment,
+    ) {
+        crate::logging::plugin_log(
+            &context.plugin.id,
+            log::Level::Warn,
+            format_args!("cannot run action {command}: {e}"),
+        );
+        return;
+    }
     if terminal {
-        match crate::terminal::launch(
-            &context.config.terminal,
-            command,
-            args,
-            context.plugin.working_dir(),
-            &environment,
-        ) {
+        match crate::terminal::launch(&crate::terminal::Launch {
+            command: &context.config.presentation_command,
+            body: &context.config.presentation_script,
+            environment_command: launch.command,
+            environment_script: launch.body,
+            script: &script,
+            cwd: context.plugin.working_dir(),
+            args: &[],
+            dirs: &dirs,
+        }) {
             Ok(()) => {
                 crate::logging::plugin_log(
                     &context.plugin.id,
@@ -260,9 +374,29 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
             ),
         }
     }
-    let mut process = Command::new(command);
+    let mut prepared = match (crate::exec::Environment {
+        template: launch.body,
+        command: launch.command,
+        script: &script,
+        cwd: context.plugin.working_dir(),
+        args: &[],
+        dirs: &dirs,
+        login: false,
+    })
+    .prepare(dir)
+    {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("cannot run action {command}: {e}"),
+            );
+            return;
+        }
+    };
+    let mut process = prepared.command;
     process
-        .args(args)
         .current_dir(context.plugin.working_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -289,6 +423,9 @@ fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionCont
         }
     };
     let pid = child.id();
+    if let Some(body) = prepared.stdin_body.take() {
+        crate::runner::write_stdin_body(&mut child, &body);
+    }
     context.registry.add(pid);
     let readers = crate::runner::read_output(&mut child);
     let exit = crate::runner::wait_for_exit(
@@ -357,6 +494,7 @@ pub fn spawn(
     registry: Arc<ActionRegistry>,
     stream: Option<Arc<Mutex<Option<std::process::ChildStdin>>>>,
     webview: Option<crate::webview::Sink>,
+    scheme: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) {
     std::thread::spawn(move || {
         let context = ActionContext {
@@ -366,6 +504,7 @@ pub fn spawn(
             registry: &registry,
             stream,
             webview,
+            scheme,
         };
         let mut callback = || refresh();
         execute(&actions, &context, &mut callback);
@@ -375,6 +514,8 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::process::Command;
     #[cfg(unix)]
     use std::time::Instant;
 
@@ -439,7 +580,9 @@ mod tests {
         let plugin = test_plugin();
         let config = crate::config::Config::default();
         let registry = ActionRegistry::default();
-        let mut child = Command::new("/bin/cat")
+        // By name: a system without `/bin/cat` (NixOS has none) still has one on
+        // `PATH`, which is how the demos reach `true` and `echo` too.
+        let mut child = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -452,6 +595,7 @@ mod tests {
             registry: &registry,
             stream: Some(Arc::clone(&slot)),
             webview: None,
+            scheme: None,
         };
         let mut refreshed = false;
         execute(&[Action::Stdin("ping".into())], &context, &mut || {
@@ -494,6 +638,7 @@ mod tests {
             registry: &registry,
             stream: None,
             webview: None,
+            scheme: None,
         };
         let started = Instant::now();
         run_bash(
@@ -504,5 +649,105 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(registry.pids.lock().unwrap().is_empty());
+    }
+
+    /// A `bash=` action is its own script — working directory, plugin
+    /// environment, then the command — and the environment template wraps it, so
+    /// an action runs exactly where a plugin does.
+    #[cfg(unix)]
+    #[test]
+    fn an_action_runs_through_the_environment_layer() {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-action-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let marker = dir.join("ran");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin =
+            crate::plugin::fixture_plugin(dir.join("a.sh").to_string_lossy().as_ref(), &dir, None);
+        let config = crate::config::Config::default();
+        let registry = ActionRegistry::default();
+        let context = ActionContext {
+            plugin: &plugin,
+            config: &config,
+            theme: crate::theme::Theme::Light,
+            registry: &registry,
+            stream: None,
+            webview: None,
+            scheme: None,
+        };
+        run_bash_in(
+            &dir,
+            "touch",
+            &[marker.to_string_lossy().into_owned()],
+            false,
+            &context,
+        );
+        assert!(marker.exists(), "the action did not run");
+        // Two launchers are written into this directory: the action's own script
+        // and the environment launcher that runs it. A directory listing has no
+        // order, so the action script is the one that starts with the working
+        // directory line rather than the one that runs another script.
+        let text = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .find(|text| text.starts_with("#!/bin/sh\ncd '"))
+            .expect("the action script was written");
+        assert!(
+            text.contains(&format!("cd '{}' || exit 1", dir.display())),
+            "{text}"
+        );
+        assert!(text.contains("export SWIFTBAR='1'"), "{text}");
+        assert!(text.contains("exec 'touch'"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `action_uses_environment` off, the action pair is used and
+    /// `{script}` is the action itself.
+    #[cfg(unix)]
+    #[test]
+    fn an_action_can_use_its_own_environment() {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-action-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let marker = dir.join("own");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin =
+            crate::plugin::fixture_plugin(dir.join("a.sh").to_string_lossy().as_ref(), &dir, None);
+        let config = crate::config::Config {
+            environments: vec![crate::config::Environment {
+                action_uses_environment: false,
+                action_command: "{launcher}".into(),
+                action_script: format!(
+                    "#!/bin/sh\nprintf own > {}\nexec {{script}} {{args}}\n",
+                    crate::runner::shell_quote(&marker.to_string_lossy())
+                ),
+                ..crate::config::Environment::default_entry()
+            }],
+            ..crate::config::Config::default()
+        };
+        let registry = ActionRegistry::default();
+        let context = ActionContext {
+            plugin: &plugin,
+            config: &config,
+            theme: crate::theme::Theme::Light,
+            registry: &registry,
+            stream: None,
+            webview: None,
+            scheme: None,
+        };
+        run_bash_in(&dir, "true", &[], false, &context);
+        assert!(marker.exists(), "the action's own body did not run");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

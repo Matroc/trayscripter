@@ -58,23 +58,9 @@ jobs:
       - name: Package macOS
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist/trayscripter.app/Contents/MacOS
-          cp target/${{ matrix.target }}/release/trayscripter dist/trayscripter.app/Contents/MacOS/
-          cat > dist/trayscripter.app/Contents/Info.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key><string>dev.trayscripter</string>
-            <key>CFBundleExecutable</key><string>trayscripter</string>
-            <key>CFBundleName</key><string>trayscripter</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>LSUIElement</key><true/>
-          </dict>
-          </plist>
-          PLIST
+          bash scripts/bundle-macos.sh target/${{ matrix.target }}/release/trayscripter dist
           cp LICENSE NOTICE THIRD_PARTY.md dist/
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.app LICENSE NOTICE THIRD_PARTY.md
+          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz Trayscripter.app LICENSE NOTICE THIRD_PARTY.md
 
       - name: Package Windows
         if: runner.os == 'Windows'

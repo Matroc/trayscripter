@@ -115,7 +115,7 @@ pub fn request_path(unique_name: &str, token: &str) -> String {
 /// runtime around them. One quiet runtime for the portal's rare calls is
 /// cheaper than pulling a runtime through the whole tray.
 #[cfg(target_os = "linux")]
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -467,69 +467,6 @@ impl Cache {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_request_path_follows_the_token() {
-        assert_eq!(
-            request_path(":1.42", "abc123"),
-            "/org/freedesktop/portal/desktop/request/1_42/abc123"
-        );
-    }
-
-    #[test]
-    #[cfg(all(target_os = "linux", feature = "webview"))]
-    fn file_urls_become_paths() {
-        assert_eq!(
-            file_url_to_path("file:///run/user/1000/screenshot.png").as_deref(),
-            Some(std::path::Path::new("/run/user/1000/screenshot.png"))
-        );
-        assert_eq!(
-            file_url_to_path("file:///tmp/a%20b/c%2Fd.png").as_deref(),
-            Some(std::path::Path::new("/tmp/a b/c/d.png"))
-        );
-        assert!(file_url_to_path("https://example.org/x.png").is_none());
-    }
-
-    #[test]
-    fn a_monitor_is_cut_out_of_the_desktop() {
-        // A 3840 x 1080 desktop holding two 1920-wide monitors at 1x.
-        let desktop = (0.0, 0.0, 3840.0, 1080.0);
-        let image = image::RgbaImage::from_fn(3840, 1080, |x, _| {
-            if x < 1920 {
-                image::Rgba([10, 20, 30, 255])
-            } else {
-                image::Rgba([200, 210, 220, 255])
-            }
-        });
-        let screen = Screen { image, desktop };
-        let right = monitor_uri(&screen, (1920.0, 0.0, 1920.0, 1080.0), 640).unwrap();
-        assert!(right.starts_with("data:image/png;base64,"));
-        // The second monitor's colour, not the first one's.
-        let encoded = right.trim_start_matches("data:image/png;base64,");
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap();
-        let cropped = image::load_from_memory(&bytes).unwrap().into_rgba8();
-        assert_eq!(cropped.width(), 640);
-        let pixel = cropped.get_pixel(0, 0);
-        assert!(pixel[0] > 180, "expected the right monitor, got {pixel:?}");
-    }
-
-    #[test]
-    fn a_monitor_outside_the_grab_has_no_picture() {
-        let screen = Screen {
-            image: image::RgbaImage::from_pixel(1920, 1080, image::Rgba([0, 0, 0, 255])),
-            desktop: (0.0, 0.0, 1920.0, 1080.0),
-        };
-        assert!(monitor_uri(&screen, (1920.0, 0.0, 1920.0, 1080.0), 640).is_none());
-    }
-}
-
 /// Global shortcuts, through the desktop portal.
 ///
 /// A Wayland client cannot grab a key: the compositor owns the keyboard and
@@ -842,4 +779,66 @@ pub fn xdg_trigger(chord: &str) -> Option<String> {
     }
     parts.push(crate::hotkey::xdg_key_name(hotkey.key)?);
     Some(parts.join("+"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_request_path_follows_the_token() {
+        assert_eq!(
+            request_path(":1.42", "abc123"),
+            "/org/freedesktop/portal/desktop/request/1_42/abc123"
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn file_urls_become_paths() {
+        assert_eq!(
+            file_url_to_path("file:///run/user/1000/screenshot.png").as_deref(),
+            Some(std::path::Path::new("/run/user/1000/screenshot.png"))
+        );
+        assert_eq!(
+            file_url_to_path("file:///tmp/a%20b/c%2Fd.png").as_deref(),
+            Some(std::path::Path::new("/tmp/a b/c/d.png"))
+        );
+        assert!(file_url_to_path("https://example.org/x.png").is_none());
+    }
+
+    #[test]
+    fn a_monitor_is_cut_out_of_the_desktop() {
+        // A 3840 x 1080 desktop holding two 1920-wide monitors at 1x.
+        let desktop = (0.0, 0.0, 3840.0, 1080.0);
+        let image = image::RgbaImage::from_fn(3840, 1080, |x, _| {
+            if x < 1920 {
+                image::Rgba([10, 20, 30, 255])
+            } else {
+                image::Rgba([200, 210, 220, 255])
+            }
+        });
+        let screen = Screen { image, desktop };
+        let right = monitor_uri(&screen, (1920.0, 0.0, 1920.0, 1080.0), 640).unwrap();
+        assert!(right.starts_with("data:image/png;base64,"));
+        // The second monitor's colour, not the first one's.
+        let encoded = right.trim_start_matches("data:image/png;base64,");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let cropped = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(cropped.width(), 640);
+        let pixel = cropped.get_pixel(0, 0);
+        assert!(pixel[0] > 180, "expected the right monitor, got {pixel:?}");
+    }
+
+    #[test]
+    fn a_monitor_outside_the_grab_has_no_picture() {
+        let screen = Screen {
+            image: image::RgbaImage::from_pixel(1920, 1080, image::Rgba([0, 0, 0, 255])),
+            desktop: (0.0, 0.0, 1920.0, 1080.0),
+        };
+        assert!(monitor_uri(&screen, (1920.0, 0.0, 1920.0, 1080.0), 640).is_none());
+    }
 }

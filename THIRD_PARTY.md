@@ -51,7 +51,12 @@ dependencies that are linked into the shipped binary.
 | `emojis` | `(MIT OR Apache-2.0) AND Unicode-3.0`; the Unicode data terms are available from the crate distribution |
 
 | `wry` | MIT or Apache-2.0 (per crate metadata) |
+| `ureq` | MIT or Apache-2.0 (per crate metadata) |
 | `xcap` | Apache-2.0 |
+
+`cc` (MIT or Apache-2.0) is a build-script dependency: on macOS it compiles
+`src/notify_macos.m`, this project's own Objective-C, into the binary. It is a
+build-time tool, not a linked library.
 
 Run `cargo metadata` (or a licence bundler such as `cargo-about`) for the
 authoritative list with the exact versions in `Cargo.lock`.

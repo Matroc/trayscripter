@@ -50,6 +50,10 @@ pub enum ClickAction {
     About {
         plugin: usize,
     },
+    /// Open the configuration window at this plugin's diagnostics.
+    Diagnostics {
+        plugin: usize,
+    },
     Quit,
 }
 
@@ -166,11 +170,114 @@ pub struct EntryStyle {
     /// `key=` as the row displays it. Native menus hand a parsed `Accelerator`
     /// to `muda` instead; that type has no cross-platform text form.
     pub shortcut: Option<String>,
+    /// The same chord in the spelling the rich renderer matches key events
+    /// against (`ctrl+alt+k`): modifiers in one order, the key lowercased.
+    pub shortcut_chord: Option<String>,
     /// The line's leading symbol, when it has one and no `image=` overrides it:
     /// the webview draws it as a mask so `sfcolor` can tint it.
     pub symbol: Option<(String, bool)>,
+    /// `sfconfig` colours, in order: the symbol is painted with a vertical
+    /// gradient of them.
+    pub symbol_palette: Vec<String>,
+    /// `sfvalue`, 0.0..=1.0: how much of the symbol the gradient fills.
+    pub symbol_variable: Option<f32>,
+    /// `sfconfig` `scale`: a multiplier for the symbol's size.
+    pub symbol_scale: Option<f32>,
+    /// `alternate=true`: the row shows only while Option/Alt is held, and hides
+    /// the row above it.
+    pub alternate: bool,
+    /// `fold=true`: a submenu whose children expand in place.
+    pub fold: bool,
+    /// `alwaysVisible=true`: accepted, with no native meaning.
+    pub always_visible: bool,
     /// True when any rich parameter is present; drives `needs_rich`.
     pub rich: bool,
+}
+
+/// A `key=` chord in the spelling the page matches key events against.
+///
+/// The page builds the same string from a `keydown` event, so the modifiers are
+/// written in one fixed order (`shift`, `ctrl`, `alt`, `cmd`) and the key is
+/// lowercased. A chord with an unknown modifier, or without a key, has no
+/// page-side form and is left to the native renderer.
+fn page_chord(key: &str) -> Option<String> {
+    let mut pieces: Vec<&str> = key
+        .split('+')
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
+        .collect();
+    let key = pieces.pop()?;
+    let mut modifiers = Vec::new();
+    for piece in pieces {
+        let modifier = match piece.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "super" | "meta" => "cmd",
+            "ctrl" | "control" => "ctrl",
+            "alt" | "option" => "alt",
+            "shift" => "shift",
+            _ => return None,
+        };
+        if !modifiers.contains(&modifier) {
+            modifiers.push(modifier);
+        }
+    }
+    let mut parts: Vec<String> = ["shift", "ctrl", "alt", "cmd"]
+        .into_iter()
+        .filter(|name| modifiers.contains(name))
+        .map(str::to_string)
+        .collect();
+    parts.push(key.to_ascii_lowercase());
+    Some(parts.join("+"))
+}
+
+/// The parts of an `sfconfig` value this renderer uses.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct SfConfig {
+    /// Colours for the symbol's gradient, already checked as CSS colours.
+    colors: Vec<String>,
+    /// `small`, `medium` or `large`, as a size multiplier.
+    scale: Option<f32>,
+}
+
+/// Decode an `sfconfig` parameter: base64 over a JSON object.
+///
+/// The payload is plugin output, so everything in it is treated as a hint: a
+/// value that does not decode, does not parse, or holds a colour that is not a
+/// colour is dropped instead of reaching the page.
+fn decode_sfconfig(value: &str) -> Result<SfConfig, String> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(value.trim())
+        .map_err(|e| format!("cannot decode base64: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("cannot parse JSON: {e}"))?;
+    let mut configuration = SfConfig::default();
+    if let Some(colors) = json.get("colors").and_then(|value| value.as_array()) {
+        for colour in colors {
+            if let Some(colour) = colour.as_str().and_then(crate::menu::html::css_color) {
+                configuration.colors.push(colour);
+            }
+        }
+    }
+    if let Some(scale) = json.get("scale").and_then(|value| value.as_str()) {
+        configuration.scale = match scale.trim().to_ascii_lowercase().as_str() {
+            // The factor sizes the icon box, so it reads as a size change next
+            // to the row's text: `large` was 1.25 at first, which inked only a
+            // few pixels wider than the default box and looked unchanged.
+            "small" => Some(0.75),
+            "medium" => Some(1.0),
+            "large" => Some(1.5),
+            other => {
+                log::debug!("sfconfig scale {other:?} is not small, medium or large");
+                None
+            }
+        };
+    }
+    for ignored in ["renderingMode", "weight"] {
+        if json.get(ignored).is_some() {
+            log::debug!("sfconfig {ignored} is ignored");
+        }
+    }
+    Ok(configuration)
 }
 
 #[derive(Clone)]
@@ -346,6 +453,9 @@ pub fn app_model(
 }
 
 /// Model of one plugin's menu.
+///
+/// `compact` says the tray item shows one glyph instead of the line's text, so
+/// the text of the current header line belongs at the top of the menu.
 pub fn model(
     plugin_index: usize,
     states: &[PluginState],
@@ -353,12 +463,14 @@ pub fn model(
     control_available: bool,
     theme: Theme,
     scale: f32,
+    compact: bool,
 ) -> Result<MenuModel, String> {
     let state = states
         .get(plugin_index)
         .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
     let mut builder = Builder {
         plugin_index,
+        plugin_id: state.plugin.id.clone(),
         plugin_name: state.plugin.name.clone(),
         theme,
         actions: HashMap::new(),
@@ -367,6 +479,16 @@ pub fn model(
         icon_size: (18.0 * scale).round().max(1.0) as u32,
     };
     let mut nodes: Vec<MenuNode> = Vec::new();
+
+    if !state.plugin.metadata.droptypes.is_empty() {
+        warn_once(format!("droptypes:{}", state.plugin.id), || {
+            crate::logging::plugin_log(
+                &state.plugin.id,
+                log::Level::Warn,
+                format_args!("droptypes has no effect: this tray exposes no drop target"),
+            )
+        });
+    }
 
     if let Some(output) = &state.output {
         // The first line is the tray icon (SwiftBar keeps it out of the menu);
@@ -377,7 +499,11 @@ pub fn model(
                 continue;
             }
             let id = format!("{}:h{}", builder.prefix, index);
-            let entry = (index > 0).then(|| builder.entry(line, &id));
+            // A compact item shows at most one character of the text, so the
+            // line it stands for is repeated at the top of the menu — but only
+            // when the item does not already show all of it.
+            let entry = (index > 0 || !crate::tray::render::text_shown(line, compact))
+                .then(|| builder.entry(line, &id));
             builder.shortcut(
                 &line.params,
                 id.clone(),
@@ -394,6 +520,23 @@ pub fn model(
             if let Some(entry) = entry {
                 nodes.push(MenuNode::Entry(entry));
             }
+        }
+        if !output.diagnostics.is_empty() {
+            let problems = output.diagnostics.len();
+            let id = format!("{}:problems", builder.prefix);
+            builder.actions.insert(
+                id.clone(),
+                ClickAction::Diagnostics {
+                    plugin: plugin_index,
+                },
+            );
+            nodes.push(MenuNode::Entry(MenuEntry::action(
+                id,
+                format!(
+                    "{problems} problem{} with this plugin",
+                    if problems == 1 { "" } else { "s" }
+                ),
+            )));
         }
         for (index, item) in output.body.iter().enumerate() {
             nodes.push(builder.node(item, &[index], true));
@@ -440,7 +583,7 @@ pub fn model(
         );
         children.push(MenuNode::Entry(MenuEntry::action(
             edit_id,
-            "Edit variables file",
+            "Edit variables…",
         )));
         nodes.push(MenuNode::Submenu(MenuSubmenu {
             id: None,
@@ -833,8 +976,23 @@ fn format_stamp(moment: time::OffsetDateTime) -> String {
     }
 }
 
+/// Warnings that must appear once per plugin rather than once per rebuild: a
+/// menu is rebuilt on every refresh, and a plugin must not flood its log.
+fn warn_once(key: String, warning: impl FnOnce()) {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut warned) = WARNED.lock() else {
+        return;
+    };
+    if warned.insert(key) {
+        warning();
+    }
+}
+
 struct Builder {
     plugin_index: usize,
+    /// The plugin's id, so a warning lands in its own log view.
+    plugin_id: String,
     /// The plugin's name, for the text a shortcut shows when it asks the
     /// desktop for a key.
     plugin_name: String,
@@ -958,19 +1116,68 @@ impl Builder {
             .map(str::trim)
             .filter(|key| !key.is_empty())
             .map(str::to_string);
+        let shortcut_chord = params.get("key").and_then(page_chord);
         let has_image = params.get("image").is_some() || params.get("templateimage").is_some();
         let symbol = if has_image {
             None
         } else {
             line.icon.clone().map(|name| (name, line.icon_filled))
         };
-        let rich = color.is_some()
-            || font.is_some()
+        let alternate = params.bool("alternate", false);
+        let fold = params.bool("fold", false);
+        let always_visible = params.bool("alwaysvisible", false);
+        let mut symbol_palette = Vec::new();
+        let mut symbol_scale = None;
+        if let Some(value) = params.get("sfconfig") {
+            match decode_sfconfig(value) {
+                Ok(configuration) => {
+                    symbol_palette = configuration.colors;
+                    symbol_scale = configuration.scale;
+                }
+                // The output parser already reports a malformed payload as a
+                // diagnostic; here it simply leaves the symbol unpainted.
+                Err(e) => log::debug!("sfconfig ignored: {e}"),
+            }
+        }
+        let symbol_variable = params.get("sfvalue").and_then(|value| {
+            match value.trim().parse::<f32>() {
+                // A fraction outside 0..=1 has no meaning for a mask.
+                Ok(number) if number.is_finite() => Some(number.clamp(0.0, 1.0)),
+                // Reported as a diagnostic by the parser.
+                _ => None,
+            }
+        });
+        if params.get("droptypes").is_some() {
+            warn_once(format!("droptypes-row:{}", self.plugin_id), || {
+                crate::logging::plugin_log(
+                    &self.plugin_id,
+                    log::Level::Warn,
+                    format_args!("droptypes is a metadata tag, not a row parameter"),
+                )
+            });
+        }
+        // A value this renderer would drop must not choose the renderer: a
+        // malformed `color=` (an unterminated quote swallows the rest of the
+        // line, for instance) used to make a plain menu rich for no visible
+        // reason.
+        let usable_colour = |value: Option<&str>| {
+            value.is_some_and(|value| html::theme_value(value, self.theme).is_some())
+        };
+        let rich = usable_colour(color.as_deref())
+            || usable_colour(sfcolor.as_deref())
+            || sfcolor_inline
+                .iter()
+                .any(|value| usable_colour(value.as_deref()))
+            || font
+                .as_deref()
+                .is_some_and(|value| html::css_font_family(value).is_some())
             || size.is_some()
             || badge.is_some()
             || tooltip.is_some()
-            || sfcolor.is_some()
-            || sfcolor_inline.iter().any(Option::is_some)
+            || alternate
+            || fold
+            || !symbol_palette.is_empty()
+            || symbol_variable.is_some()
             || params.bool("md", false)
             || params.bool("ansi", false);
         EntryStyle {
@@ -983,7 +1190,14 @@ impl Builder {
             sfcolor,
             sfcolor_inline,
             shortcut,
+            shortcut_chord,
             symbol,
+            symbol_palette,
+            symbol_variable,
+            symbol_scale,
+            alternate,
+            fold,
+            always_visible,
             rich,
         }
     }

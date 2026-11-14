@@ -51,4 +51,28 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("phosphor.rs"), out).expect("write phosphor table");
     println!("cargo:rerun-if-changed=assets/phosphor/regular.css");
+
+    // The target, not the host: a macOS build's helper is ObjC for macOS.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        macos_notifier();
+    }
+}
+
+/// Compiles the in-process notification helper, which posts from this app's
+/// bundle so macOS shows its icon and honours its alert style.
+fn macos_notifier() {
+    // An absolute path: a build script's working directory is the package root
+    // in cargo, but nothing below this line should depend on that.
+    let source = format!(
+        "{}/src/notify_macos.m",
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")
+    );
+    cc::Build::new()
+        .file(&source)
+        .flag("-fobjc-arc")
+        .compile("tray_notify");
+    for framework in ["UserNotifications", "AppKit", "Foundation"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rerun-if-changed=src/notify_macos.m");
 }

@@ -33,7 +33,10 @@ pub struct Metadata {
     pub image: String,
     pub dependencies: String,
     pub about_url: String,
+    /// The tag exactly as written, for the dump and the snapshot.
     pub drop_types: String,
+    /// The same value split into its entries: a drop type per item.
+    pub droptypes: Vec<String>,
     pub schedule: String,
     pub plugin_type: String,
     pub hide_about: bool,
@@ -66,6 +69,7 @@ impl Default for Metadata {
             dependencies: String::new(),
             about_url: String::new(),
             drop_types: String::new(),
+            droptypes: Vec::new(),
             schedule: String::new(),
             plugin_type: "Executable".to_string(),
             hide_about: false,
@@ -108,7 +112,15 @@ pub fn parse(script: &str) -> Metadata {
             "image" => metadata.image = value.trim().to_string(),
             "dependencies" => metadata.dependencies = value.trim().to_string(),
             "abouturl" => metadata.about_url = value.trim().to_string(),
-            "droptypes" => metadata.drop_types = value.trim().to_string(),
+            "droptypes" => {
+                metadata.drop_types = value.trim().to_string();
+                metadata.droptypes = value
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             "schedule" => metadata.schedule = value.trim().to_string(),
             "type" => {
                 if !value.trim().is_empty() {

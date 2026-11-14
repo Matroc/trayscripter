@@ -25,6 +25,7 @@ fn request(root: &Path, name: &str, cancel: Arc<AtomicBool>) -> StreamRequest {
         cancel,
         data_root: Some(root.join(".data")),
         cache_root: Some(root.join(".cache")),
+        url_env: std::collections::BTreeMap::new(),
     }
 }
 
@@ -248,6 +249,7 @@ fn an_unstartable_plugin_ends_with_an_error() {
         cancel: Arc::new(AtomicBool::new(false)),
         data_root: Some(root.join(".data")),
         cache_root: Some(root.join(".cache")),
+        url_env: std::collections::BTreeMap::new(),
     };
     let (rx, _, _) = start(req);
     let events = drain(&rx);

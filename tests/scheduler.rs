@@ -246,7 +246,8 @@ fn set_plugin_reparses_the_schedule_and_drops_process_state() {
     *state.child.lock().unwrap() = Some(trayscripter::runner::ChildHandle { seq: 1, pid: 1 });
     #[cfg(unix)]
     {
-        let mut child = std::process::Command::new("/bin/cat")
+        // By name, so a system without `/bin/cat` (NixOS has none) still runs it.
+        let mut child = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();

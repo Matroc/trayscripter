@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::sync::{mpsc, Arc, Mutex};
@@ -39,6 +41,9 @@ pub struct RunRequest<'a> {
     pub cancel: Arc<AtomicBool>,
     pub data_root: Option<PathBuf>,
     pub cache_root: Option<PathBuf>,
+    /// Environment a `refreshplugin` URL passed, which outranks the standard
+    /// variables for this run.
+    pub url_env: BTreeMap<String, String>,
 }
 
 pub struct RunResult {
@@ -54,8 +59,8 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         return cancelled_result();
     }
 
-    let mut command = match prepared_command(req, Stdio::null()) {
-        Ok(command) => command,
+    let mut prepared = match prepared_command(req, Stdio::null()) {
+        Ok(prepared) => prepared,
         Err(e) => {
             return RunResult {
                 stdout: String::new(),
@@ -67,7 +72,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         }
     };
 
-    let mut child = match command.spawn() {
+    let mut child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(e) => {
             return RunResult {
@@ -79,6 +84,9 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
             };
         }
     };
+    if let Some(body) = prepared.stdin_body.take() {
+        write_stdin_body(&mut child, &body);
+    }
 
     let pid = child.id();
     store_slot(child_slot, req.seq, pid);
@@ -217,8 +225,12 @@ pub(crate) fn finish_readers(readers: Readers, pid: u32, plugin_id: &str, what: 
 /// Build the child command of a run: executable, working directory, stdin
 /// plumbing, environment and process group. Shared by one-shot runs and
 /// streamable plugins.
-pub(crate) fn prepared_command(req: &RunRequest, stdin: Stdio) -> Result<Command, String> {
-    let mut command = build_command(req)?;
+pub(crate) fn prepared_command(
+    req: &RunRequest,
+    stdin: Stdio,
+) -> Result<crate::exec::Prepared, String> {
+    let mut prepared = build_command(req)?;
+    let command = &mut prepared.command;
 
     let data = data_dir_with(req.plugin, req.data_root.as_deref());
     let cache = cache_dir_with(req.plugin, req.cache_root.as_deref());
@@ -252,6 +264,9 @@ pub(crate) fn prepared_command(req: &RunRequest, stdin: Stdio) -> Result<Command
     ) {
         command.env(key, value);
     }
+    for (key, value) in &req.url_env {
+        command.env(key, value);
+    }
     for (key, value) in build_variables(req.plugin) {
         if command.get_envs().any(|(k, _)| k == key.as_str()) {
             continue;
@@ -273,7 +288,24 @@ pub(crate) fn prepared_command(req: &RunRequest, stdin: Stdio) -> Result<Command
         command.process_group(0);
     }
 
-    Ok(command)
+    // The body is the child's input when the environment command asked for it
+    // there, so it owns stdin instead of the caller's choice.
+    if prepared.stdin_body.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    Ok(prepared)
+}
+
+/// Give a started child the script on its stdin, then close the pipe so it sees
+/// the end. Only a `{stdin}` environment command arranges this.
+pub(crate) fn write_stdin_body(child: &mut Child, body: &str) {
+    use std::io::Write;
+    let Some(mut stdin) = child.stdin.take() else {
+        return;
+    };
+    if let Err(e) = stdin.write_all(body.as_bytes()) {
+        log::warn!("cannot give the script to the child on stdin: {e}");
+    }
 }
 
 fn cancelled_result() -> RunResult {
@@ -494,106 +526,20 @@ pub fn build_variables(plugin: &Plugin) -> BTreeMap<String, String> {
     plugin::effective_variables(plugin)
 }
 
-fn build_command(req: &RunRequest) -> Result<Command, String> {
-    #[cfg(unix)]
-    {
-        unix_command(req)
+fn build_command(req: &RunRequest) -> Result<crate::exec::Prepared, String> {
+    let key = crate::plugin::environment_key(&req.plugin.display_path);
+    let launch = req.cfg.environment(req.cfg.plugin_environment(&key)).script;
+    let dirs = launch.dirs();
+    crate::exec::Environment {
+        template: launch.body,
+        command: launch.command,
+        script: &req.plugin.entry,
+        cwd: req.plugin.working_dir(),
+        args: &req.item_args,
+        dirs: &dirs,
+        login: req.plugin.metadata.run_in_bash,
     }
-    #[cfg(windows)]
-    {
-        windows_command(req)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = req;
-        Err("unsupported platform".to_string())
-    }
-}
-
-#[cfg(unix)]
-fn unix_command(req: &RunRequest) -> Result<Command, String> {
-    let script = req.plugin.entry.to_string_lossy().to_string();
-    if req.plugin.metadata.run_in_bash {
-        let shell = if !req.cfg.shell.trim().is_empty() {
-            req.cfg.shell.clone()
-        } else {
-            std::env::var("SHELL")
-                .ok()
-                .filter(|shell| !shell.is_empty())
-                .unwrap_or_else(|| "/bin/sh".to_string())
-        };
-        let basename = Path::new(&shell)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let mut words = vec![shell_quote(&script)];
-        for arg in &req.item_args {
-            words.push(shell_quote(arg));
-        }
-        let cmd = words.join(" ");
-        let mut command = Command::new(&shell);
-        if matches!(basename.as_str(), "bash" | "zsh" | "fish") {
-            command.args(["-l", "-c", &cmd]);
-        } else {
-            command.args(["-c", &cmd]);
-        }
-        Ok(command)
-    } else {
-        let mut command = Command::new(&req.plugin.entry);
-        command.args(&req.item_args);
-        Ok(command)
-    }
-}
-
-#[cfg(windows)]
-fn windows_command(req: &RunRequest) -> Result<Command, String> {
-    let shebang = first_line(&req.plugin.entry);
-    if let Some(line) = shebang {
-        let mut parts = line.trim_start_matches("#!").split_whitespace();
-        if let Some(interpreter) = parts.next() {
-            if let Some(path) = crate::platform::find_executable(interpreter) {
-                let extension = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let mut command = if matches!(extension.as_str(), "cmd" | "bat") {
-                    let mut command = Command::new("cmd");
-                    command.arg("/C").arg(&path);
-                    crate::platform::hide_console(&mut command);
-                    command
-                } else {
-                    Command::new(&path)
-                };
-                command.arg(&req.plugin.entry);
-                command.args(&req.item_args);
-                return Ok(command);
-            }
-        }
-    }
-    let bash = req.cfg.windows_bash.trim();
-    if bash.is_empty() {
-        return Err("plugin has no runnable interpreter: set windows_bash".into());
-    }
-    let mut words = vec![shell_quote(&req.plugin.entry.to_string_lossy())];
-    for arg in &req.item_args {
-        words.push(shell_quote(arg));
-    }
-    let mut command = Command::new(bash);
-    command.args(["-c", &words.join(" ")]);
-    crate::platform::hide_console(&mut command);
-    Ok(command)
-}
-
-#[cfg(windows)]
-fn first_line(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut buffer = [0u8; 4096];
-    let mut file = std::fs::File::open(path).ok()?;
-    let read = file.read(&mut buffer).ok()?;
-    let text = String::from_utf8_lossy(&buffer[..read]);
-    text.lines().next().map(str::to_string)
+    .prepare(&crate::exec::launcher_dir(req.cache_root.as_deref()))
 }
 
 pub fn shell_quote(value: &str) -> String {
@@ -656,42 +602,6 @@ mod tests {
         assert_eq!(slot.lock().unwrap().unwrap().seq, 7);
         store_slot(&slot, 8, 43);
         assert_eq!(slot.lock().unwrap().unwrap().seq, 8);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_shebang_and_missing_bash_are_diagnosed() {
-        let dir = std::env::temp_dir().join(format!("trayscripter-win-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let entry = dir.join("p.1m.sh");
-        std::fs::write(&entry, "#!/usr/bin/env python3\nprint('x')\n").unwrap();
-        let plugin = crate::plugin::fixture_plugin(&entry.to_string_lossy(), &dir, None);
-        let config = Config {
-            windows_bash: String::new(),
-            ..Config::default()
-        };
-        let request = RunRequest {
-            plugin: &plugin,
-            reason: RefreshReason::Manual,
-            cfg: &config,
-            theme: Theme::Light,
-            item_args: Vec::new(),
-            seq: 1,
-            cancel: Arc::new(AtomicBool::new(false)),
-            data_root: None,
-            cache_root: None,
-        };
-        let error = windows_command(&request).unwrap_err();
-        assert_eq!(
-            error,
-            "plugin has no runnable interpreter: set windows_bash"
-        );
-        assert_eq!(
-            first_line(&entry).as_deref(),
-            Some("#!/usr/bin/env python3")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

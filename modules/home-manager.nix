@@ -36,6 +36,17 @@ in {
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       xdg.configFile."trayscripter/config.toml".source = configFile;
 
+      # The handler entry a browser and the desktop read. `--url` hands the URL
+      # to the running tray, so the handler needs no session of its own.
+      xdg.dataFile."applications/trayscripter-url.desktop".text = ''
+        [Desktop Entry]
+        Type=Application
+        Name=trayscripter URL handler
+        Exec=${package}/bin/trayscripter --url %u
+        NoDisplay=true
+        MimeType=x-scheme-handler/trayscripter;
+      '';
+
       systemd.user.services.trayscripter = {
         Unit = {
           Description = "trayscripter tray app";
@@ -53,10 +64,27 @@ in {
     (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
       home.file."Library/Application Support/trayscripter/config.toml".source = configFile;
 
+      # The scheme lives in the bundle's Info.plist, so the bundle has to be in
+      # place and LaunchServices has to be told about it. Running the bundle's
+      # wrapper with `--register-scheme` would check the wrapper's own path
+      # against the bundle, so `lsregister` is called directly.
+      home.file."Applications/Trayscripter.app".source =
+        "${package}/Applications/Trayscripter.app";
+      home.activation.trayscripterScheme = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+          -f "${config.home.homeDirectory}/Applications/Trayscripter.app" || true
+        # The launch agent below runs the store copy, which is the bundle whose
+        # identity macOS must know for its notifications and its scheme.
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+          -f "${package}/Applications/Trayscripter.app" || true
+      '';
+
       launchd.agents.trayscripter = {
         enable = true;
         config = {
-          ProgramArguments = [ "${package}/bin/trayscripter" ];
+          # The bundle's own executable, so LaunchServices delivers a scheme
+          # URL to this running process instead of starting a second tray.
+          ProgramArguments = [ "${package}/Applications/Trayscripter.app/Contents/MacOS/trayscripter" ];
           RunAtLoad = true;
           KeepAlive = { SuccessfulExit = false; };
           StandardOutPath = "${config.home.homeDirectory}/Library/Logs/trayscripter.log";

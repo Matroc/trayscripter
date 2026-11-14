@@ -2,7 +2,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use trayscripter::config::{self, Config, Override, Overrides};
+use trayscripter::config::{self, Config, Environment, Override, Overrides};
 use trayscripter::plugin;
 
 #[test]
@@ -11,6 +11,7 @@ fn defaults_without_a_file() {
     let config = Config::load_with_default(None, &dir.join("config.toml")).unwrap();
     assert_eq!(config.timeout_secs, 120);
     assert!(config.auto_chmod);
+    assert!(!config.tray_compact);
     assert_eq!(config.plugin_dirs.len(), 1);
 }
 
@@ -171,41 +172,83 @@ fn discover_uses_configured_root() {
 }
 
 #[test]
-fn terminal_defaults_to_the_platform_template() {
+fn the_launch_templates_default_to_the_platform_ones() {
     let dir = common::temp_dir("config-terminal-default");
     let path = dir.join("config.toml");
     common::write_raw(&path, "timeout_secs = 5\n");
     let config = Config::load(Some(&path)).unwrap();
+    let default = &config.environments[0];
+    assert!(default.is_default());
+    assert_eq!(config.environments.len(), 1);
     assert_eq!(
-        config.terminal,
-        trayscripter::platform::default_terminal_command()
+        default.command,
+        trayscripter::platform::default_environment_command()
     );
-    assert!(config.terminal.contains("{script}"));
-    assert!(config.terminal_defaulted);
+    assert_eq!(
+        default.script,
+        trayscripter::platform::default_environment_script()
+    );
+    assert_eq!(
+        config.presentation_command,
+        trayscripter::platform::default_presentation_command()
+    );
+    assert!(config.presentation_command.contains("{launcher}"));
+    assert!(default.action_uses_environment);
+    assert!(config.validate_templates().is_ok());
 }
 
 #[test]
-fn an_explicit_terminal_is_kept() {
+fn an_explicit_template_is_kept() {
     let dir = common::temp_dir("config-terminal-explicit");
     let path = dir.join("config.toml");
-    common::write_raw(&path, "terminal = \"alacritty -e {script}\"\n");
+    common::write_raw(
+        &path,
+        "presentation_command = \"alacritty -e {launcher}\"\n\
+         \n\
+         [[environments]]\n\
+         name = \"Default\"\n\
+         command = \"wsl -- sh {launcher_posix}\"\n",
+    );
     let config = Config::load(Some(&path)).unwrap();
-    assert_eq!(config.terminal, "alacritty -e {script}");
-    assert!(!config.terminal_defaulted);
+    assert_eq!(config.presentation_command, "alacritty -e {launcher}");
+    assert_eq!(
+        config.environment(None).script.command,
+        "wsl -- sh {launcher_posix}"
+    );
 }
 
+/// A template with an unknown placeholder cannot run anything, so it is
+/// replaced by the platform default instead of failing every plugin the same
+/// way.
 #[test]
-fn an_empty_terminal_normalises_to_the_default() {
+fn a_broken_template_normalises_to_the_default() {
     let mut config = Config {
-        terminal: "   ".into(),
+        presentation_command: "open -a Terminal".into(),
+        presentation_script: "{command}".into(),
+        environments: vec![Environment {
+            command: "bash {bogus}".into(),
+            action_script: "{run}".into(),
+            ..Environment::default_entry()
+        }],
         ..Config::default()
     };
     config.normalize();
+    let default = &config.environments[0];
     assert_eq!(
-        config.terminal,
-        trayscripter::platform::default_terminal_command()
+        default.command,
+        trayscripter::platform::default_environment_command()
     );
-    assert!(config.terminal_defaulted);
+    assert_eq!(
+        config.presentation_command,
+        trayscripter::platform::default_presentation_command()
+    );
+    assert_eq!(
+        config.presentation_script,
+        trayscripter::platform::default_presentation_script()
+    );
+    // `{command}` belongs to the environment layer, so the action body loses it.
+    assert!(default.action_script.is_empty());
+    assert!(config.validate_templates().is_ok());
 }
 
 #[test]
@@ -222,20 +265,27 @@ fn an_empty_plugin_dir_list_restores_the_default() {
 }
 
 #[test]
-fn a_terminal_without_the_script_placeholder_is_rejected() {
-    assert!(!trayscripter::terminal::valid_template("open -a Terminal"));
-    assert!(trayscripter::terminal::valid_template(
-        "open -a Terminal {script}"
-    ));
-    assert!(trayscripter::platform::default_terminal_command().contains("{script}"));
+fn a_presentation_command_without_the_launcher_is_rejected() {
+    let mut config = Config {
+        presentation_command: "open -a Terminal {cwd}".into(),
+        ..Config::default()
+    };
+    assert_eq!(
+        config.validate_templates().unwrap_err(),
+        "presentation_command must contain {launcher}"
+    );
+    config.normalize();
+    assert!(config.presentation_command.contains("{launcher}"));
+    assert!(config.validate_templates().is_ok());
 }
 
 #[test]
-fn writing_a_config_round_trips_and_hides_the_defaulted_flag() {
+fn writing_a_config_round_trips_the_templates() {
     let dir = common::temp_dir("config-write");
     let path = dir.join("config.toml");
     let config = Config {
-        terminal: "my-terminal -e {script}".into(),
+        presentation_command: "my-terminal -e {launcher}".into(),
+        tray_compact: true,
         overrides: vec![Override {
             path: "**/*.off.sh".into(),
             enabled: Some(false),
@@ -244,10 +294,11 @@ fn writing_a_config_round_trips_and_hides_the_defaulted_flag() {
     };
     config.write_to(&path).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("terminal = "), "{text}");
-    assert!(!text.contains("terminal_defaulted"), "{text}");
+    assert!(text.contains("presentation_command = "), "{text}");
+    assert!(!text.contains("launch_defaults"), "{text}");
     let reloaded = Config::load(Some(&path)).unwrap();
-    assert_eq!(reloaded.terminal, config.terminal);
+    assert_eq!(reloaded.presentation_command, config.presentation_command);
+    assert!(reloaded.tray_compact);
     assert_eq!(reloaded.overrides.len(), 1);
     assert_eq!(reloaded.overrides[0].enabled, Some(false));
     #[cfg(unix)]
@@ -256,4 +307,268 @@ fn writing_a_config_round_trips_and_hides_the_defaulted_flag() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+/// The rich menu's shadow is a choice with a platform default: `auto` is off on
+/// macOS (its transparent windows draw a hairline at a faint shadow's edge).
+/// A script written for Linux assumes `grep`, `sed` and friends; the directories
+/// that hold them are prepended to a script's `PATH` only, and the separator is
+/// the platform's own.
+#[test]
+fn the_environment_path_splits_on_the_platform_separator() {
+    let config = Config {
+        environments: vec![Environment {
+            path: " C:/msys64/usr/bin ;; C:\\Tools\\bin; ".to_string(),
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    assert_eq!(
+        config.environment(None).script.dirs_with(';'),
+        vec![
+            std::path::PathBuf::from("C:/msys64/usr/bin"),
+            std::path::PathBuf::from("C:\\Tools\\bin"),
+        ]
+    );
+    let unix = Config {
+        environments: vec![Environment {
+            path: " /a/bin: /b/bin :".to_string(),
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    assert_eq!(
+        unix.environment(None).script.dirs_with(':'),
+        vec![
+            std::path::PathBuf::from("/a/bin"),
+            std::path::PathBuf::from("/b/bin"),
+        ]
+    );
+    assert!(Config::default().environment(None).script.dirs().is_empty());
+}
+
+/// A `bash=` action reuses the environment's pair unless it is switched off,
+/// and a blank override field still inherits.
+#[test]
+fn actions_inherit_the_environment_unless_they_override_it() {
+    let inherited = Config {
+        environments: vec![Environment {
+            command: "docker run {launcher}".into(),
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    let spec = inherited.environment(None);
+    assert_eq!(spec.action.command, spec.script.command);
+
+    let overridden = Config {
+        environments: vec![Environment {
+            action_uses_environment: false,
+            action_command: "docker run {launcher}".into(),
+            action_script: "#!/bin/sh\nexec {script}\n".into(),
+            path: "/opt/bin".into(),
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    let spec = overridden.environment(None);
+    assert_eq!(spec.action.command, "docker run {launcher}");
+    assert_eq!(spec.action.body, "#!/bin/sh\nexec {script}\n");
+    assert_eq!(spec.action.path, "/opt/bin");
+
+    let half = Config {
+        environments: vec![Environment {
+            action_uses_environment: false,
+            action_command: "   ".into(),
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    let spec = half.environment(None);
+    assert_eq!(spec.action.command, spec.script.command);
+    assert_eq!(spec.action.body, spec.script.body);
+}
+
+/// The default entry and a named one, with a mapping: what the file holds has
+/// to come back unchanged, mapping included.
+#[test]
+fn environments_round_trip_through_toml() {
+    let dir = common::temp_dir("config-environments");
+    let path = dir.join("config.toml");
+    let mut docker = Environment::default_entry();
+    docker.name = "docker".into();
+    docker.command = "docker run {launcher}".into();
+    docker.script = "#!/bin/sh\nexec {script}\n".into();
+    let config = Config {
+        environments: vec![Environment::default_entry(), docker],
+        plugin_environments: [("overview".to_string(), "docker".to_string())].into(),
+        ..Config::default()
+    };
+    config.write_to(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[[environments]]"), "{text}");
+    assert!(text.contains("[plugin_environments]"), "{text}");
+    let loaded = Config::load(Some(&path)).unwrap();
+    assert_eq!(loaded.environments, config.environments);
+    assert!(loaded.environments[0].is_default());
+    assert_eq!(loaded.plugin_environment("overview"), Some("docker"));
+}
+
+/// A mapping is a name, so one that names nothing leaves the plugin in the
+/// default environment rather than failing its every run.
+#[test]
+fn an_unknown_environment_mapping_falls_back_to_the_default() {
+    let mut config = Config {
+        plugin_environments: [("a".to_string(), "nope".to_string())].into(),
+        ..Config::default()
+    };
+    config.normalize();
+    assert_eq!(config.plugin_environment("a"), None);
+    assert_eq!(
+        config.environment(Some("nope")).script.command,
+        config.environment(None).script.command
+    );
+}
+
+#[test]
+fn environment_lookup_is_case_insensitive() {
+    let mut docker = Environment::default_entry();
+    docker.name = "docker".into();
+    docker.command = "docker run {launcher}".into();
+    let config = Config {
+        environments: vec![Environment::default_entry(), docker],
+        ..Config::default()
+    };
+    assert_eq!(
+        config.environment(Some("DOCKER")).script.command,
+        "docker run {launcher}"
+    );
+    assert!(config.environment_named("DoCkEr").is_some());
+    assert!(config.environment_named("nope").is_none());
+}
+
+/// `environments[0]` is what a plugin gets, so a file without a default entry
+/// gains one, first.
+#[test]
+fn a_missing_default_environment_is_added_first() {
+    let mut docker = Environment::default_entry();
+    docker.name = "docker".into();
+    let mut config = Config {
+        environments: vec![docker],
+        ..Config::default()
+    };
+    config.normalize();
+    assert_eq!(config.environments.len(), 2);
+    assert!(config.environments[0].is_default());
+    assert_eq!(config.environments[1].name, "docker");
+}
+
+/// A name the page and the mapping cannot use is refused with the reason, so
+/// the person who typed it knows what to change.
+#[test]
+fn invalid_environment_names_are_refused() {
+    let long = "a".repeat(65);
+    let cases = [
+        (String::new(), "an environment needs a name".to_string()),
+        (
+            "Default".to_string(),
+            "\"Default\" is a reserved environment name".to_string(),
+        ),
+        (
+            long.clone(),
+            format!("an environment name is too long: {long}"),
+        ),
+        (
+            "a\nb".to_string(),
+            "an environment name must not contain control characters: \"a\\nb\"".to_string(),
+        ),
+        (
+            "docker".to_string(),
+            "environment names must be unique: docker".to_string(),
+        ),
+    ];
+    for (name, expected) in cases {
+        let mut config = named_config("docker");
+        config.environments.push(environment(&name));
+        assert_eq!(
+            config.validate_templates().unwrap_err(),
+            expected,
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_template_inside_an_environment_names_it() {
+    let mut config = named_config("docker");
+    config.environments[1].command = "x {run}".into();
+    let error = config.validate_templates().unwrap_err();
+    assert!(
+        error.starts_with("environment \"docker\": command: unknown placeholder {run}"),
+        "{error}"
+    );
+}
+
+/// A mapping is a name, so it follows a plugin's rename, and a removed plugin
+/// loses it.
+#[test]
+fn plugin_environment_mappings_move_and_drop() {
+    let mut config = Config::default();
+    assert!(config.set_plugin_environment("a", Some("docker")));
+    assert_eq!(config.plugin_environment("a"), Some("docker"));
+    // Writing the same mapping again changes nothing, so nothing is written.
+    assert!(!config.set_plugin_environment("a", Some("docker")));
+    assert!(config.set_plugin_environment("a", None));
+    assert_eq!(config.plugin_environment("a"), None);
+
+    assert!(config.set_plugin_environment("a", Some("docker")));
+    assert!(config.rename_plugin_environment("a", "b"));
+    assert_eq!(config.plugin_environment("a"), None);
+    assert_eq!(config.plugin_environment("b"), Some("docker"));
+    assert!(!config.rename_plugin_environment("missing", "c"));
+
+    assert!(config.forget_plugin_environment("b"));
+    assert_eq!(config.plugin_environment("b"), None);
+    assert!(!config.forget_plugin_environment("b"));
+}
+
+fn environment(name: &str) -> Environment {
+    Environment {
+        name: name.to_string(),
+        ..Environment::default_entry()
+    }
+}
+
+/// The default entry, one named `docker`, and no mappings.
+fn named_config(name: &str) -> Config {
+    let mut entry = environment(name);
+    entry.command = "docker run {launcher}".into();
+    Config {
+        environments: vec![Environment::default_entry(), entry],
+        ..Config::default()
+    }
+}
+
+#[test]
+fn menu_shadow_is_normalised_and_has_a_platform_default() {
+    let dir = common::temp_dir("config-shadow");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_shadow = \" OFF \"\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.menu_shadow, "off");
+    assert!(!config.menu_shadow_enabled());
+
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_shadow = \"on\"\n");
+    assert!(Config::load(Some(&path)).unwrap().menu_shadow_enabled());
+
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "menu_shadow = \"sometimes\"\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.menu_shadow, "auto");
+    assert_eq!(
+        config.menu_shadow_enabled(),
+        !cfg!(target_os = "macos"),
+        "auto is off on macOS and on elsewhere"
+    );
 }

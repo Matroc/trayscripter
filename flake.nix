@@ -31,6 +31,21 @@
           pkgs.xorg.libXi
           pkgs.xorg.libXrandr
         ];
+        # macOS registers a URL scheme through a bundle's `Info.plist`, and the
+        # bundle is what LaunchServices activates, so the package ships a
+        # `Trayscripter.app`. The same script the release workflow uses writes
+        # it, so there is one bundle definition.
+        postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+          bash ./scripts/bundle-macos.sh "$out/bin/trayscripter" "$out/Applications"
+        '';
+        # `fixupPhase` rewrites the binary (strip, install_name_tool), which
+        # invalidates a signature made in `postInstall`; sign the assembled
+        # bundle last. macOS's notification center refuses an unsigned app.
+        # Signed absolutely: a Nix build's PATH does not carry /usr/bin, and an
+        # unsigned bundle is refused by `UNUserNotificationCenter`.
+        postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+          /usr/bin/codesign --force --sign - "$out/Applications/Trayscripter.app"
+        '';
       };
     in {
       packages = forAll (pkgs:

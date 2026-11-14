@@ -13,7 +13,8 @@ trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their
 | M1 — native tray app | Discovery, parser, metadata, variables, runner, scheduler, tray, native menus, actions, packaging, process documents | accepted |
 | M2 — configuration UI and terminal launching | Configuration page served over the control protocol, central log file, plugin add/remove/disable/enable, parser diagnostics, raw output and log views, `terminal=true` launching through a command template | accepted |
 | M3 — plugin runtime, variables form, hotkeys | Cron schedules, streamable plugins, editable variables form, global hotkeys | accepted |
-| M4 — webview windows and the rich renderer | Styled text spans, rich menu surface, embedded `webview=true` windows, `menu_renderer`/`menu_backdrop` configuration, inspection commands | awaiting acceptance |
+| M4 — webview windows and the rich renderer | Styled text spans, rich menu surface, embedded `webview=true` windows, `menu_renderer`/`menu_backdrop` configuration, inspection commands | accepted |
+| M5 — compatibility surface | `trayscripter://` URL verbs and registration, ephemeral plugins, notifications, the six deferred menu parameters, a manual acceptance guide with demo plugins | awaiting review |
 | Later milestones | Not defined or scheduled | — |
 
 Milestone states are `in progress`, `awaiting review`, `awaiting acceptance`, `accepted`. A milestone moves to `awaiting review` at hand-off, to `awaiting acceptance` after the review phase passes, and to `accepted` after the user accepts. Features outside the current milestone are `planned (unscheduled)` and carry no milestone.
@@ -27,23 +28,23 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Output parsing: header/body split, `---`, `--` nesting, parameter tokeniser, quoting | implemented | M1 | `cargo test --test parse --test params` |
 | Discovery: plugin dirs, `.swiftbarignore`, hidden files, `.off`/`.disabled`, bundles, symlink cycles | implemented | M1 | `cargo test --test discovery` |
 | Plugin lifecycle: add to the managed directory, disable/enable by `.disabled` suffix from menus and the window, permanent remove, disabled listing, legacy `state.json` migration | implemented | M2 | `cargo test --test lifecycle --test menu` |
-| Parser diagnostics: unterminated quotes, missing `=`, empty keys, invalid or negative `length`, indentation jumps, with 1-based line numbers | implemented | M2 | `cargo test --test parse --test dump` |
+| Parser diagnostics: unterminated quotes, missing `=`, empty keys, invalid or negative `length`, indentation jumps, malformed `sfconfig`/`sfvalue` render hints, with 1-based line numbers. The window shows them under the stdout, whose offending lines are shaded; a menu whose plugin has any starts with `N problems with this plugin`, which opens the window on that plugin's `Output & logs` | implemented | M2/M5 | `cargo test --test parse --test dump --test menu`; manual guide §M1/§M2 |
 | Central log file on every platform, session ring buffer, plugin-scoped log records | implemented | M2 | `cargo test --test logging` |
-| Configuration UI: web page with `Plugins`/`Settings`/`Logs`, forms for every configuration field, raw output, diagnostics, logs, tray preview | implemented | M2 | `cargo test --test cli`; `--render-settings`; HTTP harness in `docs/development-environment.md` |
+| Configuration UI: web page with `Plugins`/`Settings`/`Logs`, forms for every configuration field, and per-plugin `Status` (rename: name, interval and enabled state as one file-name edit), `Output & logs` (numbered stdout with the offending lines shaded, diagnostics beneath it, parsed output, plugin logs), `Source`, `Info` and `Variables`; the viewport/scale report sits in `Logs` | implemented | M2/M5 | `cargo test --test cli --test parse --lib`; `--render-settings`; HTTP harness in `docs/development-environment.md`; manual guide §M2 |
 | Loopback control protocol between the tray app and the UI process | implemented | M2 | `cargo test` (unit tests in `control`) |
 | `terminal=true` launching through the `terminal` command template | implemented | M2 | `cargo test` (unit tests in `terminal`); manual desktop run |
 | Interval parsing from file/bundle names (minimum across components) | implemented | M1 | `cargo test --test discovery` |
 | Metadata tags `<xbar.*>`, `<swiftbar.*>` | implemented | M1 | `cargo test --test metadata` |
 | `<xbar.var>`/`<swiftbar.var>` declarations, defaults, vars file, environment precedence | implemented | M1 | `cargo test --test metadata` |
 | Metadata prefixes `xbar.`, `swiftbar.` and `trayscripter.` are interchangeable; `refreshOnOpen` and `refreshDelay` menu-open behaviour | implemented | M2 | `cargo test --test metadata --lib` |
-| Runner: Unix login shell, Windows shebang/`windows_bash`, environment contract, timeout, output caps | implemented | M1 | `cargo test --test runner` |
+| Runner: environment templates (layer, candidates, path), environment contract, timeout, output caps | implemented | M1 | `cargo test --test runner --test exec` |
 | Scheduler: intervals, cycle tick, refresh reasons, disable/enable, theme polling | implemented | M1 | `cargo test --test scheduler` |
 | Native menus: order, IDs, item mapping, checkmarks, icons, accelerators | implemented | M1 | `cargo test --test menu` |
 | Actions: `href`, `bash`/`shell`, `paramN`, `stdin=` for streamable plugins, `refresh`, `terminal=false`, `webview=true` external fallback | implemented | M1 | `cargo test --test menu --lib` |
 | Tray: one icon per plugin, macOS native title, Linux/Windows pixmap title, tooltips, error state | implemented | M1 | `cargo test --test tray_render`; manual desktop run |
 | App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, plugin Disable list and Manage window entry | implemented | M1 | `cargo test --test menu`; manual desktop run |
 | Phosphor symbol table, SF-name aliases, image/templateImage decoding | implemented | M1 | `cargo test --test icons` |
-| Packaging: Nix flake, home-manager module, GitHub release workflow | implemented | M1 | file inspection; user-run Nix checks |
+| Packaging: Nix flake, home-manager module, GitHub release workflow, `scripts/bundle-macos.sh` (macOS bundle) | implemented | M1 | file inspection; user-run Nix checks; `sh -n scripts/bundle-macos.sh` |
 | Styled text spans: ANSI colours, markdown emphasis, symbol and emoji tokens, `length` truncation | implemented | M4 | `cargo test --test parse --test dump` |
 | `color`, `sfcolor*`, `font`, `size`, `md`, `tooltip`, `badge` | implemented | M4 | rendered by the webview popup; native menus ignore them |
 | Rich dropdown / webview popup (`menu_renderer = "auto"`/`"rich"`) | implemented | M4 | `cargo test --test menu --lib`; `--render-menu`; X11 harness in `docs/development-environment.md` |
@@ -53,11 +54,15 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Cron scheduling: `<swiftbar.schedule>` five-field expressions with `\|` alternatives, next occurrence in local time, filename interval as fallback | implemented | M3 | `cargo test --lib --test scheduler` |
 | Configuration UI | implemented | M2 | web page served on loopback, embedded by `wry` (its own GTK process on Linux) |
 | Streamable plugins: `<swiftbar.type>streamable</swiftbar.type>`, one long-lived child, `~~~` frame separators, `stdin=` writes | implemented | M3 | `cargo test --lib --test stream` (Unix only); manual desktop run |
-| Terminal launching (`terminal=true`) | implemented | M2 | command template with `{script}`/`{cwd}`; falls back to headless |
+| Terminal launching (`terminal=true`): presentation templates wrap environment templates | implemented | M2 | `cargo test --test terminal`; falls back to headless |
 | Global hotkeys: `shortcut=` registered through `global-hotkey` on X11 and through `org.freedesktop.portal.GlobalShortcuts` on Wayland; `--trigger` for compositors that grant no shortcuts, performing the same action as a click | implemented | M3/M4 | `cargo test --lib --test menu --test cli`; portal test against a stand-in service; manual X11 run |
-| URL scheme, ephemeral plugins, notifications API | planned | unscheduled | none in M1 |
+| URL scheme: `trayscripter://<verb>?<query>` for refreshallplugins, refreshplugin, enableplugin, disableplugin, toggleplugin, addplugin, notify and setephemeralplugin, handled by the running tray; a row whose `href` names the scheme runs in-process; `--url` and `--register-scheme` | implemented | M5 | `cargo test --test url --test scheme`; manual guide §M5 |
+| `addplugin` from an `http(s)` source (downloaded with `ureq`) or from inline `content` with a `name` | implemented | M5 | `cargo test --test url`; manual guide §M5 |
+| `setephemeralplugin` from inline `content` or an `http(s)` `src`, with `exitafter` expiry; the scripts live in a private directory that joins discovery for the run only | implemented | M5 | `cargo test --test url --test ephemeral`; manual guide §M5 |
+| Desktop notifications through the platform notifier, with `title`/`subtitle`/`body`/`href`/`silent` | implemented | M5 | `cargo test --test notify`; manual guide §M5 |
 | Native-menu badge and ANSI colours | deferred | — | native menus render none of it; the webview popup does |
-| `fold`, `alternate`, `sfconfig`, `sfvalue`, `dropTypes`, `alwaysVisible` | deferred | — | parsed or ignored |
+| `fold` (in-place expansion), `alternate` (Option-held rows), `sfconfig` (symbol gradient and scale), `sfvalue` (partial fill) | implemented | M5 | `cargo test --test menu --test metadata`; `--render-menu`; manual guide §M5 |
+| `alwaysVisible` and `dropTypes`: accepted and shown in the Info tab; neither has a surface here (no drop target, no always-visible promise to keep) | implemented | M5 | `cargo test --test menu --test metadata`; manual guide §M5 |
 | Sleep/wake timestamps, preferences UI, plugin repository, translations | deferred | — | none |
 | Shortcuts plugins, binary-plugin xattrs | not supported | — | outside the compatibility target |
 
@@ -108,7 +113,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `model.rs` | `Params`, `MenuLine`, `Span`, `Item`, `Output` and action helpers. |
 | `parse.rs` | Output splitting, parameter tokeniser, body tree, span pipeline. |
 | `metadata.rs` | `<xbar.*>`/`<swiftbar.*>` metadata, variable declarations, vars files. |
-| `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, legacy state migration. |
+| `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, rename (name, interval and state in one file-name edit), source reading, legacy state migration. |
 | `fsutil.rs` | Private directory/file creation helpers. |
 | `runner.rs` | Process construction, environment, timeout, output capture. |
 | `stream.rs` | Long-lived child of a streamable plugin, `~~~` framing, stdin slot. |
@@ -121,20 +126,24 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `tray/sni.rs` | Linux `StatusNotifierItem`: the item itself, its pixmap set and its published menu. |
 | `menu/mod.rs` | Menu model (pure data), row styling and its native conversion, plus id mapping. |
 | `menu/html.rs` | Menu model to the transparent surface's HTML: panels, rows, page script. |
-| `menu/action.rs` | Action pipeline. |
+| `menu/action.rs` | Action pipeline, including a row whose `href` names the app's own scheme. |
 | `webview.rs` | `webview=true` document requests, menu popup windows, `tao`/`wry` plumbing, placement arithmetic, the menu process's surface and backdrop decisions. |
 | `portal.rs` | The screen as a picture through `org.freedesktop.portal.Screenshot`, and the global-shortcut bindings through `org.freedesktop.portal.GlobalShortcuts`. |
 | `hotkey.rs` | Global `shortcut=` chord parsing, registration and lookup. |
+| `url.rs` | The `trayscripter://` grammar, the download an `src=` form performs, and the per-platform scheme registration. |
+| `ephemeral.rs` | The directory of scripts `setephemeralplugin` writes, their modes and their expiry. |
+| `notify.rs` | One notification, in the platform's own notifier. On macOS it is posted in-process by `src/notify_macos.m` (compiled into the binary), so the notification carries this app's icon and alert style and its `href` opens on a click; outside an app bundle there is no identity to post from and `osascript` is used instead. |
 | `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
 | `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
 | `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
 | `terminal.rs` | Action script generation and terminal command templates. |
-| `settings.rs` | Configuration page: the HTML shell, its stylesheet and script, and the form's field list. |
+| `settings.rs` | Configuration page: the HTML shell, its stylesheet and script, the form's field list, the per-plugin views (status form, output with diagnostics, source) and the one-second poll. |
 | `platform/mod.rs` | `cfg` dispatch for OS-specific operations. |
 | `platform/unix.rs` | `xdg-open`, OS version, terminal default. |
 | `platform/macos.rs` | URL opening, OS version, terminal default. |
 | `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
 | `build.rs` | Build-time Phosphor CSS to name/codepoint table. |
+| `scripts/bundle-macos.sh` | Writes `Trayscripter.app` around a built binary; used by the Nix package, the release workflow and the manual guide. |
 | `testdata/plugins/` | Fixtures used by tests and manual verification. |
 | `tests/` | Integration tests. |
 
@@ -205,11 +214,13 @@ A body item with no action and no children is rendered disabled. Callers use `mo
 
 The script is `plugin.entry`, with item arguments appended for item actions.
 
-- Unix, `run_in_bash=true` (default): the shell is `config.shell` when non-empty, else `$SHELL`, else `/bin/sh`. Arguments are `["-l", "-c", cmd]` when the shell basename is `bash`, `zsh` or `fish`, otherwise `["-c", cmd]`. `cmd` is the shell-quoted script followed by the shell-quoted arguments.
-- Unix, `run_in_bash=false`: the script is executed directly with its arguments.
-- Windows: the first line is read. If it starts with `#!` and names an absolute existing interpreter or one found on `PATH` (honouring `PATHEXT`), that interpreter runs with the script and arguments. Otherwise `windows_bash` is used. When it is empty the run fails with `plugin has no runnable interpreter: set windows_bash`.
+A run is composed from the environment pair: `environment_script` is the body that starts the script, `environment_command` is the argv template that body runs under, and `environment_path` is prepended to the child's `PATH`. Both templates are rendered by `src/exec.rs`, and the result is a launcher file under the cache directory (`trayscripter/run`), one per spawn because `{args}` varies per activation. Placeholders are rendered with POSIX shell quoting for a body, `cmd.exe` quoting for a Windows line, AppleScript string literals for an `osascript` body, and no quoting at all for an argv entry.
 
-The working directory is the bundle directory or the entry's parent. `stdin` is null.
+- Interpreter: `run_in_bash=true` (the default) names the login shell — `$SHELL`'s basename on Unix, `bash` on Windows — with `-l` for the shells that read their profile that way; the tray's own `PATH` is minimal, and the profile is where the user's comes from. `run_in_bash=false` (or a shebang that names an interpreter) uses the script's own first line: `{shebang}` is the interpreter name, `{shebang_abs}` its resolved path, `{shebang_raw}` the line itself. A shebang naming anything but a plain word is refused and `sh` is used, because the name goes into a shell command unquoted.
+- Candidates: the `;`-separated entries of `environment_command` are tried in order, the first whose program resolves through `environment_path` and `PATH` winning; an unresolvable or unparsable one is logged at debug and skipped. All failing is an error naming `environment_command`/`environment_path`. An empty command runs the launcher itself.
+- `{stdin}`: an argument that is exactly `{stdin}` is removed from the argv and marks that the body is written to the child's stdin before it is waited for. That is how `ssh user@host sh {stdin}` and `plink user@host sh {stdin}` receive a script without a local file; it is incompatible with a plugin that reads row input, because the body then owns stdin.
+
+The working directory is the bundle directory or the entry's parent. `stdin` is null unless the environment asked for the body there.
 
 Environment variables set for every run, overwriting inherited values:
 
@@ -283,7 +294,7 @@ The tooltip is `tooltip`, else the metadata title when non-empty, else the plugi
 
 Pixmap parameters:
 
-- `scale = primary_monitor.scale_factor().unwrap_or(2.0) * config.tray_scale`, clamped to `[1.0, 4.0]`.
+- `scale = primary_monitor.scale_factor().unwrap_or(2.0) * config.tray_scale`, clamped to `[1.0, 4.0]`. Each platform's tray fits the published bitmap into a slot of its own size, so the setting decides the resolution behind the icon, not its visible size; Linux publishes the set at 1×, 1.5× and 2× of it, and an icon-only line is trimmed to its ink so the glyph fills the slot.
 - `height = round(22.0 * scale)`, `font_px = round(15.0 * scale)`, baseline `= height * 0.78`.
 - Left and right padding `2.0 * scale`; maximum width `320.0 * scale`.
 - Text and inline symbols use `font_px`; a leading resolved symbol is drawn first.
@@ -377,7 +388,7 @@ A menu that carries formatting the native widgets cannot draw (`color`, `sfcolor
 
 The Linux item is owned directly (`tray/sni.rs`): it publishes the icon at three sizes for the host to pick from, and it decides `ItemIsMenu` from who presents the menu. Where the host presents it, `ItemIsMenu` is true, so a left click opens the menu — the host then calls `menu_about_to_show`, which is where the header action, `refreshOnOpen` and the menu-dwell timer run, the same work a click does elsewhere. Where the webview popup presents it, `ItemIsMenu` is false, so the left click arrives as `Activate` with the icon's screen position and the popup opens there. Changing the owner respawns the item, because `ItemIsMenu` is compiled into it.
 
-`menu::MenuModel` carries the styling alongside the widget fields in `EntryStyle`: the line's spans, `color`, `font`, `size`, `badge`, `tooltip`, `sfcolor`, one colour per inline symbol, and the `key=` text. `MenuModel::needs_rich` is true when any row or submenu is rich. Native widgets continue to use text, icon, enabled, checked and accelerator only, so a native menu is byte-for-byte what it was; the styling simply reaches no widget there.
+`menu::MenuModel` carries the styling alongside the widget fields in `EntryStyle`: the line's spans, `color`, `font`, `size`, `badge`, `tooltip`, `sfcolor`, one colour per inline symbol, the `key=` text, and that chord in the spelling the page matches key events against. The rich page answers a row's `key=` itself: the row carries `data-key` and the page's keydown handler activates the matching row, so an accelerator works in both renderers (the native menu hands the parsed one to its toolkit). `MenuModel::needs_rich` is true when any row or submenu is rich. Native widgets continue to use text, icon, enabled, checked and accelerator only, so a native menu is byte-for-byte what it was; the styling simply reaches no widget there.
 
 `menu::html` turns the model into a self-contained document: theme colours from `Theme`, one `.row` per entry with a check column, the icon as an inline PNG, the text as spans, then the badge and the shortcut; separators become `.sep`. `color`/`sfcolor` values of the form `light,dark` pick one by theme. An inline symbol is drawn as a CSS mask over its colour, so `sfcolorN` applies to symbol *N*. The popup is one monitor-sized surface: its window is sized to the monitor it covers (`monitor size / scale factor`), the page places the panels inside it, and a panel taller than the space scrolls (`max-height: calc(100vh - .62em)`). There is no per-row geometry in the app any more — the CSS owns it, in `em` around the desktop's own font size. A long label ellipsises instead of widening the window.
 
@@ -387,7 +398,7 @@ A rich menu is **one monitor-sized surface**, not a window per menu level. The w
 - `transparent` — always the transparent window, for a Linux session whose compositor is known to work.
 - `screenshot` — always grab the monitor when the menu opens and paint that behind the panels: the tray's portal picture on any surface, or the process's own X11 grab where the tray says a grab of this session is possible. A menu waits up to 900 ms for a grab in flight, so the first menu of a run is painted too. Until a picture has landed the surface is transparent and the compositor shows whatever it draws behind the window — the desktop, or nothing under a compositor that stops drawing beneath a fullscreen surface — because the engine's grey over a live desktop is worse than a moment of the desktop itself. The backdrop then no longer moves while the menu is open, which is the price of needing no compositor. An X11 screen is read through GDK, macOS (CoreGraphics, which needs the Screen Recording permission) and Windows (GDI) through `xcap`, and a Wayland session through `org.freedesktop.portal.Screenshot` — `interactive=false`, `modal=false`, `parent_window=""`, the answer read from the `Response` signal on the request path derived from our own `handle_token`. The portal's answer may wait for the compositor's consent dialog, so it is never awaited on the thread that owns the window: `portal::Cache` refreshes in the background while no menu is open, and a menu paints the last grab or stays transparent. Only the tray asks: the permission belongs to the application, and the menu process asks the tray for the cropped picture over the control protocol (`MenuBackdrop`). That happens whatever surface the menu is drawn on — a menu on an X11 *surface* inside a Wayland session cannot grab either, because its XWayland root shows only X11 clients — and the answer says whether this process may take an X11 grab of its own (`direct`), so a session that can be read directly keeps the in-process grab and a Wayland session gets the portal picture or nothing. Where the screen cannot be read at all the menu is not left with a flat sheet if it can be avoided: `webview::plan_backdrop` resolves the request before the window is built, and on a platform that blends transparent windows the menu shows the live desktop instead. A surface that can neither be grabbed nor blended keeps the flat dark sheet, so the panels are never left on black. Either way the reason is logged once at `warn` — a silent grey menu tells the user nothing.
 
-`menu_backdrop` is offered on every platform; `menu_surface` is not, because layer shell, fullscreen and X11 are what a Linux compositor or an X server offer — macOS and Windows draw the menu in a window of their own, and a value left in the config file there is ignored with a log line. The settings page filters its rows by `snapshot.platform`; the executable-bit row is Unix-only, and `shell` and `windows_bash` replace each other the same way.
+`menu_backdrop` is offered on every platform; `menu_surface` is not, because layer shell, fullscreen and X11 are what a Linux compositor or an X server offer — macOS and Windows draw the menu in a window of their own, and a value left in the config file there is ignored with a log line. The settings page filters its rows by `snapshot.platform`, and an `@`-prefixed entry in a row's list is a condition on the draft rather than a platform: the two action templates appear only while `action_uses_environment` is off. The executable-bit row is Unix-only.
 
 The capture is downscaled to 640 pixels wide before it is embedded, because it travels into the page as a data URI, and it is re-taken every time the menu is presented so the backdrop reflects the screen as it is then.
 
@@ -420,7 +431,7 @@ Actions run in order:
 3. `stdin=<text>`: writes `text` plus a trailing newline to the stdin of the plugin's running streamable child and flushes; a one-shot plugin has no stream and logs `stdin action ignored: plugin is not streaming`.
 4. `refresh=true`: after steps 1–3, waiting 500 ms if an external step ran, a `Manual` refresh is triggered.
 
-When `terminal=true`, step 2 writes an action script into `dirs::cache_dir()/trayscripter/terminal/` and renders `config.terminal` with the quoted `{script}` and `{cwd}` paths. The script changes directory, exports the plugin environment and variables, and replaces itself with the command. The rendered template runs through `/bin/sh -c` on Unix and `cmd /C` on Windows, detached with null stdio; the terminal owns the process, so it is not tracked or killed on quit. A template without `{script}` is rejected. On any failure the action logs `action {command}: cannot open terminal: {error}; running headless` and continues headless. Scripts stay in the cache for inspection.
+When `terminal=true`, step 2 writes the action to its own script (working directory, plugin environment and variables, then `exec` of the command), then composes the two layers: the environment body wraps that script, the presentation body runs the environment command line, and `presentation_command` opens the window. `src/terminal.rs` renders `presentation_command` with the launcher path and runs it through `/bin/sh -c` on Unix and `cmd /C` on Windows with null stdio; the presentation body is AppleScript when the command's first word is `osascript`, a batch file on Windows, and a POSIX shell script elsewhere. The terminal owns the process from then on, so it is not tracked or killed on quit. On any failure the action logs `action {command}: cannot open terminal: {error}; running headless` and continues headless.
 
 A `webview=true` document is a resizable `tao` window titled `{plugin name} — trayscripter`, holding a `wry` webview: WKWebView on macOS, WebView2 on Windows, WebKitGTK 4.1 inside the window's GTK vbox on Linux. `webvieww`/`webviewh` set the logical size (default 500×400) and `zoom` scales the page with SwiftBar's `transform: scale(…)` plus a compensating width, re-applied whenever the page finishes loading; values outside `0.1..=5.0` clamp into it and an unparsable one means 1. Documents navigate freely, unlike the popup. `persistentWebView=true` keeps an open window for the same plugin and URL, raises it instead of reloading; otherwise a new request replaces the previous window. Closing the window drops it, `webview_devtools = true` opens the engine's developer tools, and a creation failure — WebView2 missing, WebKitGTK unavailable — logs once per plugin and opens the URL in the system browser instead.
 
@@ -430,11 +441,35 @@ With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click 
 
 ## 13. Planned features (unscheduled)
 
-None of these is scheduled. The set, priority and order are decided by the user after M1. Mechanisms marked open must not be assumed.
+None of these is scheduled. The set, priority and order are decided by the user.
 
-### URL scheme, ephemeral plugins, notifications API
+### Named environments and a per-plugin override
 
-None in M1. Requires per-OS scheme registration and an ephemeral plugin store.
+One environment exists today; a user asked for several, so one plugin can run in
+Docker, another over SSH and a third locally. The launch code is already shaped
+for it, and the shape it will take is:
+
+- `environment = "<name>"` names the default, and `[environments.<name>]` holds a
+  `command`, `script` and `path` per name. The flat keys stay the default
+  environment, or become `[environments.default]` in a one-time rewrite of the
+  file.
+- A plugin picks one with a metadata tag (`<swiftbar.environment>docker</…>`,
+  the prefix rule already in force), which is a field on `Plugin`.
+- Every launch already reads the pair through `Config::environment()` and
+  `Config::action_environment()`, so those two become a lookup by name and no
+  call site in `runner.rs`, `menu/action.rs` or `terminal.rs` changes. A
+  `bash=` action keeps the plugin's environment unless it overrides it, as it
+  does now.
+- The settings page's presets are already data (a label, the platforms, the
+  fields they fill) that nothing in the program reads: "save this as a named
+  environment" is a page change, not a mechanism.
+- `{path}` comes from the spec, so two environments can prepend different
+  directories, and a launcher is written per spawn already, so nothing is shared
+  between them.
+
+The open questions are naming (a name that no longer exists), whether an
+environment can inherit another, and whether an encrypted secret (an SSH key
+path, a token) belongs in the configuration file.
 
 ### Native-menu badge and ANSI colour
 
@@ -442,7 +477,7 @@ Native menus render neither; the rich renderer does. Only a platform-specific at
 
 ### Long tail
 
-`fold`, `alternate`, `sfconfig`, `sfvalue`, `dropTypes` and `alwaysVisible` are recognised but not committed. Sleep/wake timestamps, a plugin repository and translations are likewise not committed.
+Sleep/wake timestamps (`OS_LAST_SLEEP_TIME`/`OS_LAST_WAKE_TIME` are exported empty), a plugin repository, translations and a preferences surface are not committed. Shortcuts plugins and binary-plugin xattrs are outside the compatibility target and not supported.
 
 ## 14. Configuration and data locations
 
@@ -457,25 +492,43 @@ tray_scale = 1.0
 menu_scale = 1.0
 settings_scale = 1.0
 always_show_app_tray = false
-shell = ""
-windows_bash = ""
-terminal = "open -a Terminal {script}"
+environment_script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+environment_command = "{launcher}"
+environment_path = ""
+action_uses_environment = true
+action_script = ""
+action_command = ""
+presentation_command = "osascript {launcher}"
+presentation_script = "on run\n  set target to {run}\n  …\nend run\n"
 menu_renderer = "auto"
 menu_backdrop = "auto"
 menu_surface = "auto"
+menu_shadow = "auto"
 webview_devtools = false
 overrides = []
 ```
+
+`environment_script`, `environment_command` and `environment_path` are the environment layer: where a script runs. `presentation_command` and `presentation_script` are the presentation layer: which window shows a `terminal=true` action, with `{run}` carrying the environment command line, so presentation always wraps environment. `action_uses_environment` gives `bash=` actions the plugin's environment; when it is false, `action_command` and `action_script` are used, and a blank field inherits the environment's.
+
+The placeholder vocabulary is shared and per-layer: `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}`, `{script_dir_posix}`, `{args}`, `{cwd}`, `{cwd_posix}`, `{launcher}`, `{launcher_posix}`, `{launcher_dir}`, `{launcher_name}`, `{path}`, `{shebang}`, `{shebang_abs}` and `{shebang_raw}` in both; `{command}` (the rendered `{shebang} {script} {args}`), `{stdin}` and `{script_body}` (the script's own text, up to 1 MiB, read only for a body that asks for it) in the environment only; `{run}` in the presentation only. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
+
+Launchers are written to `dirs::cache_dir()/trayscripter/run`, one per spawn, mode 0700 on Unix, and entries older than ten minutes are removed before each write.
+
+`environment_path` is a `;`-separated list on Windows (a `:`-separated one elsewhere) of directories prepended to a script process's `PATH`. The directories deliberately stay out of the tray's own environment: an MSYS2 or Git-for-Windows `usr\bin` shadows Windows' `find.exe` and `sort.exe`, which native tools and build systems call.
+
+`menu_shadow` is `auto`, `on` or `off`: whether a rich menu's panels paint a shadow. `auto` is `on` everywhere except macOS, whose transparent window draws a hairline at the edge of a faint shadow whichever way it is drawn (a `box-shadow` is cut at its extent, a `drop-shadow` filter at its filter region); `on` and `off` force it. The shadow lives on a `.surface` element behind each panel — never on the scrolling panel, and never on an element that is an ancestor of the nested submenu panels, which are `position: fixed`.
 
 `menu_renderer` is `auto`, `native` or `rich`: `auto` draws a rich menu in the webview popup where the platform allows it, `native` always uses the platform menu. Any other value logs a warning and means `auto`. `menu_backdrop` is `auto`, `screenshot` or `transparent` and chooses what a rich menu puts behind its panels; `auto` means a transparent window on macOS, Windows and a Wayland session, and a screenshot on an X11 session, where a compositor is not guaranteed. `webview_devtools` opens the web engine's developer tools in every embedded webview, the menu included.
 
 `always_show_app_tray` defaults to `false` (sentinel only when no plugin tray is visible); `true` keeps the app-level tray visible permanently. `plugin_dirs` defaults to the platform plugin directory: `~/Library/Application Support/trayscripter/Plugins` on macOS, `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows. An override is `{ path = "<glob>", enabled = <bool> }`; the glob is matched against the canonical plugin path and against the path relative to its plugin root.
 
-`terminal` is a trusted command template for `terminal=true` actions and must contain `{script}`; `{cwd}` is optional. When it is absent or empty it takes the platform default: `open -a Terminal {script}` on macOS, `$TERMINAL -e {script}` when `TERMINAL` is set; otherwise the first installed of `x-terminal-emulator -e`, `gnome-terminal --`, `konsole -e`, `alacritty -e`, `kitty {script}`, `wezterm start --`, `foot {script}`, `xterm -e`, each in the syntax its program takes, on Linux, `wt -d {cwd} cmd /c {script}` when `wt` exists and `cmd /c start "" /k {script}` otherwise on Windows. A defaulted template is written to the configuration file on startup so the syntax is visible, and the settings form can reset it.
+`presentation_command` is a trusted command template for `terminal=true` actions and must contain `{launcher}`. When it is absent or empty it takes the platform default: `osascript {launcher}` on macOS (with the AppleScript body above, which waits for Terminal.app's shell), `$TERMINAL -e {launcher}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator -e`, `gnome-terminal --`, `konsole -e`, `alacritty -e`, `kitty {launcher}`, `wezterm start --`, `foot {launcher}`, `xterm -e`, each in the syntax its program takes, on Linux, and `wt -d {cwd} cmd /c {launcher}` when `wt` exists or `cmd /c start "" /k {launcher}` otherwise on Windows. `environment_command`'s default is `{launcher}` on Unix and, on Windows, Git for Windows' bash, then MSYS2's, then any `bash` on `PATH`. On a first run — no configuration file — the effective configuration is written, so the platform's own templates are there to read and edit.
 
-The configuration window saves through the tray process, which normalises the submitted `Config`, rejects an empty or placeholder-less `terminal` and an invalid `log_level`, keeps the command-line plugin directories authoritative, and writes `.config.toml.tmp` before renaming. A failed validation or write leaves both the active configuration and the file unchanged.
+The settings window's presets are UI-only data: a label, the platforms it applies to, and the fields it fills. Nothing in the program reads them, so a new preset is a row in the page and a named environment later needs no new mechanism — only a table of environments and a name on the plugin.
 
-Data locations: per-plugin data and the UI endpoint under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and terminal action scripts under `dirs::cache_dir()/trayscripter/terminal/`.
+The configuration window saves through the tray process, which validates the submitted templates (before normalisation, so a typo is reported rather than repaired), normalises the rest of the `Config`, rejects an invalid `log_level`, `menu_renderer`, `menu_surface` or `menu_shadow`, keeps the command-line plugin directories authoritative, and writes `.config.toml.tmp` before renaming. A failed validation or write leaves both the active configuration and the file unchanged.
+
+Data locations: per-plugin data and the UI endpoint under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and launch scripts under `dirs::cache_dir()/trayscripter/run/` (one per spawn, pruned after ten minutes).
 
 The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS, `$XDG_STATE_HOME/trayscripter/trayscripter.log` (falling back to the data root) on Linux, and `<data>/trayscripter/logs/trayscripter.log` on Windows. Both processes append to it with owner-only permissions on Unix; on Windows it inherits the per-user profile ACL. It is never rotated, truncated or deleted in M2. The configuration window reads it directly and shows the last 8 MiB when it is larger.
 
@@ -483,9 +536,9 @@ The central log file is `~/Library/Logs/trayscripter/trayscripter.log` on macOS,
 
 | OS | Tray backend | Menu backend | Execution | Known limitations |
 |---|---|---|---|---|
-| Linux | `StatusNotifierItem` owned directly through `ksni` (no GTK) | the menu model published as a DBusMenu; rich menus on one monitor-sized `wry`/WebKitGTK surface with a screenshot backdrop | login shell | accelerators are passed to the host but most hosts draw no shortcut text; the backdrop is a still image, so nothing behind the menu animates while it is open |
-| macOS | `NSStatusItem` via `tray-icon` | `muda` (AppKit); rich menus on one transparent monitor-sized `wry`/WKWebView surface | login shell | title and image are native; a borderless accessory-app window may not take key focus, so Escape may not reach the page (backdrop click, item click and focus loss still close it) |
-| Windows | `Shell_NotifyIcon` via `tray-icon` | `muda` (Win32); rich menus on one transparent `wry`/WebView2 surface | shebang, else `windows_bash` | requires a configured `windows_bash` for scripts without a runnable shebang; batch shebang interpreters run through `cmd /C`; WebView2 is a runtime component, without it documents open in the browser and rich menus stay native |
+| Linux | `StatusNotifierItem` owned directly through `ksni` (no GTK) | the menu model published as a DBusMenu; rich menus on one monitor-sized `wry`/WebKitGTK surface with a screenshot backdrop | environment templates (login shell by default) | accelerators are passed to the host but most hosts draw no shortcut text; the backdrop is a still image, so nothing behind the menu animates while it is open |
+| macOS | `NSStatusItem` via `tray-icon` | `muda` (AppKit); rich menus on one transparent monitor-sized `wry`/WKWebView surface | environment templates (login shell by default) | title and image are native; a borderless accessory-app window may not take key focus, so Escape may not reach the page (backdrop click, item click and focus loss still close it) |
+| Windows | `Shell_NotifyIcon` via `tray-icon` | `muda` (Win32); rich menus on one transparent `wry`/WebView2 surface | environment templates (a POSIX shell is required) | a plugin is a POSIX shell script, so the default names Git for Windows' bash, MSYS2's and then `PATH`, and a machine with none of them fails with the error from `environment_command`; WebView2 is a runtime component, without it documents open in the browser and rich menus stay native |
 
 No libappindicator or GTK tray dependency is used. Phosphor fonts are bundled on all platforms.
 
@@ -505,7 +558,7 @@ Testing policy: there is no fixed coverage target. Non-trivial behaviour is test
 
 ## 17. Known limitations and deferred features
 
-See the feature-status table in section 3. In summary: URL schemes, ephemeral plugins and notifications are planned but unscheduled. Native badge and ANSI colours, the long-tail parameters, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported. Nothing is planned for the rich formatting, the rich dropdown or the embedded windows any more: they are implemented.
+See the feature-status table in section 3. In summary: native badge and ANSI colours, sleep/wake timestamps, a preferences UI, a plugin repository and translations are deferred. Shortcuts plugins and binary-plugin xattrs are not supported. Nothing is planned for the rich formatting, the rich dropdown, the embedded windows, the URL scheme or the long-tail parameters any more: they are implemented.
 
 ### Runtime constraints that are not defects
 
@@ -525,6 +578,12 @@ These are properties of the engines, the compositors and this development VM. Th
 - **Action ids are namespaced by 32 bits** (the low half of FNV-1a-64). Two plugin files can share a prefix in theory; placing the second file already runs code as the user, so the namespace is accepted as is.
 - **The macOS target cannot be compiled in this VM**: no SDK and no `xcrun`, and the host `cc` rejects `-arch`/`-mmacosx-version-min`. The non-Linux `cfg` arms are shared with Windows and compile there.
 - **The configuration window's signal socket is a loopback port.** Only the token from the 0600 registration file can actually raise or close the window, each connection is read one byte at a time under a 2 s total deadline on its own thread, and at 64 concurrent connections a further one is dropped. What remains is availability, not access: a local user who holds those connections can *delay* a signal, never forge one. A signal that goes unanswered keeps the registration and is reported as "the configuration window did not answer", so the tray never opens a second window behind the first (a window that really is gone is the one case that deletes the registration and starts a new one). The alternative — serialising every connection on one thread — hands the same user a cheaper delay. The control server has the same shape: 32 connections, each with an 8 MiB request budget, a 2 s deadline over the whole request, a 64 KiB header-block cap and a 64-header cap. The size caps are enforced before the body is read, and the token is checked before the body is parsed.
+- **`addplugin` downloads through `ureq`** (rustls with the ring provider and the bundled webpki roots, so no system TLS library, `pkg-config` target or flake input is involved) and refuses a body over 1 MiB. The declared `Content-Length` is checked first and one byte past the cap is read otherwise, so an undeclared oversized body is caught too.
+- **A notification cannot open its `href` everywhere.** Linux subscribes to the notifier's `ActionInvoked` for one second and opens the URL through the platform opener when the default action is clicked; macOS and Windows have no such channel from `osascript` or a balloon tip, so the `href` is dropped there with a warning in the log.
+- **A macOS scheme click reaches the app, not an arbitrary tray process.** LaunchServices activates the bundle's own executable, which is why the home-manager agent starts `Trayscripter.app/Contents/MacOS/trayscripter` and not `bin/trayscripter`. The bundle is written by `scripts/bundle-macos.sh`, which the Nix package and the release workflow both call. A tray started by hand from `bin/` is not that process: a click then starts a second instance, which writes its own endpoint file over the first one's. The bundle is the supported start on macOS.
+- **Terminal.app takes a command as input to its shell, not as a child process.** Opening a `.command` document or sending `do script` both end up as text typed into a login shell, so a slow shell start (a large zsh or bash profile alike) loses the command. The default macOS `presentation_script` therefore opens the window, waits for the shell to be idle (`busy of tab`, 15 s at most) and only then sends the command. The wait is template text, not code: a terminal that execs the script (`alacritty -e {launcher}`, `kitty`, `wezterm start --`) is handed the launcher directly and has no shell in the path to race with.
+- **A scheme download honours the session's proxy.** `ureq` reads `ALL_PROXY`/`HTTP_PROXY`/`HTTPS_PROXY` and bypasses a host matched by `NO_PROXY`, as any HTTP client does; a session behind a mandatory proxy needs no extra configuration, and the test fixtures set `NO_PROXY` for loopback so their listeners are never proxied.
+- **The URL handler needs a registration**: `--register-scheme` writes the Linux desktop entry and the Windows `HKCU\Software\Classes` keys; macOS needs a bundle, which the Nix package installs as `Trayscripter.app` and the home-manager module registers with `lsregister`. A menu row whose `href` names the scheme needs none of this: the tray runs it itself.
 - **The harness needs process headroom**: this VM's cgroup allows 2048 pids, and each WebKitGTK menu spends a web process plus threads, so harness runs are re-run when `/sys/fs/cgroup/pids.current` leaves little room.
 
 ## 18. Decision log
@@ -562,4 +621,15 @@ These are properties of the engines, the compositors and this development VM. Th
 | 2026-11-11 | `auto` stays transparent on every surface that composites, including a fullscreen window; the theme background is painted only for an X11 window with no compositor, and `screenshot` stays transparent until a picture lands | A fullscreen menu painted the theme over the desktop: on Mutter the desktop does show below a fullscreen window, and the user reported the dark rectangle as a regression, with `transparent` looking correct | user report |
 | 2026-11-10 | A menu process that ends without the tray asking is reported as `MenuProcessEnded`: the app drops the dead menu and its spec, without latching the native fallback. A dismissal the page reports still closes the menu through `close_menu`, which kills the process itself | A process whose window the compositor destroyed left the app holding a menu it could never present again, so every later click did nothing while the control protocol answered `ok` | review finding |
 | 2026-11-10 | On Linux a `refreshOnOpen` click presents the rich menu when the run it started ends, at the click position | The Linux item declares `ItemIsMenu` only when the host owns the menu, so a refreshOnOpen plugin's click reached the app and then showed nothing at all | review finding |
+| 2026-11-13 | The rich menu's shadow is a setting (`menu_shadow`), `auto` off on macOS; it is painted by a `.surface` element behind each panel, and a reused menu takes its backdrop picture again on every open | A transparent macOS window draws a hairline at the edge of a faint shadow under every formulation tried (box-shadow, stacked layers, drop-shadow on a shade, a padded shade), so the platform default leaves it out; the picture behind a menu must show the desktop as it is when the menu opens, not when its window was created | user report (macOS acceptance) |
+| 2026-11-12 | A macOS terminal action waits for Terminal.app's shell before handing it the script. `terminal_mode` has three values: `auto` decides per template (Terminal.app → the wait route, anything else → the template), `direct` always uses the template, and `terminal-app-script` names the route explicitly because it only works with Terminal.app | Terminal.app has no API that executes a command as a child; the file/`do script` routes type into the shell, so a slow shell start swallowed the line. Other terminals exec the script, so forcing one mechanism on them would be wrong; naming the Terminal.app one makes its constraint visible | user report (macOS acceptance) |
+| 2026-11-12 | A tray anchor is converted out of the frame the host speaks: macOS and Windows report device pixels, a Wayland host reports logical ones, and the monitor rectangles are physical. `page_anchor` and `monitor_for` take that unit explicitly; a device point is offset from the monitor's physical origin and divided by the scale factor for a logical page | Using a Retina tray rect as a logical coordinate placed the rich panel at twice its distance from the left edge, and compared a device point against logical monitor rectangles | user report (macOS acceptance) |
+| 2026-11-12 | Diagnostics are the parser's report on plugin output, and render hints are validated by the parser rather than by the renderer, so a malformed `sfconfig`/`sfvalue` is a diagnostic and not a log line. A plugin's file name is its only storage, so the window edits its name, interval and enabled state as one rename | The plugin log is the plugin's runtime voice; a value the parser can see is not a runtime event, and it used to be logged once per menu build. The file name already carries the schedule and the `.disabled` suffix, so three separate edits would be three renames | user request (macOS acceptance) |
+| 2026-11-12 | On macOS the URL arrives through `tao`'s `Event::Opened` (an Apple Event) and is run by the tray's own event loop; the bundle's executable is a copy of the binary (`scripts/bundle-macos.sh`) and the home-manager agent starts it from inside the bundle, so LaunchServices activates the running process instead of starting a second tray | macOS never passes a scheme URL in `argv`, and a `#!/bin/sh` wrapper would exec a path LaunchServices does not associate with the bundle | plan approval (mechanism filled in at review) |
+| 2026-11-12 | The scheme grammar is `trayscripter://<verb>?<query>`: the verb sits in the authority position, no path segment is accepted, keys are lowercased, values are percent-decoded by the decoder the menu page already uses, `+` stays literal and the last duplicate wins. A plugin is named by its name (case-insensitive, first match) or by its index among the enabled plugins in discovery order; `refreshplugin` exports every other parameter as an upper-cased variable for that run only | The grammar has to be writable by hand in a browser or a shortcut, and one decoder means one set of escapes to reason about | plan approval |
+| 2026-11-12 | The six parameters map per renderer: `fold` expands in place and `alternate` shows only while Option/Alt is held (the rich page); `sfconfig` gives the symbol a gradient and a size, `sfvalue` fills part of it (also rich); `alwaysVisible` and `dropTypes` are accepted and surfaced in the Info tab, because neither `ksni` nor `tray-icon` offers a drop target and there is no always-visible promise a tray icon can keep | The parameters exist so existing plugins do not break; inventing a native meaning for a tag the platform has no concept of would be a wrong promise | plan approval |
+| 2026-11-13 | macOS notifications wait for the system's permission answer before posting, and the packaged bundle is ad-hoc signed (`codesign --sign -`, `postFixup` after Nix's fixup) | The notification center refuses a post made before the permission prompt was answered, and it ties the permission to the app's identity, which an unsigned Nix bundle does not have (`UNErrorDomain Code=1`); an ad-hoc signature needs no developer certificate | user report (macOS acceptance) |
+| 2026-11-13 | macOS notifications are posted in-process through `UNUserNotificationCenter` (`src/notify_macos.m`, compiled into the binary by `build.rs`); the delegate is installed at startup, and a notification's `href` opens from its click | `osascript display notification` is attributed to Script Editor: its icon, its alert style (often Notification Center only), and clicking it opens Script Editor, and a script host's notification cannot carry a link | user report (macOS acceptance) |
+| 2026-11-12 | `addplugin`/`setephemeralplugin` downloads and `notify` answer acceptance before the work finishes, and report the outcome in the log; the file `addplugin` writes is staged under a dot name beside its target and renamed into place | The control reply times out at ten seconds and the event loop must not block on a download or a notifier; discovery skips dot names, so a partial file is never run | plan approval |
 | 2026-11-05 | One configuration window: the tray raises a registered window instead of spawning another, and `Quit` closes it. The `egui` window's per-tab title (`<Tab> | trayscripter <version>`) went with it: the served page sets only its own document title, and the webview window is titled `trayscripter` | Several settings windows were possible and quitting left them behind; the tab already identifies the window | user request |
+| 2026-11-14 | One composed launch model replaces `shell`, `windows_bash`, `windows_script_path`, `terminal` and `terminal_mode`: an environment pair (`environment_command`/`environment_script`/`environment_path`) decides where a script runs, a presentation pair (`presentation_command`/`presentation_script`) decides which window shows it, and a `bash=` action may override the environment. Quoting is POSIX shell for a body, `cmd.exe` for a Windows line, an AppleScript literal for an `osascript` body and none for an argv entry. Every launch workaround — including Terminal.app's wait for its shell — is template text, presets are UI-only data, and presentation always wraps environment so a WSL2, Docker or SSH action still opens a window on this desktop | Five settings could not express "run plugins under WSL2, Docker or a remote host", split one concept across two fields and a platform branch, and hid a platform workaround from the person living with it. Named environments are a second `EnvironmentSpec` plus a name on the plugin, which every launch already reads through `Config::environment` | plan approval (amended with the per-plugin environment follow-up) |
