@@ -39,11 +39,14 @@ fn a_desktop_entry_claims_the_scheme() {
         "{text}"
     );
     assert!(text.contains("--url %u"), "{text}");
+    // Unquoted: `xdg-open` takes the first word of `Exec` as the program and
+    // keeps the quotes, so a quoted path is one it never finds.
     let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_trayscripter")).expect("the binary");
-    assert!(
-        text.contains(&format!("Exec=\"{}\" --url %u", exe.display())),
-        "{text}"
-    );
+    let line = format!("Exec={} --url %u", exe.display());
+    assert!(text.contains(&line), "{text}");
+    // The test binary lives under a path with no space, which is why the entry
+    // can carry the bare word.
+    assert!(!exe.to_string_lossy().contains(' '), "{exe:?}");
 
     // A second run replaces the entry instead of failing on an existing file.
     let output = register(&data);

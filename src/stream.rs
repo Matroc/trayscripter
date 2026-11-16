@@ -98,7 +98,7 @@ fn run_stream(
             return;
         }
     };
-    let mut child = match prepared.command.spawn() {
+    let mut child = match crate::exec::spawn_launcher(&mut prepared.command) {
         Ok(child) => child,
         Err(e) => {
             crate::logging::plugin_log(

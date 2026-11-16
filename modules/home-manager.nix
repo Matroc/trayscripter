@@ -47,6 +47,15 @@ in {
         MimeType=x-scheme-handler/trayscripter;
       '';
 
+      # With `xdg.mimeApps` in play the association files are store symlinks,
+      # which the app must not write through, so the module has to state the
+      # association itself; otherwise `~/.config/mimeapps.list` names no handler
+      # for the scheme and a link goes nowhere.
+      xdg.mimeApps = {
+        enable = lib.mkDefault true;
+        defaultApplications."x-scheme-handler/trayscripter" = "trayscripter-url.desktop";
+      };
+
       systemd.user.services.trayscripter = {
         Unit = {
           Description = "trayscripter tray app";

@@ -23,15 +23,38 @@ happen). Anything else is a defect; note the checkpoint number with it.
    - Linux / Windows: `export PATH="$PWD/target/release:$PATH"`
    - macOS: `export PATH="$PWD/dist/Trayscripter.app/Contents/MacOS:$PATH"`
      (adjust the path if the bundle came from Nix or from a release archive)
-3. Register the URL handler, once: `trayscripter --register-scheme`.
-   - Linux: it writes `$XDG_DATA_HOME/applications/trayscripter-url.desktop`.
-     Missing `update-desktop-database` is only a note; a new session picks the
-     entry up.
-   - Windows: it writes `HKCU\Software\Classes\trayscripter`.
-   - macOS: it registers the bundle with LaunchServices. It fails if the bundle
-     does not declare the URL type, which means the `PATH` entry is not the
-     bundle's executable from step 1. The home-manager module does this for you
-     when it manages the package.
+3. The URL handler registers itself: a start with `url_access = "all"` (the
+   default) registers it and every other level unregisters it, so there is
+   normally nothing to run. `trayscripter --register-scheme` forces it on,
+   whatever the level.
+   - Linux: the entry is `$XDG_DATA_HOME/applications/trayscripter-url.desktop`,
+     the scheme is associated with it in `$XDG_CONFIG_HOME/mimeapps.list` and
+     `$XDG_DATA_HOME/applications/mimeapps.list`, and the entry is indexed in
+     `$XDG_DATA_HOME/applications/mimeinfo.cache`. `xdg-mime query default
+     x-scheme-handler/trayscripter` must name the entry, which it does even
+     without `desktop-file-utils` installed; `xdg-open
+     'trayscripter://refreshallplugins/'` then runs the handler. A file a
+     package manager owns — a store symlink from the home-manager module — is
+     left alone, and the log names the association line to add. A new session
+     picks the entry up; the browser caches its own handlers, so restart it after
+     a change of level.
+     A `trayscripter://` URL must be **clicked as a link**:
+     `testdata/manual/url-links.html` carries one per verb. A typed URL is not a
+     protocol invocation in every Chromium build — Windows asks and launches it,
+     Linux searches for the text and sends nothing — while a click raises the
+     "open with xdg-open?" question on both. Chromium hands that click to
+     `xdg-open`, which needs a display variable and either `gio`/`kde-open` or
+     `xdg-utils` 1.2 or newer.
+   - Windows: the keys are under `HKCU\Software\Classes\trayscripter`, and the
+     command names the executable by its plain path (`reg query
+     "HKCU\Software\Classes\trayscripter\shell\open\command"`). The shell hands
+     the handler `trayscripter://verb/` — the trailing slash is accepted.
+   - macOS: the bundle is registered with LaunchServices; `all` and any other
+     level are only as good as the bundle's `Info.plist`, which keeps declaring
+     the URL type, so the level is what refuses a link there. Registration
+     fails if the bundle does not declare the URL type, which means the `PATH`
+     entry is not the bundle's executable from step 1. The home-manager module
+     does this for you when it manages the package.
    The demos are shell scripts: they need a Unix host, so their actions call
    `true` and `echo` by name and let `PATH` find them (macOS has no
    `/bin/true`). On Windows, apply the `MSYS2` (or `Git for Windows`)
@@ -436,7 +459,7 @@ For each combination below, open a rich menu and look behind the panels.
    stands: `macOS did not answer the notification permission request` means the
    system never saw the app — start it with `open <path to Trayscripter.app>`
    and, if it persists, run `trayscripter --register-scheme` once (it registers
-   the bundle); `macOS has
+   the bundle, as a start with `url_access = "all"` does); `macOS has
    not allowed notifications for Trayscripter` means it saw it and the answer
    is no — enable the app in System Settings. Either way the notification still
    appears through the script host, with Script Editor's icon, until the app's

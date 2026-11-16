@@ -334,7 +334,7 @@ pub fn recent(limit: usize) -> Vec<LogEntry> {
     let Ok(logs) = LOGS.lock() else {
         return Vec::new();
     };
-    logs.iter().rev().take(limit).cloned().collect()
+    recent_from(&logs, limit)
 }
 
 /// Newest first, only entries logged on behalf of `plugin_id`.
@@ -342,6 +342,18 @@ pub fn plugin_recent(plugin_id: &str, limit: usize) -> Vec<LogEntry> {
     let Ok(logs) = LOGS.lock() else {
         return Vec::new();
     };
+    plugin_recent_from(&logs, plugin_id, limit)
+}
+
+/// The selection `recent` makes, so it can also be read from a buffer of the
+/// caller's own: the ring is process-wide, and every thread of the process
+/// writes to it.
+fn recent_from(logs: &VecDeque<LogEntry>, limit: usize) -> Vec<LogEntry> {
+    logs.iter().rev().take(limit).cloned().collect()
+}
+
+/// The selection `plugin_recent` makes, for the same reason.
+fn plugin_recent_from(logs: &VecDeque<LogEntry>, plugin_id: &str, limit: usize) -> Vec<LogEntry> {
     logs.iter()
         .rev()
         .filter(|entry| entry.plugin.as_deref() == Some(plugin_id))
@@ -385,28 +397,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The ring is process-wide and every test that logs writes to it, so the
+    /// selection is exercised on a buffer of this test's own. Reading the
+    /// shared one raced those records, and ten of them in the window between a
+    /// push and the read evicted the entry the assertion looked for.
     #[test]
     fn plugin_entries_are_tagged_and_filtered() {
-        push(LogEntry {
-            time: "t".into(),
-            level: "INFO".into(),
-            target: "plugin:alpha".into(),
-            message: "hello".into(),
-            plugin: Some("alpha".into()),
-        });
-        push(LogEntry {
-            time: "t".into(),
-            level: "INFO".into(),
-            target: "trayscripter::app".into(),
-            message: "global".into(),
-            plugin: None,
-        });
-        let entries = plugin_recent("alpha", 10);
+        let mut logs = VecDeque::new();
+        for (target, message, plugin) in [
+            ("plugin:alpha", "hello", Some("alpha")),
+            ("trayscripter::app", "global", None),
+            ("plugin:beta", "other", Some("beta")),
+        ] {
+            logs.push_back(LogEntry {
+                time: "t".into(),
+                level: "INFO".into(),
+                target: target.into(),
+                message: message.into(),
+                plugin: plugin.map(str::to_string),
+            });
+        }
+        let entries = plugin_recent_from(&logs, "alpha", 10);
         assert!(entries
             .iter()
             .all(|entry| entry.plugin.as_deref() == Some("alpha")));
         assert!(entries.iter().any(|entry| entry.message == "hello"));
-        assert!(recent(10).iter().any(|entry| entry.message == "global"));
+        // Newest first, and a limit keeps the newest entries rather than the
+        // oldest.
+        let newest = recent_from(&logs, 10);
+        assert_eq!(newest[0].message, "other");
+        assert!(newest.iter().any(|entry| entry.message == "global"));
+        assert_eq!(recent_from(&logs, 1)[0].message, "other");
+        assert_eq!(plugin_recent_from(&logs, "alpha", 1)[0].message, "hello");
+        assert!(plugin_recent_from(&logs, "gamma", 10).is_empty());
     }
 
     #[test]

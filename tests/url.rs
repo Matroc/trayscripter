@@ -420,3 +420,30 @@ fn download_refuses_an_undeclared_oversized_body() {
     assert!(error.contains("larger than"), "{error}");
     let _ = handle.join();
 }
+
+/// The links a person clicks in the manual page are the URLs this build
+/// accepts: a fixture that would be refused fails here instead of in a browser
+/// with no visible error. The attribute carries `&amp;` where the URL has `&`,
+/// which is what the browser unescapes before invoking the handler.
+#[test]
+fn the_manual_page_links_parse() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/manual/url-links.html");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut links = 0;
+    for part in text.split("href=\"").skip(1) {
+        // A browser unescapes the attribute before it hands the URL over, so
+        // `&amp;` is the query separator here.
+        let href = part
+            .split('"')
+            .next()
+            .unwrap_or_default()
+            .replace("&amp;", "&");
+        assert!(href.starts_with("trayscripter://"), "{href}");
+        if let Err(e) = url::parse(&href) {
+            panic!("{}: {e}", path.display());
+        }
+        links += 1;
+    }
+    assert_eq!(links, 4, "the page lost a link");
+}

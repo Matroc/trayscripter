@@ -26,6 +26,11 @@ pub struct Config {
     /// scales are edited and saved together.
     pub settings_scale: f32,
     pub always_show_app_tray: bool,
+    /// Start the tray when the desktop session starts.
+    pub run_at_startup: bool,
+    /// Which `trayscripter://` sources may run a command: `all`, `cli`,
+    /// `internal` or `off`. See `crate::url::Access`.
+    pub url_access: String,
     /// Every environment, the default first. The page and the tray both rely on
     /// `environments[0]` after `normalize`.
     pub environments: Vec<Environment>,
@@ -56,6 +61,9 @@ pub struct Config {
     pub menu_shadow: String,
     /// Open the webview developer tools in embedded webviews.
     pub webview_devtools: bool,
+    /// Plugin names allowed to run `refreshplugin` variables from a URL without
+    /// asking again. Compared case-insensitively.
+    pub refresh_env_allowed: Vec<String>,
     pub overrides: Vec<Override>,
 }
 
@@ -182,6 +190,11 @@ impl Config {
             "off" => false,
             _ => !cfg!(target_os = "macos"),
         }
+    }
+
+    /// Which URL sources may run.
+    pub fn url_access_level(&self) -> crate::url::Access {
+        crate::url::Access::parse(&self.url_access)
     }
 
     /// The environment stored under `name`, matched case-insensitively.
@@ -403,6 +416,8 @@ impl Default for Config {
             menu_scale: 1.0,
             settings_scale: 1.0,
             always_show_app_tray: false,
+            run_at_startup: false,
+            url_access: "all".to_string(),
             environments: vec![Environment::default_entry()],
             plugin_environments: BTreeMap::new(),
             presentation_command: crate::platform::default_presentation_command(),
@@ -412,6 +427,7 @@ impl Default for Config {
             menu_surface: "auto".to_string(),
             menu_shadow: "auto".to_string(),
             webview_devtools: false,
+            refresh_env_allowed: Vec::new(),
             overrides: Vec::new(),
         }
     }
@@ -679,6 +695,16 @@ impl Config {
                 log::warn!("invalid override glob {}: {e}; ignored", over.path);
             }
         }
+        let access = self.url_access.trim().to_ascii_lowercase();
+        if valid_url_access(&access) {
+            self.url_access = access;
+        } else {
+            log::warn!(
+                "url_access {:?} is not all, cli, internal or off; using off",
+                self.url_access
+            );
+            self.url_access = "off".to_string();
+        }
     }
 
     /// Apply `--plugin-dir` overrides.
@@ -722,6 +748,14 @@ pub fn valid_menu_renderer(renderer: &str) -> bool {
     matches!(
         renderer.trim().to_ascii_lowercase().as_str(),
         "auto" | "native" | "rich"
+    )
+}
+
+/// Which `trayscripter://` sources a configuration allows.
+pub fn valid_url_access(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "all" | "cli" | "internal" | "off"
     )
 }
 

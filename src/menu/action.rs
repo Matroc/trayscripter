@@ -411,7 +411,7 @@ fn run_bash_in(
         process.env(key, value);
     }
 
-    let mut child = match process.spawn() {
+    let mut child = match crate::exec::spawn_launcher(&mut process) {
         Ok(child) => child,
         Err(e) => {
             crate::logging::plugin_log(

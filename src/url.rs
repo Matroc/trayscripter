@@ -77,6 +77,9 @@ pub fn parse(url: &str) -> Result<Command, String> {
         Some((verb, query)) => (verb, query),
         None => (rest, ""),
     };
+    // A shell and a desktop normalise `scheme://verb` to `scheme://verb/`: the
+    // empty path becomes one slash, which is not part of the verb.
+    let verb = verb.strip_suffix('/').unwrap_or(verb);
     if verb.is_empty() || verb.contains('/') {
         return Err(malformed());
     }
@@ -287,6 +290,87 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// The file name a plugin URL implies: its last path segment, when that is a
+/// plain file name.
+pub fn name_from_url(src: &str) -> String {
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    let segment = path.rsplit('/').next().unwrap_or("");
+    let valid = (1..=128).contains(&segment.len())
+        && !segment.starts_with('.')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        segment.to_string()
+    } else {
+        "plugin.1m.sh".to_string()
+    }
+}
+
+/// Whether `src` names a server on this machine. Parsed, never string-matched:
+/// `http://127.0.0.1@evil.com/` has a loopback *userinfo*, not a loopback host.
+pub fn is_loopback(src: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(src) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Which `trayscripter://` sources may run, as `url_access` names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// A menu row's `href`, run inside the tray.
+    Internal,
+    /// A menu row, and `trayscripter --url`.
+    Cli,
+    /// Everything, including the registered OS handler.
+    All,
+    /// Nothing, menu rows included.
+    Off,
+}
+
+/// Where one `trayscripter://` command came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A menu row's `href`.
+    Internal,
+    /// `trayscripter --url`, which is also what the registered Linux and
+    /// Windows handler runs.
+    Cli,
+    /// A macOS Apple Event: the OS handler on the one platform that delivers a
+    /// link in-process instead of starting a CLI.
+    Handler,
+}
+
+impl Access {
+    /// An unknown name is `Off`: a hand-edited value must not widen access.
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "internal" => Access::Internal,
+            "cli" => Access::Cli,
+            "all" => Access::All,
+            _ => Access::Off,
+        }
+    }
+
+    /// Whether a command from `source` may run at this level.
+    pub fn allows(self, source: Source) -> bool {
+        match (self, source) {
+            (Access::Off, _) => false,
+            (Access::All, _) => true,
+            (Access::Internal, Source::Internal) => true,
+            (Access::Internal, _) => false,
+            (Access::Cli, Source::Internal | Source::Cli) => true,
+            (Access::Cli, Source::Handler) => false,
+        }
+    }
+}
+
 /// `scheme:` with a scheme, which is what a notification's `href` needs.
 fn is_absolute_url(value: &str) -> bool {
     let Some((scheme, rest)) = value.split_once(':') else {
@@ -367,41 +451,392 @@ pub fn register_scheme() -> Result<(), String> {
     if exe.contains('"') {
         return Err("cannot register the URL scheme: the executable path contains a quote".into());
     }
-    let desktop = dir.join("trayscripter-url.desktop");
-    let body = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=trayscripter URL handler\n\
-         Exec=\"{exe}\" --url %u\n\
-         NoDisplay=true\n\
-         MimeType=x-scheme-handler/trayscripter;\n"
+    let desktop = dir.join(DESKTOP_FILE);
+    // The home-manager module installs this entry as a store symlink, and
+    // `write_private` refuses to write through one anyway: the module's file is
+    // whatever it publishes.
+    let managed =
+        std::fs::symlink_metadata(&desktop).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    if managed {
+        log::debug!("the URL handler entry is managed elsewhere; left alone");
+    } else {
+        let body = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=trayscripter URL handler\n\
+             Exec={} --url %u\n\
+             NoDisplay=true\n\
+             MimeType={SCHEME_TYPE};\n",
+            exec_program(&exe)
+        );
+        // `applications/` is predictable, so a symlink planted there must not
+        // make this truncate another file.
+        crate::fsutil::write_private(&desktop, body.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", desktop.display()))?;
+    }
+    let (associations, managed_associations) = set_association(true)?;
+    update_desktop_database(&dir);
+    // After the tool, not before: it regenerates the whole cache from the
+    // entries it finds, and on a machine without it this line is the only one
+    // that exists.
+    let cache = set_cache_entry(true)?;
+    // What was actually changed, item by item: a file managed by a module is
+    // skipped, and a log line that claimed otherwise sent a reader looking for
+    // an entry that was never written.
+    let mut done: Vec<String> = Vec::new();
+    done.push(if managed {
+        "entry managed elsewhere, left as it is".to_string()
+    } else {
+        format!("entry written to {}", desktop.display())
+    });
+    if associations.is_empty() {
+        if managed_associations.is_empty() {
+            done.push("association already in place".to_string());
+        } else {
+            done.push(format!(
+                "{} managed elsewhere, left as it is (add {}={} under [Default Applications] there; a home-manager xdg.mimeApps.defaultApplications entry does it)",
+                managed_associations
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+                SCHEME_TYPE,
+                DESKTOP_FILE
+            ));
+        }
+    } else {
+        done.push(format!(
+            "association written to {}",
+            associations
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ));
+    }
+    done.push(match cache {
+        Edited::Wrote => "cache entry written".to_string(),
+        Edited::Unchanged => "cache entry already in place".to_string(),
+        Edited::Managed => "cache managed elsewhere, left as it is".to_string(),
+    });
+    log::info!(
+        "registered trayscripter:// for {}: {}",
+        desktop.display(),
+        done.join("; ")
     );
-    // `applications/` is predictable, so a symlink planted there must not make
-    // this truncate another file.
-    crate::fsutil::write_private(&desktop, body.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", desktop.display()))?;
+    Ok(())
+}
+
+/// The MIME type a `trayscripter://` link reaches a desktop as.
+#[cfg(all(unix, not(target_os = "macos")))]
+const SCHEME_TYPE: &str = "x-scheme-handler/trayscripter";
+
+/// The desktop entry that handles the scheme. Its name is also the association.
+#[cfg(all(unix, not(target_os = "macos")))]
+const DESKTOP_FILE: &str = "trayscripter-url.desktop";
+
+/// The `Exec` field's program, quoted only if it has to be.
+///
+/// `xdg-open` — which Chromium and Brave hand a custom scheme to — takes the
+/// first whitespace-separated word of `Exec` as the program and does not remove
+/// quotes, so a quoted path is a program it cannot find and the URI falls back to
+/// a browser. A path without a space needs no quotes at all.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn exec_program(exe: &str) -> String {
+    if exe.chars().any(char::is_whitespace) {
+        format!("\"{exe}\"")
+    } else {
+        exe.to_string()
+    }
+}
+
+/// Associate the scheme with this app in the user's `mimeapps.list`, or drop
+/// that association.
+///
+/// The specification names two files and reads the configuration one first:
+/// `$XDG_CONFIG_HOME/mimeapps.list`, then
+/// `$XDG_DATA_HOME/applications/mimeapps.list`. Both are written, because an
+/// implementation that predates that preference order — an older `xdg-mime`, a
+/// desktop's own launcher — reads only the second, and the file is small.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn set_association(
+    present: bool,
+) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), String> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(config) = dirs::config_dir() {
+        paths.push(config.join("mimeapps.list"));
+    }
+    if let Some(data) = dirs::data_dir() {
+        paths.push(data.join("applications").join("mimeapps.list"));
+    }
+    if paths.is_empty() {
+        return Err("cannot locate the configuration or the data directory".to_string());
+    }
+    let mut wrote = Vec::new();
+    let mut managed = Vec::new();
+    for path in paths {
+        match edit_shared_file(&path, |text| association_edit(text, present))? {
+            Edited::Wrote => wrote.push(path),
+            // Counted as managed for the report: an unchanged file is already
+            // in the state that was asked for, and the caller says so.
+            Edited::Unchanged => {}
+            Edited::Managed => managed.push(path),
+        }
+    }
+    Ok((wrote, managed))
+}
+
+/// Merge this app's line into the desktop's `mimeinfo.cache`, or drop it.
+///
+/// The cache is what a desktop indexes handlers by: `update-desktop-database`
+/// writes it from the entries' `MimeType` keys, and GIO — what Firefox and
+/// Chromium resolve a scheme through — reads it to learn that the handler
+/// exists at all. A machine without `desktop-file-utils` therefore has the
+/// entry, the association, and still no handler; writing the one line the tool
+/// would have written removes that dependency.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn set_cache_entry(present: bool) -> Result<Edited, String> {
+    let Some(dir) = dirs::data_dir().map(|data| data.join("applications")) else {
+        return Err("cannot locate the data directory".to_string());
+    };
+    edit_shared_file(&dir.join("mimeinfo.cache"), |text| {
+        cache_edit(text, present)
+    })
+}
+
+/// What became of an edit of a file the desktop owns.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edited {
+    /// The file now carries what the edit asked for.
+    Wrote,
+    /// It already did, so nothing was touched.
+    Unchanged,
+    /// It is a symlink — a home-manager module's, typically — and belongs to
+    /// whoever wrote it, so it is left alone.
+    Managed,
+}
+
+/// Rewrite a file the desktop owns: atomically, keeping the mode it had, and
+/// leaving every line the edit returns. A symlink belongs to whoever wrote it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn edit_shared_file(
+    path: &std::path::Path,
+    edit: impl FnOnce(&str) -> String,
+) -> Result<Edited, String> {
+    let previous = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            log::debug!("{} is managed elsewhere; left alone", path.display());
+            return Ok(Edited::Managed);
+        }
+        Ok(metadata) => Some(metadata),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let text = match &previous {
+        Some(_) => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+        None => String::new(),
+    };
+    let edited = edit(&text);
+    if edited == text {
+        return Ok(Edited::Unchanged);
+    }
+    // Nothing of ours was there and nothing of ours is wanted: creating an empty
+    // file would only add a document the desktop did not have.
+    if edited.is_empty() && previous.is_none() {
+        return Ok(Edited::Unchanged);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    crate::fsutil::write_private(&tmp, edited.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    // Every other line is the person's, so the file keeps the mode it had.
+    if let Some(metadata) = &previous {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("cannot set the mode of {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    log::debug!("updated {}", path.display());
+    Ok(Edited::Wrote)
+}
+
+/// Add this app to the cache's list for the scheme, or take it out, keeping
+/// every other type's line: the cache is the desktop's index, not this app's.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cache_edit(text: &str, present: bool) -> String {
+    let key = format!("{SCHEME_TYPE}=");
+    let mut lines: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut ours = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.to_string();
+            lines.push(line.to_string());
+            continue;
+        }
+        if section != "[MIME Cache]" || !trimmed.starts_with(&key) {
+            lines.push(line.to_string());
+            continue;
+        }
+        ours = present;
+        let mut apps: Vec<String> = trimmed[key.len()..]
+            .split(';')
+            .map(str::trim)
+            .filter(|app| !app.is_empty())
+            .map(str::to_string)
+            .collect();
+        apps.retain(|app| app != DESKTOP_FILE);
+        if present {
+            apps.push(DESKTOP_FILE.to_string());
+        }
+        if !apps.is_empty() {
+            lines.push(format!("{key}{};", apps.join(";")));
+        }
+    }
+    if present && !ours {
+        let entry = format!("{key}{DESKTOP_FILE};");
+        match lines.iter().position(|line| line.trim() == "[MIME Cache]") {
+            Some(at) => lines.insert(at + 1, entry),
+            None => {
+                lines.push("[MIME Cache]".to_string());
+                lines.push(entry);
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Set or drop this app's association in an `mimeapps.list` body, keeping every
+/// other line: the file also carries the person's choices for every other type.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn association_edit(text: &str, present: bool) -> String {
+    let key = format!("{SCHEME_TYPE}=");
+    let mut lines: Vec<String> = Vec::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.to_string();
+            lines.push(line.to_string());
+            continue;
+        }
+        let ours = matches!(
+            section.as_str(),
+            "[Default Applications]" | "[Added Associations]"
+        ) && trimmed.starts_with(&key);
+        if !ours {
+            lines.push(line.to_string());
+        }
+    }
+    if present {
+        // A default is what a link follows; the added association is what makes
+        // the handler one the desktop may offer at all.
+        for (header, entry) in [
+            (
+                "[Default Applications]",
+                format!("{SCHEME_TYPE}={DESKTOP_FILE}"),
+            ),
+            (
+                "[Added Associations]",
+                format!("{SCHEME_TYPE}={DESKTOP_FILE};"),
+            ),
+        ] {
+            match lines.iter().position(|line| line.trim() == header) {
+                Some(at) => lines.insert(at + 1, entry),
+                None => {
+                    lines.push(header.to_string());
+                    lines.push(entry);
+                }
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Make the desktop read the `applications` directory again.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn update_desktop_database(dir: &std::path::Path) {
     match std::process::Command::new("update-desktop-database")
-        .arg(&dir)
+        .arg(dir)
         .status()
     {
         Ok(status) if status.success() => {}
         Ok(status) => log::warn!(
             "update-desktop-database exited with {status}; the handler may need a new session"
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => log::info!(
-            "update-desktop-database is not installed; the handler is registered but the desktop may cache the old list"
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => log::debug!(
+            "update-desktop-database is not installed; the mimeapps.list association and the cache entry are written here instead"
         ),
         Err(e) => log::warn!("cannot run update-desktop-database: {e}"),
     }
-    log::info!("registered trayscripter:// for {}", desktop.display());
+}
+
+/// Remove the `trayscripter://` handler for this user.
+///
+/// The association and the cache entry go first: they are this app's own lines,
+/// and a link from another application has to stop being delivered even when the
+/// entry they name belongs to someone else. Only an entry this app wrote is
+/// removed: a symlink or a hand-written file with the same name belongs to
+/// whoever made it.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn unregister_scheme() -> Result<(), String> {
+    set_association(false)?;
+    let Some(data) = dirs::data_dir() else {
+        log::debug!("no data directory, so there is no handler entry to remove");
+        return Ok(());
+    };
+    let dir = data.join("applications");
+    let desktop = dir.join(DESKTOP_FILE);
+    let metadata = match std::fs::symlink_metadata(&desktop) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", desktop.display())),
+    };
+    if !metadata.is_file() {
+        log::debug!("{} is not a regular file; left alone", desktop.display());
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(&desktop)
+        .map_err(|e| format!("cannot read {}: {e}", desktop.display()))?;
+    if !body.contains(&format!("MimeType={SCHEME_TYPE};")) {
+        log::debug!(
+            "{} was not written by this app; left alone",
+            desktop.display()
+        );
+        return Ok(());
+    }
+    std::fs::remove_file(&desktop)
+        .map_err(|e| format!("cannot remove {}: {e}", desktop.display()))?;
+    update_desktop_database(&dir);
+    set_cache_entry(false)?;
+    log::info!("unregistered trayscripter:// for {}", desktop.display());
     Ok(())
 }
 
 #[cfg(windows)]
 pub fn register_scheme() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|e| format!("cannot find the executable: {e}"))?;
+    // Plain, not canonicalised: `canonicalize` answers with an extended-length
+    // `\\?\C:\…` path, and that form is not what a registry command line or the
+    // shell's own launcher accepts.
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
     let exe = exe.to_string_lossy();
     let key = r"HKCU\Software\Classes\trayscripter";
     let command = format!("\"{exe}\" --url \"%1\"");
@@ -431,21 +866,69 @@ pub fn register_scheme() -> Result<(), String> {
             ));
         }
     }
-    log::info!("registered trayscripter:// under HKCU\\Software\\Classes");
+    log::info!("registered trayscripter:// as {command}");
     Ok(())
+}
+
+/// Remove the `trayscripter://` handler for this user.
+///
+/// A key that is not there is already what the caller asked for, and only this
+/// app's key is deleted.
+#[cfg(windows)]
+pub fn unregister_scheme() -> Result<(), String> {
+    let key = r"HKCU\Software\Classes\trayscripter";
+    let mut query = std::process::Command::new("reg");
+    query
+        .args(["query", key])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::platform::hide_console(&mut query);
+    let status = query
+        .status()
+        .map_err(|e| format!("cannot unregister the URL scheme: cannot run reg: {e}"))?;
+    if !status.success() {
+        return Ok(());
+    }
+    let mut delete = std::process::Command::new("reg");
+    delete
+        .args(["delete", key, "/f"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::platform::hide_console(&mut delete);
+    let status = delete
+        .status()
+        .map_err(|e| format!("cannot unregister the URL scheme: cannot run reg: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "cannot unregister the URL scheme: reg exited with {status}"
+        ));
+    }
+    log::info!("unregistered trayscripter://");
+    Ok(())
+}
+
+/// `lsregister`: the tool that tells LaunchServices what the bundles declare.
+#[cfg(target_os = "macos")]
+const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+/// The `.app` around the running executable, when it runs from one.
+///
+/// The bundle is what LaunchServices registers: `…/Trayscripter.app/Contents/
+/// MacOS/trayscripter` is three levels below it.
+#[cfg(target_os = "macos")]
+fn bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    exe.ancestors()
+        .nth(3)
+        .filter(|dir| dir.join("Contents/Info.plist").is_file())
+        .map(std::path::Path::to_path_buf)
 }
 
 #[cfg(target_os = "macos")]
 pub fn register_scheme() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|e| format!("cannot find the executable: {e}"))?;
-    // `…/Trayscripter.app/Contents/MacOS/trayscripter`
-    let bundle = exe
-        .ancestors()
-        .nth(3)
-        .filter(|dir| dir.join("Contents/Info.plist").is_file());
-    let Some(bundle) = bundle else {
+    let Some(bundle) = bundle_path() else {
         return Err(
             "the URL scheme needs an app bundle on macOS: use the packaged Trayscripter.app and run its --register-scheme"
                 .to_string(),
@@ -463,11 +946,9 @@ pub fn register_scheme() -> Result<(), String> {
             plist_path.display()
         ));
     }
-    let lsregister
-        = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
-    let status = std::process::Command::new(lsregister)
+    let status = std::process::Command::new(LSREGISTER)
         .arg("-f")
-        .arg(bundle)
+        .arg(&bundle)
         .status()
         .map_err(|e| format!("cannot register the URL scheme: cannot run lsregister: {e}"))?;
     if !status.success() {
@@ -477,4 +958,245 @@ pub fn register_scheme() -> Result<(), String> {
     }
     log::info!("registered trayscripter:// for {}", bundle.display());
     Ok(())
+}
+
+/// Tell LaunchServices to forget this bundle's claim.
+///
+/// Best effort by nature: the bundle's `Info.plist` still declares the URL
+/// type, so macOS may register it again — the access level, not this call, is
+/// what refuses a link.
+#[cfg(target_os = "macos")]
+pub fn unregister_scheme() -> Result<(), String> {
+    let Some(bundle) = bundle_path() else {
+        log::debug!("not running from an app bundle; there is no claim to withdraw");
+        return Ok(());
+    };
+    let status = std::process::Command::new(LSREGISTER)
+        .arg("-u")
+        .arg(&bundle)
+        .status()
+        .map_err(|e| format!("cannot unregister the URL scheme: cannot run lsregister: {e}"))?;
+    if !status.success() {
+        return Err(format!("lsregister exited with {status}"));
+    }
+    log::debug!("the bundle keeps declaring the URL type; macOS may register it again");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_loopback, name_from_url, Access, Source};
+
+    /// A shell and a desktop normalise `scheme://verb` to `scheme://verb/` — the
+    /// empty path becomes a slash — and the verb is still the verb. Windows
+    /// hands the handler exactly that text.
+    #[test]
+    fn a_trailing_slash_after_the_verb_is_accepted() {
+        use crate::url::{parse, Command};
+        assert_eq!(
+            parse("trayscripter://refreshallplugins/"),
+            Ok(Command::RefreshAllPlugins)
+        );
+        assert_eq!(
+            parse("TRAYSCRIPTER://RefreshAllPlugins/"),
+            Ok(Command::RefreshAllPlugins)
+        );
+        let parsed = parse("trayscripter://notify/?title=Hi&body=there").unwrap();
+        assert!(matches!(parsed, Command::Notify(_)), "{parsed:?}");
+        // What Edge handed the handler: a slash before the query, not after it.
+        assert_eq!(
+            parse("trayscripter://addplugin/?name=inline.5m.sh&content=%23!%2Fbin%2Fsh%0Aecho%20Inline"),
+            Ok(Command::AddPlugin {
+                name: Some("inline.5m.sh".into()),
+                source: crate::url::PluginSource::Content("#!/bin/sh\necho Inline".into()),
+            })
+        );
+        // A path is not a verb, and neither is a verb with something after it.
+        for bad in [
+            "trayscripter:///refreshallplugins",
+            "trayscripter://a/b",
+            "trayscripter://refreshallplugins//",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} is not a verb");
+        }
+    }
+
+    /// `xdg-open` reads the first word of `Exec` as the program and keeps the
+    /// quotes, so a quoted path is a command it never finds; a path that needs
+    /// quoting still gets it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_exec_program_is_quoted_only_when_it_must_be() {
+        use super::exec_program;
+        assert_eq!(
+            exec_program("/home/x/target/release/trayscripter"),
+            "/home/x/target/release/trayscripter"
+        );
+        assert_eq!(
+            exec_program("/Applications/Trayscripter Beta.app/Contents/MacOS/trayscripter"),
+            "\"/Applications/Trayscripter Beta.app/Contents/MacOS/trayscripter\""
+        );
+        assert_eq!(exec_program("/tmp/a\tb"), "\"/tmp/a\tb\"");
+    }
+
+    /// The cache is the desktop's index of handlers, so our line is merged into
+    /// it and every other type's line is left exactly as it was.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_cache_entry_is_merged_and_dropped() {
+        use super::{cache_edit, DESKTOP_FILE, SCHEME_TYPE};
+        let ours = format!("{SCHEME_TYPE}={DESKTOP_FILE};");
+
+        let existing = "[MIME Cache]\nimage/png=gimp.desktop;\ntext/plain=a.desktop;b.desktop;\n";
+        let added = cache_edit(existing, true);
+        assert!(added.contains(&ours), "{added}");
+        assert!(added.contains("image/png=gimp.desktop;"), "{added}");
+        assert!(added.contains("text/plain=a.desktop;b.desktop;"), "{added}");
+        // Adding twice does not build a list with our name in it twice.
+        assert_eq!(cache_edit(&added, true), added);
+
+        // Dropping it takes only our name out, and the type line goes with it.
+        let dropped = cache_edit(&added, false);
+        assert!(!dropped.contains(SCHEME_TYPE), "{dropped}");
+        assert!(dropped.contains("image/png=gimp.desktop;"), "{dropped}");
+        assert!(
+            dropped.contains("text/plain=a.desktop;b.desktop;"),
+            "{dropped}"
+        );
+
+        // Another application's entry for the same type keeps its place.
+        let shared = cache_edit(
+            "[MIME Cache]\nx-scheme-handler/trayscripter=other.desktop;\n",
+            true,
+        );
+        assert!(
+            shared
+                .contains("x-scheme-handler/trayscripter=other.desktop;trayscripter-url.desktop;"),
+            "{shared}"
+        );
+        assert_eq!(
+            cache_edit(&shared, false),
+            "[MIME Cache]\nx-scheme-handler/trayscripter=other.desktop;\n"
+        );
+
+        // A machine with no cache gets the section, and a no-op stays a no-op.
+        let created = cache_edit("", true);
+        assert_eq!(created, format!("[MIME Cache]\n{ours}\n"));
+        assert_eq!(cache_edit("", false), "");
+    }
+
+    #[test]
+    fn access_levels_allow_their_sources() {
+        let table: [(Access, &[Source]); 4] = [
+            (Access::Off, &[]),
+            (Access::Internal, &[Source::Internal]),
+            (Access::Cli, &[Source::Internal, Source::Cli]),
+            (
+                Access::All,
+                &[Source::Internal, Source::Cli, Source::Handler],
+            ),
+        ];
+        for (access, allowed) in table {
+            for source in [Source::Internal, Source::Cli, Source::Handler] {
+                assert_eq!(
+                    access.allows(source),
+                    allowed.contains(&source),
+                    "{access:?} and {source:?}"
+                );
+            }
+        }
+    }
+
+    /// A hand-edited name is the one place access can be widened by accident,
+    /// so anything unreadable has to mean the closed level.
+    #[test]
+    fn access_names_parse_and_anything_else_is_off() {
+        assert_eq!(Access::parse("ALL"), Access::All);
+        assert_eq!(Access::parse(" cli "), Access::Cli);
+        assert_eq!(Access::parse("internal"), Access::Internal);
+        assert_eq!(Access::parse("off"), Access::Off);
+        assert_eq!(Access::parse("nonsense"), Access::Off);
+        assert_eq!(Access::parse(""), Access::Off);
+    }
+
+    /// `mimeapps.list` carries the person's choices for every type, so only this
+    /// app's line may change, in either direction.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_association_is_added_and_dropped_without_touching_other_lines() {
+        use super::{association_edit, DESKTOP_FILE, SCHEME_TYPE};
+        let ours = format!("{SCHEME_TYPE}={DESKTOP_FILE}");
+
+        // A file this app never touched gains two lines and keeps the rest.
+        let existing = "[Default Applications]\ntext/plain=org.gnome.TextEditor.desktop\n\n\
+                        [Removed Associations]\nimage/png=gimp.desktop\n";
+        let added = association_edit(existing, true);
+        assert!(
+            added.contains(&format!("[Default Applications]\n{ours}\n")),
+            "{added}"
+        );
+        assert!(
+            added.contains(&format!("[Added Associations]\n{ours};\n")),
+            "{added}"
+        );
+        assert!(
+            added.contains("text/plain=org.gnome.TextEditor.desktop"),
+            "{added}"
+        );
+        assert!(added.contains("image/png=gimp.desktop"), "{added}");
+        // Adding twice does not duplicate the line: a re-registration rewrites
+        // the same association.
+        assert_eq!(association_edit(&added, true), added);
+
+        // Dropping it leaves the rest byte for byte, and no trace of the key.
+        let dropped = association_edit(&added, false);
+        assert!(!dropped.contains(SCHEME_TYPE), "{dropped}");
+        assert!(
+            dropped.contains("text/plain=org.gnome.TextEditor.desktop"),
+            "{dropped}"
+        );
+        assert!(dropped.contains("image/png=gimp.desktop"), "{dropped}");
+        assert_eq!(association_edit(&dropped, false), dropped);
+
+        // A file that did not exist is created with both sections and a newline.
+        let created = association_edit("", true);
+        assert!(created.ends_with('\n'), "{created}");
+        assert!(created.starts_with("[Default Applications]\n"), "{created}");
+        // Nothing to drop in an empty file, so nothing is written.
+        assert_eq!(association_edit("", false), "");
+    }
+
+    /// A loopback source is decided from the URL's host, never from its text:
+    /// a userinfo or a packed IPv4 address that merely looks like one must not
+    /// count, because the warning is the reader's only hint about transport.
+    #[test]
+    fn loopback_is_decided_by_the_host() {
+        for source in [
+            "http://127.0.0.1:8080/x.sh",
+            "http://localhost/x",
+            "http://LOCALHOST:9/x",
+            "http://[::1]/x",
+            "https://127.0.0.1/x",
+            // The WHATWG parser normalises a packed IPv4 literal, and the
+            // request really does reach 127.0.0.1.
+            "http://2130706433/x",
+        ] {
+            assert!(is_loopback(source), "{source} is loopback");
+        }
+        for source in [
+            "http://127.0.0.1@evil.com/x",
+            "https://example.com/x",
+            "not a url",
+        ] {
+            assert!(!is_loopback(source), "{source} is not loopback");
+        }
+    }
+
+    #[test]
+    fn a_url_names_the_file_its_last_segment_gives() {
+        assert_eq!(name_from_url("http://x/a/b.1m.sh?q=1"), "b.1m.sh");
+        assert_eq!(name_from_url("http://x/"), "plugin.1m.sh");
+        assert_eq!(name_from_url("http://x/.hidden"), "plugin.1m.sh");
+        assert_eq!(name_from_url("http://x/a b.sh"), "plugin.1m.sh");
+    }
 }

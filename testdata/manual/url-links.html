@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trayscripter URL links</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 2rem; line-height: 1.6; }
+  code { background: #eee; padding: 0 .2em; }
+  li { margin: .4rem 0; }
+</style>
+</head>
+<body>
+<h1>trayscripter URL links</h1>
+<p>
+  A <code>trayscripter://</code> URL has to be <strong>clicked as a link</strong>.
+  Typing one into the address bar is not a protocol invocation in Chromium-based
+  browsers: they treat it as a search, and nothing is sent.
+</p>
+<p>
+  Open this file in the browser (<code>xdg-open testdata/manual/url-links.html</code>),
+  click a row, and answer the browser's "open with" question with
+  <em>Allow</em> or <em>Open</em>.
+</p>
+<ul>
+  <li><a href="trayscripter://refreshallplugins">refreshallplugins</a> — re-runs every plugin; the icons change only if their output did.</li>
+  <li><a href="trayscripter://notify?title=Hello&amp;body=From%20a%20link">notify</a> — a desktop notification.</li>
+  <li><a href="trayscripter://addplugin?name=inline.5m.sh&amp;content=%23!%2Fbin%2Fsh%0Aecho%20Inline">addplugin (inline)</a> — opens the confirmation window; nothing is written until you confirm.</li>
+  <li><a href="trayscripter://enableplugin?name=overview">enableplugin</a> — re-enables a plugin you disabled.</li>
+</ul>
+<p>
+  Every one of these appears in the tray's log as
+  <code>URL request: …</code> before it runs, so the log is the record whether or
+  not the command changes anything on screen.
+</p>
+</body>
+</html>

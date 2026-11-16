@@ -137,6 +137,13 @@ pre.code .warn-line .ln{color:var(--error)}
 .edit .toggle{display:inline-flex;align-items:center;gap:calc(6 * var(--u));cursor:pointer}
 .edit .toggle input{width:auto;margin:0}
 pre.fill{flex:1;max-height:none;min-height:calc(120 * var(--u))}
+/* The whole plugin source, as the prompt shows it. No max-height: the page
+   scrolls, and the buttons below the code must be reachable without scrolling a
+   box inside a box. */
+.confirm-source{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(8 * var(--u));margin:0 0 calc(10 * var(--u));
+font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));white-space:pre-wrap;
+overflow-wrap:anywhere}
 .logs-view{display:flex;flex-direction:column;gap:calc(6 * var(--u));flex:1;min-height:0;padding:calc(12 * var(--u)) calc(16 * var(--u))}
 .logs-view pre{flex:1;min-height:calc(120 * var(--u));max-height:none;overflow:auto;margin:0}
 /* The tray icon is a transparent PNG in the theme's text colour, so it needs a
@@ -222,6 +229,10 @@ pub const JS: &str = r##""use strict";
 const TOKEN = (document.querySelector('meta[name="trayscripter-token"]') || {}).content || "";
 const POLL_MS = 1000;
 
+/* A page served for one prompt (the browser fallback) answers only that prompt:
+   its id is in the URL, and the page never polls a snapshot. */
+const confirmParam = Number(new URLSearchParams(location.search).get("confirm")) || 0;
+
 /* Everything mutable lives here. The DOM is a function of this state, and every
    pane is patched in place: a region is replaced only when what it shows
    changed, and never while it holds the reader's caret or selection. */
@@ -260,7 +271,16 @@ const state = {
     const query = new URLSearchParams(location.search);
     const plugin = query.get("plugin");
     return plugin ? { plugin, tab: query.get("tab") || "diagnostics" } : null;
-  })()
+  })(),
+  // The prompt an external URL is waiting on. A window gets it from the
+  // snapshot; a browser page gets it from the URL and asks for it directly.
+  confirmId: confirmParam,
+  confirmSummary: null,
+  confirmBody: null,        // {id, text} once the code arrived
+  confirmName: null,        // {id, value, valid, taken, checking, timer}
+  confirmLoading: null,     // the id whose code is being fetched
+  confirmError: null,
+  confirmDone: null         // {accept} once this page answered its prompt
 };
 
 const LEVELS = ["trace", "debug", "info", "warn", "error"];
@@ -275,6 +295,10 @@ const SETTINGS_FIELDS = [
   ["auto_chmod", "Executable bit", "toggle", "set it on plugin files that lack it", null, ["linux", "macos"]],
   ["log_level", "Log level", "choice", "detail kept in the session log", LEVELS, null],
   ["always_show_app_tray", "App tray icon", "toggle", "always show the gear icon", null, null],
+  ["run_at_startup", "Run at startup", "toggle",
+    "start trayscripter when the desktop session starts; leave it off when a service manager already starts the tray", null, null],
+  ["url_access", "URL access", "choice",
+    "which trayscripter:// links may run: all (menu rows, the command line and links from other applications), cli (menu rows and the command line), internal (menu rows only), off (none); changing this registers or unregisters the OS handler", ["all", "cli", "internal", "off"], null],
   ["tray_compact", "Compact items to one icon", "toggle",
     "draw one glyph instead of the text beside the icon: the item's own icon, else the first character of its text", null, ["macos"]],
   ["menu_renderer", "Menu renderer", "choice", "rich draws styled menus in the app's own window; native uses the desktop's menu; auto picks per menu",
@@ -512,6 +536,23 @@ function toast(message, kind) {
   toast.timer = setTimeout(() => { node.style.visibility = "hidden"; }, 4000);
 }
 
+/* How long a status sentence stays on screen. It says what just happened, and
+   the answer that caused it carries the same sentence the app logged, so the
+   line and the log agree. */
+const STATUS_MS = 10000;
+let statusTimer = 0;
+
+function setStatus(message) {
+  state.status = message || "";
+  clearTimeout(statusTimer);
+  if (state.status) {
+    statusTimer = setTimeout(() => {
+      state.status = "";
+      render();
+    }, STATUS_MS);
+  }
+}
+
 async function rpc(request) {
   const response = await fetch("rpc", {
     method: "POST",
@@ -526,7 +567,7 @@ async function rpc(request) {
 /* Any request clears the stale status line, the way the previous window's
    send() did. */
 async function send(request) {
-  state.status = "";
+  setStatus("");
   state.error = "";
   const body = await rpc(request);
   return body;
@@ -613,7 +654,7 @@ function runStatus(run) {
    poll that brings news somewhere else therefore leaves every scroll position,
    every draft and every open disclosure exactly where it was. */
 const regions = new Map();
-const ui = { tab: "", shell: null, parts: {} };
+const ui = { tab: "", shell: null, parts: {}, confirmShell: false };
 let replacements = 0;
 let forced = false;
 
@@ -694,6 +735,16 @@ function syncRegion(id) {
 function applySnapshot(snapshot) {
   state.snapshot = snapshot;
   state.overrideDirs = snapshot.plugin_dir_override || [];
+  // A prompt takes the page over until it is answered. The body is asked for
+  // separately, and only once per prompt.
+  state.confirmSummary = snapshot.confirmation || null;
+  if (state.confirmSummary
+    && (!state.confirmBody || state.confirmBody.id !== state.confirmSummary.id)) {
+    state.confirmBody = null;
+    state.confirmError = null;
+    state.confirmName = null;
+    seedConfirmName(state.confirmSummary);
+  }
   if (state.deepLink) {
     const wanted = state.deepLink;
     state.deepLink = null;
@@ -749,6 +800,260 @@ async function poll() {
 
 function draftFrom(config) {
   return JSON.parse(JSON.stringify(config));
+}
+
+/* ---------- the confirmation of an external URL command ---------- */
+
+/* The prompt's code, fetched once per prompt: a snapshot carries only the
+   summary, because the code can be a megabyte. */
+function loadConfirmation(id) {
+  if (state.confirmLoading === id || state.confirmBody) return;
+  state.confirmLoading = id;
+  send({ type: "confirmation", id }).then((body) => {
+    state.confirmLoading = null;
+    if (!body.confirmation) return;   // still being fetched
+    state.confirmSummary = body.confirmation.summary;
+    state.confirmBody = { id, text: body.confirmation.body };
+    seedConfirmName(body.confirmation.summary);
+    // The pane is being built when this was asked for from one, so it is
+    // rebuilt after the build returns.
+    setTimeout(() => render(true), 0);
+  }).catch((e) => {
+    state.confirmLoading = null;
+    state.confirmError = e.message;
+    setTimeout(() => render(true), 0);
+  });
+}
+
+/* The browser fallback's own poll: there is no snapshot to poll, only the
+   prompt the URL named. */
+async function pollConfirm() {
+  if (state.confirmDone || state.confirmError) return;
+  let body;
+  try {
+    body = await rpc({ type: "confirmation", id: state.confirmId });
+  } catch (e) {
+    state.confirmError = e.message;
+    render(true);
+    return;
+  }
+  if (!body.confirmation) return;
+  const confirmation = body.confirmation;
+  const same = state.confirmBody && state.confirmBody.id === state.confirmId
+    && state.confirmBody.text === confirmation.body
+    && state.confirmSummary && state.confirmSummary.id === confirmation.summary.id;
+  state.confirmSummary = confirmation.summary;
+  state.confirmBody = { id: state.confirmId, text: confirmation.body };
+  seedConfirmName(confirmation.summary);
+  // A poll every half second must not take the caret out of the name field.
+  if (!same) render(true);
+}
+
+/* The name the reader is typing, seeded from the prompt once. */
+function seedConfirmName(summary) {
+  if (!summary) return;
+  if (state.confirmName && state.confirmName.id === summary.id) return;
+  state.confirmName = {
+    id: summary.id,
+    value: summary.name,
+    valid: true,
+    taken: Boolean(summary.overwrite),
+    checking: false,
+    timer: null
+  };
+}
+
+/* Ask whether the typed name is one the writer would take, and whether a
+   plugin already sits there. The verdict is written into the pane in place: a
+   re-render would take the caret out of the field being typed in. */
+function checkConfirmName() {
+  const name = state.confirmName;
+  if (!name) return;
+  const summary = state.confirmSummary;
+  name.checking = true;
+  updateConfirmName();
+  send({
+    type: "plugin_name",
+    name: name.value,
+    ephemeral: Boolean(summary && summary.kind === "ephemeral")
+  }).then((body) => {
+    name.checking = false;
+    name.valid = Boolean(body.valid);
+    name.taken = Boolean(body.taken);
+    updateConfirmName();
+  }).catch((e) => {
+    name.checking = false;
+    toast(e.message, "error");
+    updateConfirmName();
+  });
+}
+
+function updateConfirmName() {
+  const name = state.confirmName;
+  const hint = document.getElementById("confirm-name-hint");
+  if (name && hint) {
+    if (!name.valid) {
+      hint.className = "hint err";
+      hint.textContent = "a file name may hold letters, digits, dot, dash and underscore, and may not start with a dot";
+    } else if (name.taken) {
+      hint.className = "hint err";
+      hint.textContent = "a plugin named " + name.value + " is already here and will be replaced";
+    } else {
+      hint.className = "hint";
+      hint.textContent = "";
+    }
+  }
+  const go = document.getElementById("confirm-go");
+  if (go) go.disabled = confirmDisabled();
+}
+
+/* Why the button that accepts a prompt is not available. */
+function confirmDisabled() {
+  const summary = state.confirmSummary;
+  if (!summary || summary.preparing || state.confirmBody === null) return true;
+  const name = state.confirmName;
+  if (summary.kind !== "variables" && name && (!name.valid || name.checking)) return true;
+  return false;
+}
+
+/* Answer the prompt. In a window the page it interrupted comes back; in a
+   browser tab there is nothing left to show. The answer carries the sentence
+   the app logged, so the status line and the log agree. */
+async function resolveConfirmation(accept) {
+  const id = state.confirmId || (state.confirmSummary && state.confirmSummary.id) || 0;
+  const box = document.getElementById("confirm-always");
+  let body;
+  try {
+    body = await send({
+      type: "resolve_confirmation",
+      id,
+      accept,
+      name: state.confirmName ? state.confirmName.value : null,
+      always_allow: Boolean(box && box.checked)
+    });
+  } catch (e) {
+    state.confirmError = e.message;
+    // The window keeps the sentence after the prompt is gone; a browser tab has
+    // nowhere else to put it than the prompt's own pane.
+    if (!state.confirmId) state.error = e.message;
+    render(true);
+    return;
+  }
+  const message = body.message || (accept ? "done" : "cancelled");
+  state.confirmSummary = null;
+  state.confirmBody = null;
+  state.confirmName = null;
+  state.confirmLoading = null;
+  if (state.confirmId) {
+    state.confirmDone = { accept, message };
+    render(true);
+    return;
+  }
+  setStatus(message);
+  await poll();
+}
+
+/* The prompt itself: what it does, the warnings, the name, the whole source,
+   then the buttons. The page scrolls; the source is not a box inside it. */
+function confirmationView() {
+  const wrap = el("div");
+  wrap.style.cssText = "padding:calc(12 * var(--u)) calc(16 * var(--u));max-width:calc(900 * var(--u))";
+  if (state.confirmDone) {
+    wrap.append(el("h3", null, "Done"));
+    wrap.append(el("div", state.confirmDone.accept ? "ok" : "hint", state.confirmDone.message));
+    wrap.append(el("div", "hint", "You can close this tab."));
+    return wrap;
+  }
+  if (state.confirmError) {
+    wrap.append(el("div", "err", state.confirmError));
+    return wrap;
+  }
+  const summary = state.confirmSummary;
+  if (!summary) {
+    // The browser page was served before the prompt's summary arrived.
+    wrap.append(el("div", "hint", "Fetching the plugin…"));
+    return wrap;
+  }
+  const head = el("div", "detail-head");
+  head.append(el("h2", null, summary.kind === "variables"
+    ? "Run " + (summary.name || summary.plugin) + " with variables?"
+    : summary.kind === "ephemeral" ? "Run an ephemeral plugin?" : "Install a plugin?"));
+  head.append(el("div", "path", summary.source || "the code came with the link"));
+  wrap.append(head);
+  for (const warning of summary.warnings || []) wrap.append(el("div", "err", warning));
+
+  if (summary.kind === "variables") {
+    const table = el("table");
+    const headRow = el("tr");
+    headRow.append(el("th", null, "Variable"), el("th", null, "Value"));
+    table.append(headRow);
+    const variables = summary.variables || {};
+    for (const name of Object.keys(variables).sort()) {
+      const row = el("tr");
+      row.append(el("td", null, name), el("td", null, String(variables[name])));
+      table.append(row);
+    }
+    wrap.append(table);
+  } else {
+    const row = el("div", "row");
+    row.append(el("span", "label", "name"));
+    const input = document.createElement("input");
+    input.type = "text";
+    input.id = "confirm-name";
+    input.className = "text mid";
+    input.value = state.confirmName ? state.confirmName.value : summary.name;
+    input.oninput = () => {
+      seedConfirmName(summary);
+      state.confirmName.value = input.value;
+      clearTimeout(state.confirmName.timer);
+      state.confirmName.checking = true;
+      updateConfirmName();
+      state.confirmName.timer = setTimeout(checkConfirmName, 200);
+    };
+    row.append(input);
+    const hint = el("div", "hint");
+    hint.id = "confirm-name-hint";
+    row.append(hint);
+    wrap.append(row);
+  }
+
+  if (summary.kind === "variables") {
+    // A variables prompt carries no code: the answer to its request is what
+    // tells the pane the prompt is ready to answer.
+    if (state.confirmBody === null) loadConfirmation(summary.id);
+  } else if (summary.preparing || state.confirmBody === null) {
+    wrap.append(el("div", "hint", "Fetching the plugin…"));
+    if (!summary.preparing) loadConfirmation(summary.id);
+  } else {
+    wrap.append(el("div", "hint", "the plugin's source, exactly as it will be installed"));
+    const source = el("pre", "confirm-source");
+    source.id = "confirm-source";
+    source.textContent = state.confirmBody.text;
+    wrap.append(source);
+  }
+
+  if (summary.kind === "variables") {
+    const row = el("div", "row");
+    const label = el("label", "toggle");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.id = "confirm-always";
+    label.append(box, el("span", null, "Always allow variables for this plugin"));
+    row.append(label);
+    wrap.append(row);
+  }
+
+  const actions = el("div", "detail-actions");
+  actions.append(button("Cancel", () => resolveConfirmation(false)));
+  const go = button(summary.kind === "variables" ? "Run" : "Install", () => resolveConfirmation(true));
+  go.id = "confirm-go";
+  go.disabled = confirmDisabled();
+  actions.append(go);
+  wrap.append(actions);
+  // The name check and the readiness of the source are known after this pane
+  // was built; the hint and the button catch up once it is in the document.
+  setTimeout(updateConfirmName, 0);
+  return wrap;
 }
 
 /* ---------- render ---------- */
@@ -838,6 +1143,29 @@ function render(force) {
 
 function build() {
   const app = $("#app");
+  // The placeholder the page starts with says only that the first snapshot is
+  // on its way; it must not survive it.
+  const loading = document.getElementById("loading");
+  if (loading) loading.remove();
+  if (state.confirmSummary || state.confirmId) {
+    // A prompt takes over the page: the tab bar and the toolbars are not
+    // rendered, so the reader answers it or cancels it.
+    buildConfirmationShell(app);
+    updateMessages();
+    region(ui.main, "confirmation", confirmationView);
+    return;
+  }
+  if (ui.confirmShell) {
+    // The prompt is over: the page it interrupted comes back.
+    ui.confirmShell = false;
+    ui.tab = "";
+    ui.shell = null;
+    ui.parts = {};
+    ui.main = null;
+    ui.overlay = null;
+    regions.clear();
+    app.replaceChildren();
+  }
   ensureSkeleton(app);
   for (const tab of ui.nav.children) {
     tab.setAttribute("aria-selected", String(state.tab === tab.id.slice(4)));
@@ -845,6 +1173,25 @@ function build() {
   updateMessages();
   updateMain();
   region(ui.overlay, "dialog", () => state.confirmRemove ? removeDialog() : el("div"));
+}
+
+/* The prompt's own frame: a brand line, the messages, and the view. */
+function buildConfirmationShell(app) {
+  if (ui.confirmShell) return;
+  ui.confirmShell = true;
+  ui.tab = "";
+  ui.shell = null;
+  ui.parts = {};
+  const header = el("header");
+  header.append(el("span", "brand", "trayscripter"));
+  ui.messages = el("div", "messages");
+  ui.messages.id = "messages";
+  ui.messageMark = "";
+  ui.main = el("main", "pane");
+  ui.overlay = el("div");
+  const toastNode = el("div");
+  toastNode.id = "toast";
+  app.replaceChildren(header, ui.messages, ui.main, ui.overlay, toastNode);
 }
 
 /* The frame of the page: a tab bar, a line of messages, the tab itself, the
@@ -869,8 +1216,8 @@ function ensureSkeleton(app) {
   }
   header.append(ui.nav, el("div", "spacer"));
   header.append(button("Refresh all", async () => {
-    await send({ type: "refresh_all" });
-    toast("refreshed every plugin");
+    const body = await send({ type: "refresh_all" });
+    setStatus(body.message);
     await poll();
   }));
   ui.messages = el("div", "messages");
@@ -929,18 +1276,18 @@ function pluginsView() {
   toolbar.append(button("Add plugin…", async () => {
     const body = await send({ type: "pick_file" });
     if (!body.path) return;
-    await send({ type: "add_plugin", path: body.path });
-    state.status = "added " + body.path;
+    const added = await send({ type: "add_plugin", path: body.path });
+    setStatus(added.message);
     await poll();
   }));
   toolbar.append(button("Reload plugins", async () => {
-    await send({ type: "reload_plugins" });
-    state.status = "plugin list reloaded";
+    const body = await send({ type: "reload_plugins" });
+    setStatus(body.message);
     await poll();
   }));
   toolbar.append(button("Refresh all", async () => {
-    await send({ type: "refresh_all" });
-    state.status = "refreshing every plugin";
+    const body = await send({ type: "refresh_all" });
+    setStatus(body.message);
     await poll();
   }));
   wrap.append(toolbar);
@@ -1036,9 +1383,9 @@ function detailView() {
   if (selection.kind === "disabled") {
     const actions = el("div", "detail-actions");
     actions.append(button("Enable", async () => {
-      await send({ type: "set_plugin_enabled", path: selection.path, enabled: true });
+      const body = await send({ type: "set_plugin_enabled", path: selection.path, enabled: true });
       state.selection = null;
-      state.status = "enabled " + plugin.name;
+      setStatus(body.message);
       await poll();
     }));
     actions.append(button("Remove", () => {
@@ -1051,8 +1398,8 @@ function detailView() {
 
   const actions = el("div", "detail-actions");
   actions.append(button("Restart", async () => {
-    await send({ type: "restart", plugin: plugin.id });
-    state.status = "restarting " + plugin.name;
+    const body = await send({ type: "restart", plugin: plugin.id });
+    setStatus(body.message);
     await poll();
   }));
   actions.append(button("Remove", () => {
@@ -1189,7 +1536,7 @@ function environmentSelect(plugin) {
     select.append(option);
   }
   select.onchange = async () => {
-    await send({
+    const body = await send({
       type: "set_plugin_environment",
       plugin: plugin.id,
       environment: select.value || null
@@ -1199,9 +1546,8 @@ function environmentSelect(plugin) {
       if (select.value) state.form.plugin_environments[plugin.name_part] = select.value;
       else delete state.form.plugin_environments[plugin.name_part];
     }
-    state.status = select.value
-      ? plugin.name + " now runs in " + select.value
-      : plugin.name + " now runs in the default environment";
+    // An unchanged choice changes nothing, so there is nothing to report.
+    if (body.message) setStatus(body.message);
     await poll();
   };
   const row = el("div", "row");
@@ -1275,7 +1621,7 @@ function editForm(plugin) {
       state.detailTab = "status";
       state.edit = null;
       state.selection = null;
-      state.status = "renamed to " + body.name;
+      setStatus(body.message);
       await poll();
     } catch (e) {
       state.error = e.message;
@@ -1495,9 +1841,9 @@ function variablesView(plugin) {
       const value = String(values[variable.name] || "").trim();
       if (!(value !== "" && Number.isFinite(Number(value)))) throw new Error(variable.name + " is not a number");
     }
-    await send({ type: "save_variables", plugin: plugin.id, values });
+    const body = await send({ type: "save_variables", plugin: plugin.id, values });
     state.variableDrafts[plugin.id] = null;
-    state.status = "variables saved for " + plugin.name;
+    setStatus(body.message);
     await poll();
   }, { disabled: invalid.length > 0 }));
   actions.append(button("Revert", () => {
@@ -1519,13 +1865,13 @@ function removeDialog() {
   row.append(button("Cancel", () => { state.confirmRemove = null; render(true); }));
   row.append(button("Remove and delete file", async () => {
     const { path, key } = state.confirmRemove;
-    await send({ type: "remove_plugin", path });
+    const body = await send({ type: "remove_plugin", path });
     if (state.form && state.form.plugin_environments) {
       delete state.form.plugin_environments[key];
     }
     state.confirmRemove = null;
     state.selection = null;
-    state.status = "removed " + path;
+    setStatus(body.message);
     await poll();
   }));
   box.append(row);
@@ -1934,6 +2280,23 @@ function settingsView() {
   }));
   wrap.append(overrideActions);
 
+  wrap.append(el("h3", null, "URL variables"));
+  wrap.append(el("div", "hint", "These plugins may be refreshed with variables from a link without asking again."));
+  form.refresh_env_allowed = form.refresh_env_allowed || [];
+  if (!form.refresh_env_allowed.length) {
+    wrap.append(el("div", "hint", "No plugin is allowed."));
+  }
+  for (const allowed of form.refresh_env_allowed.slice()) {
+    const row = el("div", "row");
+    row.append(el("span", "label", allowed));
+    row.append(button("Revoke", () => {
+      const at = form.refresh_env_allowed.indexOf(allowed);
+      if (at >= 0) form.refresh_env_allowed.splice(at, 1);
+      render(true);
+    }));
+    wrap.append(row);
+  }
+
   applySection(wrap);
   return wrap;
 }
@@ -1964,10 +2327,10 @@ async function saveDraft() {
     return;
   }
   state.formError = null;
-  await send({ type: "save_config", config });
+  const body = await send({ type: "save_config", config });
   state.form = null;
   state.envNameDraft = null;
-  state.status = "configuration saved";
+  setStatus(body.message);
   await poll();
 }
 
@@ -2038,6 +2401,11 @@ function configFrom(form) {
     config.plugin_dirs = [fallback];
   }
   config.overrides = (config.overrides || []).filter((over) => String(over.path).trim() !== "");
+  // The allowance list is part of the draft: the settings tab revokes entries
+  // from it, and an older snapshot does not carry it.
+  config.refresh_env_allowed = (config.refresh_env_allowed || [])
+    .map((name) => String(name).trim())
+    .filter(Boolean);
   // A mapping is a name, so it follows the trimmed one and never says
   // "default": an absent entry already means the default.
   config.plugin_environments = config.plugin_environments || {};
@@ -2267,11 +2635,22 @@ document.addEventListener("DOMContentLoaded", () => {
     return;
   }
   const app = $("#app");
-  if (app) app.append(el("div", "hint", "loading…"));
+  if (app) {
+    const loading = el("div", "hint", "loading…");
+    loading.id = "loading";
+    app.append(loading);
+  }
   applyScaleCorrection();
   window.addEventListener("resize", () => {
     render(true);
   });
+  if (state.confirmId) {
+    // A browser tab for one prompt: there is no snapshot to poll, and its
+    // token can answer nothing else.
+    pollConfirm();
+    setInterval(pollConfirm, 500);
+    return;
+  }
   poll();
   setInterval(poll, POLL_MS);
 });
@@ -2287,6 +2666,69 @@ mod tests {
         assert!(page.contains("settings.css"), "{page}");
         assert!(page.contains("settings.js"), "{page}");
         assert!(page.contains("id=\"app\""));
+    }
+
+    /// The prompt an external URL command must answer: the whole source, the
+    /// name check, the answer, and the allowance list it can record.
+    #[test]
+    fn the_page_shows_an_external_command_before_it_runs() {
+        for needle in [
+            "confirmationView",
+            "confirm-source",
+            "resolve_confirmation",
+            "plugin_name",
+            "confirm-always",
+            "refresh_env_allowed",
+            "state.confirmId",
+        ] {
+            assert!(JS.contains(needle), "{needle} is missing");
+        }
+        assert!(
+            CSS.contains(".confirm-source"),
+            "the source block has no rule"
+        );
+        // The page scrolls. A height cap on the source would put a box inside
+        // it and leave the buttons below an inner scrollbar.
+        let rule = CSS
+            .split(".confirm-source{")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the source rule");
+        assert!(!rule.contains("max-height"), "{rule}");
+    }
+
+    /// A status line is the app's own log sentence, carried back with the
+    /// answer that caused it, and it clears itself: a sentence that stays on
+    /// screen stops being news. The first frame's placeholder goes with the
+    /// first snapshot.
+    #[test]
+    fn the_status_line_is_the_log_sentence_and_expires() {
+        assert!(JS.contains("const STATUS_MS = 10000"));
+        assert!(JS.contains("function setStatus("));
+        assert!(JS.contains("clearTimeout(statusTimer)"));
+        assert!(
+            JS.contains("setTimeout(() => {"),
+            "the status clears itself"
+        );
+        assert!(JS.contains("setStatus(body.message)"));
+        assert!(
+            JS.contains("getElementById(\"loading\")"),
+            "the placeholder is removed"
+        );
+        assert!(JS.contains("loading.id = \"loading\""));
+        for stale in [
+            "state.status = \"added \"",
+            "state.status = \"plugin list reloaded\"",
+            "state.status = \"refreshing every plugin\"",
+            "state.status = \"configuration saved\"",
+            "state.status = \"removed \"",
+            "state.status = accept ?",
+        ] {
+            assert!(!JS.contains(stale), "{stale} bypasses the timer");
+        }
+        // The prompt's answer reports what happened, not "done".
+        assert!(JS.contains("state.confirmDone = { accept, message }"));
+        assert!(JS.contains("const message = body.message"));
     }
 
     /// The plugin list and the detail pane are the layout the application had
@@ -2436,6 +2878,19 @@ mod tests {
             "the compact-items row is missing"
         );
         assert!(JS.contains(r#"null, ["macos"]]"#), "it is gated to macOS");
+    }
+
+    /// The two OS integrations are ordinary rows: a toggle and a named choice,
+    /// so a save is what applies them.
+    #[test]
+    fn the_page_offers_startup_and_url_access() {
+        for needle in ["run_at_startup", "url_access"] {
+            assert!(JS.contains(needle), "the {needle} row is missing");
+        }
+        assert!(
+            JS.contains(r#"["all", "cli", "internal", "off"]"#),
+            "the four access levels are missing"
+        );
     }
 
     /// The Environments form is edited the way the rest of the page is: the

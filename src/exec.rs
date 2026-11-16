@@ -671,6 +671,33 @@ pub struct Prepared {
     pub stdin_body: Option<String>,
 }
 
+/// How long an `ETXTBSY` from a just-written launcher is retried for.
+const SPAWN_RETRY: Duration = Duration::from_millis(50);
+/// How long one retry waits before it tries the exec again.
+const SPAWN_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Spawn a command that runs a launcher this process has just written.
+///
+/// The write descriptor is closed before the exec, but a `fork` in another
+/// thread — a plugin run, an action, a menu window — can still hold a copy of it
+/// for the moments until that child's own `exec`, and while any process has the
+/// file open for writing the kernel answers `execve` with `ETXTBSY`. Retrying is
+/// the remedy: the copy goes away as soon as the other child execs.
+pub fn spawn_launcher(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let started = std::time::Instant::now();
+    loop {
+        match command.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < SPAWN_RETRY =>
+            {
+                std::thread::sleep(SPAWN_BACKOFF);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// What a launcher body is rendered from, with everything owned that the
 /// template may name.
 #[derive(Clone)]
@@ -876,4 +903,76 @@ pub fn environment_line(
         Quoting::AppleScript => applescript_literal(&line),
         Quoting::Shell | Quoting::Cmd | Quoting::Argv => line,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::spawn_launcher;
+    use std::io::ErrorKind;
+    use std::process::Command;
+    use std::time::Duration;
+
+    /// A launcher written for one run, plus a handle that keeps it busy: an
+    /// `exec` is refused with `ETXTBSY` while any process holds the file open
+    /// for writing.
+    fn busy_launcher(label: &str) -> (std::path::PathBuf, std::fs::File) {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-exec-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("run-1.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        (script, held)
+    }
+
+    /// The race this helper exists for: a launcher is written and executed at
+    /// once, and another thread's `fork` still holds the write descriptor for
+    /// the moments before its own `exec`. The first attempts are refused and the
+    /// exec goes through as soon as the handle is gone.
+    #[test]
+    fn a_launcher_open_for_writing_is_retried_until_it_runs() {
+        let (script, held) = busy_launcher("retry");
+        // The premise, without which this test would prove nothing.
+        assert_eq!(
+            Command::new(&script).spawn().unwrap_err().kind(),
+            ErrorKind::ExecutableFileBusy
+        );
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(held);
+        });
+        let mut child = spawn_launcher(&mut Command::new(&script)).unwrap();
+        assert!(child.wait().unwrap().success());
+        releaser.join().unwrap();
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    /// A file that stays busy is reported to the caller: the retry is bounded,
+    /// and a real failure must not become a hang.
+    #[test]
+    fn a_launcher_that_stays_busy_is_reported() {
+        let (script, _held) = busy_launcher("busy");
+        let started = std::time::Instant::now();
+        let error = spawn_launcher(&mut Command::new(&script)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "it gave up after {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
 }

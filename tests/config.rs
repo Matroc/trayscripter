@@ -286,6 +286,9 @@ fn writing_a_config_round_trips_the_templates() {
     let config = Config {
         presentation_command: "my-terminal -e {launcher}".into(),
         tray_compact: true,
+        run_at_startup: true,
+        url_access: "cli".into(),
+        refresh_env_allowed: vec!["overview".into()],
         overrides: vec![Override {
             path: "**/*.off.sh".into(),
             enabled: Some(false),
@@ -299,6 +302,9 @@ fn writing_a_config_round_trips_the_templates() {
     let reloaded = Config::load(Some(&path)).unwrap();
     assert_eq!(reloaded.presentation_command, config.presentation_command);
     assert!(reloaded.tray_compact);
+    assert!(reloaded.run_at_startup);
+    assert_eq!(reloaded.url_access, "cli");
+    assert_eq!(reloaded.refresh_env_allowed, vec!["overview".to_string()]);
     assert_eq!(reloaded.overrides.len(), 1);
     assert_eq!(reloaded.overrides[0].enabled, Some(false));
     #[cfg(unix)]
@@ -307,6 +313,24 @@ fn writing_a_config_round_trips_the_templates() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+/// `url_access` decides which `trayscripter://` sources may run, so a value
+/// this build does not know is closed rather than open: a typo must not widen
+/// access.
+#[test]
+fn an_unknown_url_access_becomes_off() {
+    let mut config = Config {
+        url_access: "ALLOW".into(),
+        ..Config::default()
+    };
+    config.normalize();
+    assert_eq!(config.url_access, "off");
+    assert_eq!(config.url_access_level(), trayscripter::url::Access::Off);
+    assert_eq!(
+        Config::default().url_access_level(),
+        trayscripter::url::Access::All
+    );
 }
 
 /// The rich menu's shadow is a choice with a platform default: `auto` is off on

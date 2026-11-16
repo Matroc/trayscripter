@@ -131,7 +131,18 @@ fn run(args: &cli::Args, config: &config::Config) -> Result<()> {
             &endpoint,
             &trayscripter::control::ControlRequest::Url { url: url.clone() },
         ) {
-            Ok(trayscripter::control::ControlResponse::Ok) => Ok(()),
+            Ok(trayscripter::control::ControlResponse::Ok) => {
+                // The record a link leaves when its process has no console: the
+                // whole URL, because a hostile one is what the log is for.
+                log::info!("URL handed to the running tray: {url}");
+                Ok(())
+            }
+            // The prompt is answered in the window or the browser tab, while
+            // the event loop that services it stays free.
+            Ok(trayscripter::control::ControlResponse::Confirming { id }) => {
+                println!("trayscripter: a confirmation is waiting ({id})");
+                Ok(())
+            }
             Ok(trayscripter::control::ControlResponse::Error { message }) => {
                 anyhow::bail!("{message}")
             }

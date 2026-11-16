@@ -24,6 +24,9 @@ base64 = "=0.23.1"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 toml = "=1.1.0"
+# Parsing a plugin source, so a loopback host is decided by the URL's host and
+# not by a string prefix: `http://127.0.0.1@evil.com/` is not loopback.
+url = "=2.5.8"
 anstyle-parse = "=1.0.0"
 emojis = "=0.9.1"
 globset = "=0.4.21"

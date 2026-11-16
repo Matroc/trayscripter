@@ -182,6 +182,27 @@ pub enum ControlRequest {
     Url {
         url: String,
     },
+    /// The code and warnings of the prompt an external URL command waits on.
+    Confirmation {
+        id: u64,
+    },
+    /// The answer to that prompt. `name` is what the reader typed, and
+    /// `always_allow` records the plugin as allowed to take variables from a
+    /// link.
+    ResolveConfirmation {
+        id: u64,
+        accept: bool,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        always_allow: bool,
+    },
+    /// Whether a name being typed in a prompt is a valid, free plugin name.
+    PluginName {
+        name: String,
+        #[serde(default)]
+        ephemeral: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,9 +260,32 @@ pub enum ControlResponse {
     },
     Ok,
     /// The plugin's name part after an edit: the page moves the plugin's
-    /// environment mapping in its own draft with it.
+    /// environment mapping in its own draft with it. `message` is the same
+    /// sentence the app logged, so the status line and the log agree.
     Renamed {
         name: String,
+        message: String,
+    },
+    /// A mutation the page reports to the reader: the same sentence the app
+    /// put in its log, cleared from the status line after a few seconds.
+    Notice {
+        message: String,
+    },
+    /// The prompt an external URL command waits on, with its code. `None` while
+    /// the source is still being fetched.
+    Confirmation {
+        confirmation: Option<Box<crate::confirm::Confirmation>>,
+    },
+    /// An external URL command is waiting for its answer; the command line
+    /// reports this instead of blocking on it.
+    Confirming {
+        id: u64,
+    },
+    /// A typed plugin name: whether the writer would take it, and whether one
+    /// already sits there.
+    PluginName {
+        valid: bool,
+        taken: bool,
     },
     Error {
         message: String,
@@ -284,6 +328,10 @@ pub struct Snapshot {
     pub logs: Vec<LogEntry>,
     pub plugins: Vec<PluginSnapshot>,
     pub disabled_plugins: Vec<DisabledPlugin>,
+    /// The prompt an external URL command waits on, so the window can show it
+    /// without asking first.
+    #[serde(default)]
+    pub confirmation: Option<crate::confirm::ConfirmationSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,17 +476,21 @@ fn tokens_match(expected: &str, provided: &str) -> bool {
 /// `None` when a ticket cannot be minted, which is the only safe answer: the
 /// caller reports that the page cannot be opened rather than handing out a
 /// predictable value.
-fn ticket_url(addr: &str, tickets: &Mutex<BTreeMap<String, Instant>>) -> Option<String> {
-    let ticket = new_ticket()?;
+fn ticket_url(
+    addr: &str,
+    tickets: &Mutex<BTreeMap<String, (Instant, Ticket)>>,
+    ticket: Ticket,
+) -> Option<String> {
+    let value = new_ticket()?;
     if let Ok(mut tickets) = tickets.lock() {
         let now = Instant::now();
-        tickets.retain(|_, issued| now.duration_since(*issued) < TICKET_TTL);
+        tickets.retain(|_, (issued, _)| now.duration_since(*issued) < TICKET_TTL);
         // The oldest ticket goes, not the first by string: a ticket minted now
         // and not yet fetched must survive.
         while tickets.len() >= MAX_TICKETS {
             let oldest = tickets
                 .iter()
-                .min_by_key(|(_, issued)| **issued)
+                .min_by_key(|(_, (issued, _))| *issued)
                 .map(|(ticket, _)| ticket.clone());
             match oldest {
                 Some(ticket) => {
@@ -447,9 +499,28 @@ fn ticket_url(addr: &str, tickets: &Mutex<BTreeMap<String, Instant>>) -> Option<
                 None => break,
             }
         }
-        tickets.insert(ticket.clone(), now);
+        tickets.insert(value.clone(), (now, ticket));
     }
-    Some(format!("http://{addr}/settings?ticket={ticket}"))
+    Some(match ticket {
+        Ticket::Settings => format!("http://{addr}/settings?ticket={value}"),
+        Ticket::Confirm(id) => format!("http://{addr}/confirm?ticket={value}&confirm={id}"),
+    })
+}
+
+/// What a single-use page ticket opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ticket {
+    /// The whole configuration page.
+    Settings,
+    /// One prompt's page, for the browser fallback.
+    Confirm(u64),
+}
+
+/// Which route is redeeming a ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketRoute {
+    Settings,
+    Confirm,
 }
 
 /// A fresh page ticket: 16 random bytes as hex, so it cannot be guessed and
@@ -465,15 +536,63 @@ fn new_ticket() -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Spend a ticket: one redemption, within its lifetime.
-fn redeem_ticket(tickets: &Mutex<BTreeMap<String, Instant>>, ticket: &str) -> bool {
+/// Spend a ticket: one redemption, within its lifetime, and only on the route
+/// it was minted for. A ticket for the other route is left unspent, so a
+/// mistyped path cannot destroy the reader's page.
+fn redeem_ticket(
+    tickets: &Mutex<BTreeMap<String, (Instant, Ticket)>>,
+    ticket: &str,
+    route: TicketRoute,
+) -> Option<Ticket> {
     let Ok(mut tickets) = tickets.lock() else {
-        return false;
+        return None;
     };
-    let Some(issued) = tickets.remove(ticket) else {
-        return false;
-    };
-    issued.elapsed() < TICKET_TTL
+    let (issued, kind) = *tickets.get(ticket)?;
+    if issued.elapsed() >= TICKET_TTL {
+        tickets.remove(ticket);
+        return None;
+    }
+    let served = matches!(
+        (route, kind),
+        (TicketRoute::Settings, Ticket::Settings) | (TicketRoute::Confirm, Ticket::Confirm(_))
+    );
+    if !served {
+        return None;
+    }
+    tickets.remove(ticket);
+    Some(kind)
+}
+
+/// What a request's credential allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The token the page was served with: every request.
+    Full,
+    /// A token minted for one prompt's page: the prompt and its name check.
+    Confirmation(u64),
+}
+
+/// The scope a token carries: the full token first, then a scoped one.
+fn scope_of(token: &str, scoped: &Mutex<BTreeMap<String, u64>>, provided: &str) -> Option<Scope> {
+    if tokens_match(token, provided) {
+        return Some(Scope::Full);
+    }
+    let scoped = scoped.lock().ok()?;
+    scoped.get(provided).copied().map(Scope::Confirmation)
+}
+
+/// What a scoped token may send. The page it was served to shows one prompt, so
+/// it gets the requests that prompt needs and nothing else.
+fn scope_allows(scope: Scope, request: &ControlRequest) -> bool {
+    match scope {
+        Scope::Full => true,
+        Scope::Confirmation(id) => match request {
+            ControlRequest::Confirmation { id: asked }
+            | ControlRequest::ResolveConfirmation { id: asked, .. } => *asked == id,
+            ControlRequest::PluginName { .. } => true,
+            _ => false,
+        },
+    }
 }
 
 /// Read one newline-terminated line, giving up after `budget` of wall clock.
@@ -513,7 +632,8 @@ fn handle_connection(
     mut stream: TcpStream,
     bound: &str,
     token: &str,
-    tickets: &Arc<Mutex<BTreeMap<String, Instant>>>,
+    tickets: &Arc<Mutex<BTreeMap<String, (Instant, Ticket)>>>,
+    scoped: &Arc<Mutex<BTreeMap<String, u64>>>,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> std::io::Result<()> {
     // The first read is the one an idle or stalling peer controls: it gets the
@@ -526,7 +646,7 @@ fn handle_connection(
     let mut peek = [0u8; 4];
     let read = stream.peek(&mut peek)?;
     if read >= 3 && (&peek[..3] == b"GET" || (&peek[..4] == b"POST")) {
-        return handle_http(stream, bound, token, tickets, proxy);
+        return handle_http(stream, bound, token, tickets, scoped, proxy);
     }
     let line = match read_line_within(&stream, MAX_REQUEST_BYTES + 1, REQUEST_BUDGET) {
         Ok(line) => line,
@@ -704,7 +824,8 @@ fn handle_http(
     mut stream: TcpStream,
     bound: &str,
     token: &str,
-    tickets: &Arc<Mutex<BTreeMap<String, Instant>>>,
+    tickets: &Arc<Mutex<BTreeMap<String, (Instant, Ticket)>>>,
+    scoped: &Arc<Mutex<BTreeMap<String, u64>>>,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> std::io::Result<()> {
     let request = match read_http_request(&mut stream) {
@@ -737,10 +858,44 @@ fn handle_http(
             // One ticket, one page. The token goes into that document and
             // nowhere else: no cookie to be sent by another origin, and no
             // secret in a URL that a process or a browser history can keep.
-            if !ticket.is_some_and(|ticket| redeem_ticket(tickets, &ticket)) {
+            let Some(ticket) = ticket else {
+                return write_http(&mut stream, 401, "text/plain", b"invalid or used ticket");
+            };
+            if redeem_ticket(tickets, &ticket, TicketRoute::Settings).is_none() {
                 return write_http(&mut stream, 401, "text/plain", b"invalid or used ticket");
             }
             let page = crate::settings::page_with_token(token);
+            write_http(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                page.as_bytes(),
+            )
+        }
+        // The browser fallback for a prompt: the page carries a token that can
+        // answer this one confirmation and ask about a name, and nothing else.
+        // The route does not consult the application, so a prompt that has
+        // since gone serves a page whose first request says so.
+        ("GET", "/confirm" | "/confirm/") => {
+            let Some(ticket) = ticket else {
+                return write_http(&mut stream, 401, "text/plain", b"invalid or used ticket");
+            };
+            let Some(Ticket::Confirm(id)) = redeem_ticket(tickets, &ticket, TicketRoute::Confirm)
+            else {
+                return write_http(&mut stream, 401, "text/plain", b"invalid or used ticket");
+            };
+            let Ok(value) = new_token() else {
+                return write_http(
+                    &mut stream,
+                    500,
+                    "text/plain",
+                    b"cannot mint a page token: no randomness available",
+                );
+            };
+            if let Ok(mut scoped) = scoped.lock() {
+                scoped.insert(value.clone(), id);
+            }
+            let page = crate::settings::page_with_token(&value);
             write_http(
                 &mut stream,
                 200,
@@ -772,14 +927,14 @@ fn handle_http(
                     b"{\"type\":\"error\",\"message\":\"invalid token\"}",
                 );
             };
-            if !tokens_match(token, &provided) {
+            let Some(scope) = scope_of(token, scoped, &provided) else {
                 return write_http(
                     &mut stream,
                     401,
                     "application/json",
                     b"{\"type\":\"error\",\"message\":\"invalid token\"}",
                 );
-            }
+            };
             let request: ControlRequest = match serde_json::from_slice(&request.body) {
                 Ok(request) => request,
                 Err(e) => {
@@ -788,6 +943,14 @@ fn handle_http(
                     return write_http(&mut stream, 400, "application/json", body.as_bytes());
                 }
             };
+            if !scope_allows(scope, &request) {
+                return write_http(
+                    &mut stream,
+                    401,
+                    "application/json",
+                    b"{\"type\":\"error\",\"message\":\"invalid token\"}",
+                );
+            }
             // A chooser waits on the reader, and so does its reply.
             if matches!(
                 request,
@@ -931,6 +1094,7 @@ fn write_http(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let head = format!(
@@ -1005,7 +1169,10 @@ pub struct ControlServer {
     addr: String,
     token: String,
     /// Tickets handed out for the configuration page, each usable once.
-    tickets: Arc<Mutex<BTreeMap<String, Instant>>>,
+    tickets: Arc<Mutex<BTreeMap<String, (Instant, Ticket)>>>,
+    /// Tokens minted for one prompt's page, against the confirmation they may
+    /// answer.
+    scoped: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Where the next configuration window should open: (plugin id, tab).
     ///
     /// The window runs as its own process on Linux and asks for its page URL
@@ -1029,18 +1196,23 @@ impl ControlServer {
         })?;
         crate::fsutil::write_private(&endpoint, &body)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let tickets: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let tickets: Arc<Mutex<BTreeMap<String, (Instant, Ticket)>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let scoped: Arc<Mutex<BTreeMap<String, u64>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let server = Self {
             page_hint: Arc::new(Mutex::new(None)),
             endpoint,
             addr,
             token: token.clone(),
             tickets: Arc::clone(&tickets),
+            scoped: Arc::clone(&scoped),
             stop: Arc::clone(&stop),
         };
         let bound = server.addr.clone();
         accept_connections(listener, stop, "control", move |stream| {
-            if let Err(e) = handle_connection(stream, &bound, &token, &tickets, proxy.clone()) {
+            if let Err(e) =
+                handle_connection(stream, &bound, &token, &tickets, &scoped, proxy.clone())
+            {
                 log::debug!("control connection closed: {e}");
             }
         });
@@ -1078,7 +1250,7 @@ impl ControlServer {
     /// The values travel as query parameters on the one-use page URL, so the
     /// page needs no second channel and no credential is involved.
     pub fn page_url_at(&self, plugin: Option<&str>, tab: Option<&str>) -> Option<String> {
-        let mut url = ticket_url(&self.addr, &self.tickets)?;
+        let mut url = ticket_url(&self.addr, &self.tickets, Ticket::Settings)?;
         if let Some(plugin) = plugin {
             url.push_str(&format!("&plugin={}", percent_encode(plugin)));
         }
@@ -1124,6 +1296,21 @@ impl ControlServer {
     ) -> Result<String, String> {
         self.page_url_at(plugin, tab)
             .ok_or_else(|| "cannot mint a page ticket: no randomness available".to_string())
+    }
+
+    /// A one-use URL for the browser fallback: the page of one prompt, which
+    /// is the only thing its token can answer.
+    pub fn confirm_url(&self, id: u64) -> Result<String, String> {
+        ticket_url(&self.addr, &self.tickets, Ticket::Confirm(id))
+            .ok_or_else(|| "cannot mint a confirmation ticket: no randomness available".to_string())
+    }
+
+    /// Forget every token minted for a confirmation's page, so a tab left open
+    /// cannot answer a prompt that is no longer waiting.
+    pub fn drop_scoped(&self, id: u64) {
+        if let Ok(mut scoped) = self.scoped.lock() {
+            scoped.retain(|_, token_id| *token_id != id);
+        }
     }
 }
 
@@ -2038,6 +2225,120 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_requests_use_tagged_json() {
+        assert_eq!(
+            roundtrip(&ControlRequest::Confirmation { id: 7 }),
+            serde_json::json!({"type": "confirmation", "id": 7})
+        );
+        assert_eq!(
+            roundtrip(&ControlRequest::ResolveConfirmation {
+                id: 7,
+                accept: true,
+                name: Some("x.1m.sh".into()),
+                always_allow: false,
+            }),
+            serde_json::json!({
+                "type": "resolve_confirmation",
+                "id": 7,
+                "accept": true,
+                "name": "x.1m.sh",
+                "always_allow": false,
+            })
+        );
+        // The page always sends both, but a hand-written request may leave them
+        // out: the defaults are "the name the prompt suggested" and "ask again".
+        let bare: ControlRequest = serde_json::from_value(serde_json::json!({
+            "type": "resolve_confirmation",
+            "id": 7,
+            "accept": false,
+        }))
+        .unwrap();
+        match bare {
+            ControlRequest::ResolveConfirmation {
+                name, always_allow, ..
+            } => {
+                assert!(name.is_none());
+                assert!(!always_allow);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        assert_eq!(
+            roundtrip(&ControlRequest::PluginName {
+                name: "x.1m.sh".into(),
+                ephemeral: false,
+            }),
+            serde_json::json!({"type": "plugin_name", "name": "x.1m.sh", "ephemeral": false})
+        );
+    }
+
+    #[test]
+    fn confirmation_responses_use_tagged_json() {
+        let summary = crate::confirm::ConfirmationSummary {
+            id: 3,
+            kind: crate::confirm::ConfirmationKind::Install,
+            name: "x.1m.sh".into(),
+            plugin: None,
+            source: Some("https://example.com/x.1m.sh".into()),
+            overwrite: false,
+            preparing: false,
+            warnings: vec!["read it".into()],
+            variables: BTreeMap::new(),
+        };
+        let response = ControlResponse::Confirmation {
+            confirmation: Some(Box::new(crate::confirm::Confirmation {
+                summary,
+                body: "#!/bin/sh\necho hi\n".into(),
+            })),
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["type"], "confirmation");
+        assert_eq!(
+            json["confirmation"]["summary"]["kind"],
+            serde_json::json!("install")
+        );
+        assert_eq!(json["confirmation"]["body"], "#!/bin/sh\necho hi\n");
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Confirming { id: 3 }).unwrap(),
+            serde_json::json!({"type": "confirming", "id": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(ControlResponse::PluginName {
+                valid: true,
+                taken: false,
+            })
+            .unwrap(),
+            serde_json::json!({"type": "plugin_name", "valid": true, "taken": false})
+        );
+        // A mutation answers with the sentence both the log and the status line
+        // carry, so neither has to guess at wording.
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Notice {
+                message: "removed plugin /p/a.1m.sh".into(),
+            })
+            .unwrap(),
+            serde_json::json!({"type": "notice", "message": "removed plugin /p/a.1m.sh"})
+        );
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Renamed {
+                name: "b".into(),
+                message: "renamed plugin /p/a.1m.sh to /p/b.1m.sh".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "type": "renamed",
+                "name": "b",
+                "message": "renamed plugin /p/a.1m.sh to /p/b.1m.sh",
+            })
+        );
+        // While the source is still being fetched there is nothing to show,
+        // and the page waits.
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Confirmation { confirmation: None }).unwrap(),
+            serde_json::json!({"type": "confirmation", "confirmation": null})
+        );
+    }
+
+    #[test]
     fn save_variables_uses_the_tagged_wire_format() {
         let json = roundtrip(&ControlRequest::SaveVariables {
             plugin: "/p/a.1m.sh".into(),
@@ -2161,6 +2462,7 @@ mod tests {
                 name_part: "b".into(),
                 path: PathBuf::from("/p/b.1m.sh.disabled"),
             }],
+            confirmation: None,
         };
         let json = serde_json::to_value(ControlResponse::Snapshot {
             snapshot: Box::new(snapshot),
@@ -2194,6 +2496,93 @@ mod tests {
         assert!(tokens_match("abc", "abc"));
         assert!(!tokens_match("abc", "abd"));
         assert!(!tokens_match("abc", "ab"));
+    }
+
+    /// The query value a ticket URL carries: what a browser or the window
+    /// would send back.
+    fn ticket_of(url: &str) -> String {
+        url.split("ticket=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("a ticket in the URL")
+            .to_string()
+    }
+
+    #[test]
+    fn a_ticket_opens_only_the_route_it_was_minted_for() {
+        let tickets = Mutex::new(BTreeMap::new());
+        let settings = ticket_url("127.0.0.1:9", &tickets, Ticket::Settings).unwrap();
+        assert!(settings.contains("/settings?ticket="));
+        let settings_ticket = ticket_of(&settings);
+        // Asking the other route neither serves it nor spends it.
+        assert!(redeem_ticket(&tickets, &settings_ticket, TicketRoute::Confirm).is_none());
+        assert_eq!(
+            redeem_ticket(&tickets, &settings_ticket, TicketRoute::Settings),
+            Some(Ticket::Settings)
+        );
+        assert!(redeem_ticket(&tickets, &settings_ticket, TicketRoute::Settings).is_none());
+
+        let confirm = ticket_url("127.0.0.1:9", &tickets, Ticket::Confirm(9)).unwrap();
+        assert!(confirm.contains("/confirm?ticket="));
+        assert!(confirm.contains("&confirm=9"));
+        let confirm_ticket = ticket_of(&confirm);
+        assert!(redeem_ticket(&tickets, &confirm_ticket, TicketRoute::Settings).is_none());
+        assert_eq!(
+            redeem_ticket(&tickets, &confirm_ticket, TicketRoute::Confirm),
+            Some(Ticket::Confirm(9))
+        );
+    }
+
+    /// A token minted for a prompt's page answers that prompt and asks about a
+    /// name; everything else is the full token's business.
+    #[test]
+    fn a_scoped_token_may_only_answer_its_own_confirmation() {
+        let scoped = Mutex::new(BTreeMap::from([("scoped".to_string(), 4u64)]));
+        assert_eq!(scope_of("full", &scoped, "full"), Some(Scope::Full));
+        assert_eq!(
+            scope_of("full", &scoped, "scoped"),
+            Some(Scope::Confirmation(4))
+        );
+        assert_eq!(scope_of("full", &scoped, "other"), None);
+
+        let scope = Scope::Confirmation(4);
+        assert!(scope_allows(scope, &ControlRequest::Confirmation { id: 4 }));
+        assert!(scope_allows(
+            scope,
+            &ControlRequest::ResolveConfirmation {
+                id: 4,
+                accept: true,
+                name: None,
+                always_allow: false,
+            }
+        ));
+        assert!(scope_allows(
+            scope,
+            &ControlRequest::PluginName {
+                name: "x".into(),
+                ephemeral: false,
+            }
+        ));
+        assert!(!scope_allows(scope, &ControlRequest::Snapshot));
+        assert!(!scope_allows(
+            scope,
+            &ControlRequest::Confirmation { id: 5 }
+        ));
+        assert!(!scope_allows(
+            scope,
+            &ControlRequest::ResolveConfirmation {
+                id: 5,
+                accept: true,
+                name: None,
+                always_allow: false,
+            }
+        ));
+        assert!(!scope_allows(scope, &ControlRequest::ReloadPlugins));
+        assert!(scope_allows(Scope::Full, &ControlRequest::Snapshot));
+
+        // A token forgotten with its prompt is as good as none.
+        scoped.lock().unwrap().remove("scoped");
+        assert_eq!(scope_of("full", &scoped, "scoped"), None);
     }
 
     #[test]
@@ -2259,13 +2648,13 @@ mod tests {
     /// line is readable by every local user.
     #[test]
     fn the_page_url_carries_a_ticket_not_the_token() {
-        let tickets: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-        let url = ticket_url("127.0.0.1:4242", &tickets).expect("a ticket");
+        let tickets: Mutex<BTreeMap<String, (Instant, Ticket)>> = Mutex::new(BTreeMap::new());
+        let url = ticket_url("127.0.0.1:4242", &tickets, Ticket::Settings).expect("a ticket");
         assert!(
             url.starts_with("http://127.0.0.1:4242/settings?ticket="),
             "{url}"
         );
-        let ticket = url.rsplit('=').next().expect("a ticket").to_string();
+        let ticket = ticket_of(&url);
         assert_eq!(ticket.len(), 32, "a ticket is 16 random bytes in hex");
         assert!(tickets.lock().expect("tickets").contains_key(&ticket));
     }
@@ -2273,17 +2662,20 @@ mod tests {
     /// A ticket buys exactly one page load, and only for a while.
     #[test]
     fn a_ticket_is_spent_once_and_expires() {
-        let tickets: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-        let url = ticket_url("127.0.0.1:4242", &tickets).expect("a ticket");
-        let ticket = url.rsplit('=').next().expect("a ticket").to_string();
-        assert!(redeem_ticket(&tickets, &ticket));
-        assert!(!redeem_ticket(&tickets, &ticket), "a second use must fail");
+        let tickets: Mutex<BTreeMap<String, (Instant, Ticket)>> = Mutex::new(BTreeMap::new());
+        let url = ticket_url("127.0.0.1:4242", &tickets, Ticket::Settings).expect("a ticket");
+        let ticket = ticket_of(&url);
+        assert!(redeem_ticket(&tickets, &ticket, TicketRoute::Settings).is_some());
+        assert!(
+            redeem_ticket(&tickets, &ticket, TicketRoute::Settings).is_none(),
+            "a second use must fail"
+        );
 
-        let stale: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-        stale
-            .lock()
-            .expect("tickets")
-            .insert("expired".to_string(), Instant::now() - TICKET_TTL * 2);
-        assert!(!redeem_ticket(&stale, "expired"));
+        let stale: Mutex<BTreeMap<String, (Instant, Ticket)>> = Mutex::new(BTreeMap::new());
+        stale.lock().expect("tickets").insert(
+            "expired".to_string(),
+            (Instant::now() - TICKET_TTL * 2, Ticket::Settings),
+        );
+        assert!(redeem_ticket(&stale, "expired", TicketRoute::Settings).is_none());
     }
 }

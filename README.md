@@ -59,7 +59,7 @@ scripts/bundle-macos.sh target/release/trayscripter dist
 dist/Trayscripter.app/Contents/MacOS/trayscripter
 ```
 
-The script writes `Trayscripter.app` with the URL type and `LSUIElement`; the release workflow and the Nix package use the same script, so the bundle is identical wherever it comes from. Start the tray from the bundle (as the last command does), not from `target/release/trayscripter`: macOS sends the URL to the running app, and a tray started from the bare binary is a different process, so a click would start a second instance. Then run `dist/Trayscripter.app/Contents/MacOS/trayscripter --register-scheme` once, or let the home-manager module do it.
+The script writes `Trayscripter.app` with the URL type and `LSUIElement`; the release workflow and the Nix package use the same script, so the bundle is identical wherever it comes from. Start the tray from the bundle (as the last command does), not from `target/release/trayscripter`: macOS sends the URL to the running app, and a tray started from the bare binary is a different process, so a click would start a second instance. Starting it from the bundle registers the URL type while `url_access` is `all` (the default); `--register-scheme` forces that registration, and the home-manager module does it for you.
 
 ## Plugin folder
 
@@ -144,7 +144,25 @@ A menu row can carry one of these in `href`; it runs inside the tray, so it need
 Ephemeral item | href=trayscripter://setephemeralplugin?name=row&content=echo%20Hi&exitafter=20
 ```
 
-For every other caller (a browser, a shortcut, a compositor binding), `trayscripter --url '<url>'` hands the URL to the running tray and exits; its exit status says whether the command was accepted, and the outcome is one line in the log. Register the handler once with `trayscripter --register-scheme`: on Linux it writes `~/.local/share/applications/trayscripter-url.desktop`, on Windows the `HKCU\Software\Classes\trayscripter` keys. macOS registers it through an app bundle — see [macOS: the app bundle](#macos-the-app-bundle); the Nix package installs `Trayscripter.app` and the home-manager module registers it. The full behaviour of every feature, milestone by milestone, is in [`docs/manual-acceptance.md`](docs/manual-acceptance.md).
+A menu row names code that is already installed, so it runs at once. Any other caller is not trusted: **an external URL never installs or changes anything silently.** `addplugin` and `setephemeralplugin` open a prompt — the configuration window, or a browser tab when no window can open — that shows the plugin's whole source, where it came from, and an editable file name (with a warning when that name is already taken). Code that came inside the link says so, and an `http` source outside loopback carries a warning that anyone between the reader and the server can replace it. Nothing is written until the prompt is answered; an unanswered prompt expires after ten minutes; and a session that can show neither the window nor a tab refuses the request outright. `refreshplugin` with environment variables asks once per plugin: `Always allow` records that plugin under `URL variables` in Settings, and later variables for it run without asking (revoking the entry there asks again).
+
+For every other caller (a browser, a shortcut, a compositor binding), `trayscripter --url '<url>'` hands the URL to the running tray and exits; its exit status says whether the command was accepted, and the outcome is one line in the log.
+
+Which callers may run a command is `url_access`:
+
+| Level | Menu row's `href` | `trayscripter --url` | A link from another application |
+|---|---|---|---|
+| `all` (default) | yes | yes | yes |
+| `cli` | yes | yes | no |
+| `internal` | yes | no | no |
+| `off` | no | no | no |
+
+The OS handler is registered while the level is `all` and unregistered at every other level, so on Linux and Windows a link from another application is not delivered at all; macOS delivers one as an Apple Event instead, and there the level is what refuses it. A refused URL answers with one sentence naming the setting: `trayscripter --url` prints it and exits non-zero, and the channels with no terminal to print it — a menu row, an Apple Event — write it to the log. `off` refuses a menu row's `href` too, because a plugin must not bypass the setting.
+
+Registration happens automatically at startup and on every configuration save. On Linux it writes `~/.local/share/applications/trayscripter-url.desktop`, associates the scheme with that entry in both `~/.config/mimeapps.list` and `~/.local/share/applications/mimeapps.list` — the specification reads the configuration file first, and an older launcher reads only the applications one — and adds the entry to `~/.local/share/applications/mimeinfo.cache`. All three matter: GIO — what Firefox and Chromium resolve a scheme through — finds a handler in the cache or in the association, so it works on a machine that has no `desktop-file-utils` (no `update-desktop-database`, no `gio` command, as a NixOS profile often does) as well as on one that does. The entry's `Exec` names the program **unquoted** unless the path contains a space: `xdg-open` — which Chromium, Brave and Firefox hand a custom scheme to — takes the first whitespace-separated word of `Exec` as the program and does not strip quotes, so a quoted path is a program it cannot find and the link falls back to a browser. `xdg-mime query default x-scheme-handler/trayscripter` names the handler. Unregistration drops the association and the cache entry and removes the entry. A file a package manager owns is never written through: the Nix home-manager module states the association with `xdg.mimeApps.defaultApplications`, and the app says so in its log when it finds such a symlink, naming the line to add by hand. On Windows the keys are `HKCU\Software\Classes\trayscripter`, naming the executable by its plain path rather than by a `\\?\` verbatim one, which a registry command line does not accept, and a URL arrives there with the shell's own normalisation (`trayscripter://verb/` — the trailing slash is accepted). `trayscripter --register-scheme` still forces registration explicitly, whatever the level. macOS registers the scheme through an app bundle — see [macOS: the app bundle](#macos-the-app-bundle); the Nix package installs `Trayscripter.app` and the home-manager module registers it.
+
+One Linux caveat is the browser's, not this app's: Firefox resolves a scheme through the GIO library, while Chromium and Brave always hand it to `xdg-open`. `xdg-open` only consults desktop entries when `DISPLAY` or `WAYLAND_DISPLAY` is set, and on a distribution whose `xdg-utils` predates 1.2 its generic branch cannot resolve `x-scheme-handler/*` at all — the GNOME and KDE branches need `gio` or `kde-open`. A link that does nothing there is a missing `gio` or an old `xdg-utils`, and `xdg-open '<url>'` names it. And a `trayscripter://` URL has to be clicked as a link — `testdata/manual/url-links.html` — because a typed one is not a protocol invocation in every Chromium build: Windows asks and launches it, Linux searches for the text and sends nothing. A link click raises the browser's "open with xdg-open?" question on both.
+The full behaviour of every feature, milestone by milestone, is in [`docs/manual-acceptance.md`](docs/manual-acceptance.md).
 
 ## Configuration
 
@@ -158,6 +176,8 @@ log_level = "info"
 tray_scale = 1.0
 tray_compact = false
 always_show_app_tray = false
+run_at_startup = false
+url_access = "all"
 presentation_command = "x-terminal-emulator -e {launcher}"
 presentation_script = "#!/bin/sh\nexec {run:raw}\n"
 menu_renderer = "auto"
@@ -194,6 +214,10 @@ overview = "docker"
 ```
 
 `always_show_app_tray` keeps an app-level tray icon visible even when plugin icons are present; otherwise it appears only when no plugin tray is visible (zero plugins, all hidden, or all disabled). That app tray exposes Refresh all, `Settings`, a `Plugins` submenu and Quit.
+
+`run_at_startup` makes the desktop session start the tray: an XDG autostart entry on Linux, a LaunchAgent on macOS, a `Run` value on Windows. An edit to the file applies at the next start, and saving the page applies it at once; leave it off when a service manager (the Nix home-manager module, a systemd unit) already starts the tray.
+
+`url_access` is `all` (the default), `cli`, `internal` or `off`: which `trayscripter://` sources may run a command, as the table in [Driving the tray from a URL](#driving-the-tray-from-a-url) lists them. The OS URL handler is registered while the level is `all` and unregistered at every other level. A hand-edited value this build does not know is repaired to `off`, so a typo never widens access.
 
 `tray_scale` is the resolution the tray icon bitmap is drawn at. Every platform's tray (macOS's menu bar, a Linux panel's StatusNotifier host, Windows's toolbar) fits that bitmap into a slot of its own size, so the setting sharpens the icon rather than enlarging it; a symbol-only line fills its slot like its neighbours. `menu_scale` is what changes the visible size of a rich menu.
 
@@ -275,7 +299,7 @@ Choose `Settings` in any tray menu. The window is the configuration page, served
 
 - `Plugins` — the plugin list with running/error markers, a `Disabled` section, and a detail pane with `Status` (the plugin's environment, then a rename of the plugin's file — its name, interval and enabled state, which all live in the file name), `Output & logs` (the raw stdout with output lines numbered and any line a diagnostic names shaded red, the parser diagnostics right below it, the parsed menu tree and plugin-scoped log lines), `Source` (the plugin's own script), `Info` and — for plugins that declare variables — `Variables`. Actions: `Restart`, `Enable` (disabled plugins), `Remove`, `Preview tray`, `Add plugin…`, `Reload plugins`, `Refresh all`. The environment dropdown applies as soon as it is used.
 - `Environments` — one entry per environment, the default first: `Add environment`, per-entry name, `Delete`, the environment preset row, the six templates with their presets, and the list of plugins that run there. `Save and reload` validates, writes the TOML file atomically and reloads the plugins. Renaming an entry moves every plugin mapped to it, and deleting one returns those plugins to the default.
-- `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, the presentation pair with its presets, the override list and the scale sliders.
+- `Settings` — a form for every configuration field, including plugin directories (the first is the managed one), timeout, log level, tray scale, run at startup, URL access, the presentation pair with its presets, the override list, the plugins allowed to take variables from a link, and the scale sliders.
 - `Logs` — one chronological log view: the earlier runs read from the log file first, then this run's records appended below. A filter, `Reload earlier runs`, and buttons to open the file or its folder; the viewport/scale report a troubleshooting session needs is shown here rather than above every tab.
 
 ## Log file

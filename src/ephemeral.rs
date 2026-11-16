@@ -37,6 +37,13 @@ impl Store {
         self.dir.as_deref()
     }
 
+    /// Whether a plugin of this name already exists here.
+    pub fn taken(&self, name: &str) -> bool {
+        self.dir
+            .as_deref()
+            .is_some_and(|dir| dir.join(format!("{name}.sh")).exists())
+    }
+
     /// The plugin a path names, when it is one of this store's.
     ///
     /// Compared against the canonical directory: discovery canonicalises the

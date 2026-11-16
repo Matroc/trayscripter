@@ -72,7 +72,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         }
     };
 
-    let mut child = match prepared.command.spawn() {
+    let mut child = match crate::exec::spawn_launcher(&mut prepared.command) {
         Ok(child) => child,
         Err(e) => {
             return RunResult {

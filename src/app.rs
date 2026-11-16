@@ -9,6 +9,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 
 use crate::config::Config;
+use crate::confirm;
 
 use crate::control::{self, ControlRequest, ControlResponse, ControlServer};
 use crate::logging;
@@ -101,6 +102,113 @@ pub enum UserEvent {
         name: String,
         body: Vec<u8>,
         exit_after: Option<u64>,
+    },
+    /// The body a confirmation was waiting for arrived, or the fetch failed.
+    ConfirmationReady {
+        id: u64,
+        outcome: Result<Vec<u8>, String>,
+    },
+}
+
+/// Where a scheme command came from.
+///
+/// A menu row names code that is already installed, so it runs at once. The
+/// command line and a macOS Apple Event may install code this machine has
+/// never seen, and the reader must be shown what it is first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Internal,
+    Cli,
+    Handler,
+}
+
+impl Origin {
+    fn source(self) -> crate::url::Source {
+        match self {
+            Origin::Internal => crate::url::Source::Internal,
+            Origin::Cli => crate::url::Source::Cli,
+            Origin::Handler => crate::url::Source::Handler,
+        }
+    }
+}
+
+/// The prompt an external caller must answer before this command runs, or
+/// `None` when it runs now. A menu row is internal: its code is installed.
+fn confirm_kind(
+    command: &crate::url::Command,
+    origin: Origin,
+) -> Option<confirm::ConfirmationKind> {
+    if origin == Origin::Internal {
+        return None;
+    }
+    match command {
+        crate::url::Command::AddPlugin { .. } => Some(confirm::ConfirmationKind::Install),
+        crate::url::Command::SetEphemeralPlugin { .. } => {
+            Some(confirm::ConfirmationKind::Ephemeral)
+        }
+        crate::url::Command::RefreshPlugin { env, .. } if !env.is_empty() => {
+            Some(confirm::ConfirmationKind::Variables)
+        }
+        _ => None,
+    }
+}
+
+/// The refusal the access level gives this source, or `None` when the command
+/// may run. The sentence is what the caller prints and the log records.
+fn url_refusal(access: crate::url::Access, origin: Origin) -> Option<String> {
+    if access.allows(origin.source()) {
+        return None;
+    }
+    // `off` is the only level that refuses a menu row, so the sentence above is
+    // the one a refused `href` gets; the arms below name the other sources.
+    Some(match (access, origin) {
+        (crate::url::Access::Off, _) => "URL access is off (Settings → URL access)".to_string(),
+        (_, Origin::Cli) => {
+            "the command line may not run trayscripter:// commands here (Settings → URL access)"
+                .to_string()
+        }
+        (_, Origin::Handler) => {
+            "links from other applications may not run trayscripter:// commands here (Settings → URL access)"
+                .to_string()
+        }
+        (_, Origin::Internal) => {
+            "a menu row may not run trayscripter:// commands here (Settings → URL access)"
+                .to_string()
+        }
+    })
+}
+
+/// The source an ephemeral body came from, so both install kinds share one
+/// prompt.
+fn source_of(body: crate::url::EphemeralBody) -> crate::url::PluginSource {
+    match body {
+        crate::url::EphemeralBody::Content(text) => crate::url::PluginSource::Content(text),
+        crate::url::EphemeralBody::Url(src) => crate::url::PluginSource::Url(src),
+    }
+}
+
+/// A prompt waiting for its answer.
+struct PendingConfirmation {
+    summary: confirm::ConfirmationSummary,
+    started: Instant,
+    /// What answering it will do, once the code is in hand.
+    ready: Option<Ready>,
+    /// How long an accepted ephemeral plugin lives; unused by the other kinds.
+    exit_after: Option<u64>,
+}
+
+/// What an accepted prompt does, decided when its code arrives.
+enum Ready {
+    Install {
+        bytes: Vec<u8>,
+    },
+    Ephemeral {
+        bytes: Vec<u8>,
+        exit_after: Option<u64>,
+    },
+    Variables {
+        plugin_id: String,
+        env: std::collections::BTreeMap<String, String>,
     },
 }
 
@@ -238,6 +346,10 @@ struct App {
     pending_url_env: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// The scripts `setephemeralplugin` created, and when each expires.
     ephemeral: crate::ephemeral::Store,
+    /// The external URL command waiting for its answer, if any.
+    pending_confirmation: Option<PendingConfirmation>,
+    /// The id the next confirmation gets.
+    next_confirmation_id: u64,
 }
 
 impl App {
@@ -319,6 +431,8 @@ impl App {
             desktop,
             pending_url_env: std::collections::BTreeMap::new(),
             ephemeral,
+            pending_confirmation: None,
+            next_confirmation_id: 1,
         }
     }
 
@@ -387,7 +501,7 @@ impl App {
     /// Replace every plugin state with a fresh discovery of the configured
     /// directories, keeping the previous output and run history where the
     /// plugin still exists.
-    fn reload_plugins(&mut self) {
+    fn reload_plugins(&mut self) -> String {
         plugin::ensure_plugin_dirs(&self.config);
         let mut previous: HashMap<String, PluginState> = HashMap::new();
         for mut state in std::mem::take(&mut self.states) {
@@ -434,11 +548,13 @@ impl App {
         for index in 0..self.states.len() {
             self.start_run(index, RefreshReason::Manual);
         }
-        log::info!(
+        let message = format!(
             "reloaded {} plugins, {} disabled",
             self.states.len(),
             self.disabled_plugins.len()
         );
+        log::info!("{message}");
+        message
     }
 
     fn build_app_menu(&mut self) -> Option<crate::menu::BuiltMenu> {
@@ -2121,6 +2237,11 @@ impl App {
             logs: logging::recent(500).iter().map(bounded_log).collect(),
             plugins,
             disabled_plugins: self.disabled_plugins.clone(),
+            confirmation: self
+                .pending_confirmation
+                .as_ref()
+                .filter(|pending| pending.started.elapsed() < confirm::PENDING_TTL)
+                .map(|pending| pending.summary.clone()),
         }
     }
 
@@ -2267,8 +2388,80 @@ impl App {
     /// result. One that waits on the network or on the notifier runs on a
     /// worker thread and answers `Ok` at once: the control reply times out
     /// after ten seconds and the event loop must never wait on either.
-    fn run_scheme_command(&mut self, command: crate::url::Command) -> ControlResponse {
+    fn run_scheme_command(
+        &mut self,
+        command: crate::url::Command,
+        origin: Origin,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> ControlResponse {
         use crate::url::{Command, EphemeralBody, PluginSource};
+        if let Some(message) = url_refusal(self.config.url_access_level(), origin) {
+            // A menu row and a macOS Apple Event have their answer logged by
+            // the event-loop arm that called this. A control request has a
+            // caller that prints it, and this line is the tray's own record —
+            // it is the only trace when the registered handler started the
+            // process and its stderr went nowhere.
+            if origin == Origin::Cli {
+                log::warn!("{message}");
+            }
+            return ControlResponse::Error { message };
+        }
+        // What the tray was asked to do, before it does it, in full: a command
+        // that changes nothing visible (`refreshallplugins`) otherwise leaves no
+        // trace, the client that sent it may have had no console at all, and a
+        // hostile URL is exactly what the log has to be able to show. One
+        // message is bounded by the logger's own line cap.
+        log::info!("trayscripter:// command: {command:?}");
+        // A URL from anywhere but a menu row names code this machine may never
+        // have seen: the policy says whether the reader has to answer first.
+        if let Some(kind) = confirm_kind(&command, origin) {
+            match (&command, kind) {
+                (Command::AddPlugin { name, source }, confirm::ConfirmationKind::Install) => {
+                    return self.begin_install(name.clone(), source.clone(), false, None, target);
+                }
+                (
+                    Command::SetEphemeralPlugin {
+                        name,
+                        body,
+                        exit_after,
+                    },
+                    confirm::ConfirmationKind::Ephemeral,
+                ) => {
+                    return self.begin_install(
+                        Some(name.clone()),
+                        source_of(body.clone()),
+                        true,
+                        *exit_after,
+                        target,
+                    );
+                }
+                (
+                    Command::RefreshPlugin { name, index, env },
+                    confirm::ConfirmationKind::Variables,
+                ) => {
+                    let resolved = match (name, index) {
+                        (Some(name), _) => self
+                            .plugin_index_by_name(name)
+                            .ok_or_else(|| format!("unknown plugin: {name}")),
+                        (None, Some(index)) => self
+                            .plugin_index_by_index(*index)
+                            .ok_or_else(|| format!("unknown plugin: {index}")),
+                        (None, None) => Err("refreshplugin needs ?name= or ?index=".to_string()),
+                    };
+                    let index = match resolved {
+                        Ok(index) => index,
+                        Err(message) => return ControlResponse::Error { message },
+                    };
+                    let allowed = self.config.refresh_env_allowed.iter().any(|allowed| {
+                        allowed.eq_ignore_ascii_case(&self.states[index].plugin.name)
+                    });
+                    if !allowed {
+                        return self.begin_variables(index, env.clone(), target);
+                    }
+                }
+                _ => {}
+            }
+        }
         match command {
             Command::RefreshAllPlugins => {
                 self.refresh_all();
@@ -2317,7 +2510,7 @@ impl App {
                 };
                 let enabled = state.unwrap_or(!enabled);
                 match self.set_plugin_enabled(&path, enabled) {
-                    Ok(()) => ControlResponse::Ok,
+                    Ok(_) => ControlResponse::Ok,
                     Err(message) => ControlResponse::Error { message },
                 }
             }
@@ -2400,6 +2593,356 @@ impl App {
         }
     }
 
+    /// Ask before installing a plugin an external URL named.
+    fn begin_install(
+        &mut self,
+        name: Option<String>,
+        source: crate::url::PluginSource,
+        ephemeral: bool,
+        exit_after: Option<u64>,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> ControlResponse {
+        let kind = if ephemeral {
+            confirm::ConfirmationKind::Ephemeral
+        } else {
+            confirm::ConfirmationKind::Install
+        };
+        let source_url = match &source {
+            crate::url::PluginSource::Url(src) => Some(src.clone()),
+            crate::url::PluginSource::Content(_) => None,
+        };
+        let name = match name {
+            Some(name) => name,
+            None => match &source_url {
+                Some(src) => crate::url::name_from_url(src),
+                None => "plugin.1m.sh".to_string(),
+            },
+        };
+        let overwrite = if ephemeral {
+            self.ephemeral.taken(&name)
+        } else {
+            let Some(dir) = self.config.plugin_dirs.first() else {
+                return ControlResponse::Error {
+                    message: "addplugin needs a plugin directory".to_string(),
+                };
+            };
+            dir.join(&name).exists()
+        };
+        let id = match self.reserve_confirmation() {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let preparing = matches!(source, crate::url::PluginSource::Url(_));
+        let ready = match &source {
+            crate::url::PluginSource::Content(text) => {
+                let bytes = text.as_bytes().to_vec();
+                Some(if ephemeral {
+                    Ready::Ephemeral { bytes, exit_after }
+                } else {
+                    Ready::Install { bytes }
+                })
+            }
+            crate::url::PluginSource::Url(_) => None,
+        };
+        self.pending_confirmation = Some(PendingConfirmation {
+            summary: confirm::ConfirmationSummary {
+                id,
+                kind,
+                name: name.clone(),
+                plugin: None,
+                source: source_url.clone(),
+                overwrite,
+                preparing,
+                warnings: confirm::warnings(&name, source_url.as_deref(), overwrite, kind),
+                variables: std::collections::BTreeMap::new(),
+            },
+            started: Instant::now(),
+            ready,
+            exit_after,
+        });
+        if let crate::url::PluginSource::Url(src) = &source {
+            // A download may hang for the whole of its deadline: the prompt
+            // opens at once with only Cancel live, and the body arrives here.
+            let src = src.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let outcome = crate::url::download(&src);
+                if let Err(e) = proxy.send_event(UserEvent::ConfirmationReady { id, outcome }) {
+                    log::debug!("confirmation reply dropped: {e}");
+                }
+            });
+        }
+        let asked = match &source_url {
+            Some(src) => format!("{name} from {src}"),
+            None => name,
+        };
+        self.show_confirmation(&asked, target)
+    }
+
+    /// Ask before running a plugin with variables an external URL supplied.
+    fn begin_variables(
+        &mut self,
+        index: usize,
+        env: std::collections::BTreeMap<String, String>,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> ControlResponse {
+        let plugin = &self.states[index].plugin;
+        let kind = confirm::ConfirmationKind::Variables;
+        let name = plugin.name.clone();
+        let plugin_id = plugin.id.clone();
+        let id = match self.reserve_confirmation() {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        self.pending_confirmation = Some(PendingConfirmation {
+            summary: confirm::ConfirmationSummary {
+                id,
+                kind,
+                name: name.clone(),
+                plugin: Some(plugin_id.clone()),
+                source: None,
+                overwrite: false,
+                preparing: false,
+                warnings: confirm::warnings(&name, None, false, kind),
+                variables: env.clone(),
+            },
+            started: Instant::now(),
+            ready: Some(Ready::Variables { plugin_id, env }),
+            exit_after: None,
+        });
+        self.show_confirmation(&name, target)
+    }
+
+    /// Take the one prompt slot, dropping an expired prompt first.
+    fn reserve_confirmation(&mut self) -> Result<u64, ControlResponse> {
+        if self.pending_confirmation.is_some() {
+            let expired = self
+                .pending_confirmation
+                .as_ref()
+                .is_some_and(|pending| pending.started.elapsed() >= confirm::PENDING_TTL);
+            if !expired {
+                return Err(ControlResponse::Error {
+                    message: "a confirmation is already open".to_string(),
+                });
+            }
+            log::info!("a confirmation expired; replaced");
+            self.drop_confirmation();
+        }
+        let id = self.next_confirmation_id;
+        self.next_confirmation_id += 1;
+        Ok(id)
+    }
+
+    /// Show the pending prompt in the configuration window, or in a browser tab
+    /// when no window can open. A session that can do neither refuses the
+    /// request: nothing is installed without an answer.
+    fn show_confirmation(
+        &mut self,
+        asked: &str,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> ControlResponse {
+        let id = match self.pending_confirmation.as_ref() {
+            Some(pending) => pending.summary.id,
+            None => {
+                return ControlResponse::Error {
+                    message: "no confirmation is waiting".to_string(),
+                }
+            }
+        };
+        let window = self.open_settings_window_at(target, None, None);
+        if let ControlResponse::Ok = window {
+            log::info!("asking about {asked}");
+            return ControlResponse::Confirming { id };
+        }
+        let result = self.control.as_ref().map_or_else(
+            || Err("this session cannot show the confirmation a URL install needs".to_string()),
+            |server| {
+                let url = server.confirm_url(id)?;
+                crate::platform::open_url(&url)
+            },
+        );
+        match result {
+            Ok(()) => {
+                log::info!("asking about {asked} in a browser tab");
+                ControlResponse::Confirming { id }
+            }
+            Err(message) => {
+                log::warn!("cannot show a confirmation: {message}");
+                self.drop_confirmation();
+                ControlResponse::Error {
+                    message: "this session cannot show the confirmation a URL install needs"
+                        .to_string(),
+                }
+            }
+        }
+    }
+
+    /// Answer the open prompt: run what it asked about, or drop it.
+    fn resolve_confirmation(
+        &mut self,
+        id: u64,
+        accept: bool,
+        name: Option<String>,
+        always_allow: bool,
+    ) -> ControlResponse {
+        let Some(pending) = self.pending_confirmation.as_ref() else {
+            return ControlResponse::Error {
+                message: "that confirmation is no longer open".to_string(),
+            };
+        };
+        if pending.summary.id != id {
+            return ControlResponse::Error {
+                message: "that confirmation is no longer open".to_string(),
+            };
+        }
+        if pending.started.elapsed() >= confirm::PENDING_TTL {
+            self.drop_confirmation();
+            return ControlResponse::Error {
+                message: "that confirmation is no longer open".to_string(),
+            };
+        }
+        if !accept {
+            // Cancel works while a source is still being fetched, so it is
+            // checked before readiness.
+            let message = format!("declined {}", pending.summary.name);
+            match &pending.summary.source {
+                Some(src) => log::info!("{message} from {src}"),
+                None => log::info!("{message}"),
+            }
+            self.drop_confirmation();
+            return ControlResponse::Notice { message };
+        }
+        if pending.ready.is_none() {
+            return ControlResponse::Error {
+                message: "the plugin is still being fetched".to_string(),
+            };
+        }
+        let Some(pending) = self.pending_confirmation.take() else {
+            return ControlResponse::Error {
+                message: "that confirmation is no longer open".to_string(),
+            };
+        };
+        let PendingConfirmation { summary, ready, .. } = pending;
+        let Some(ready) = ready else {
+            return ControlResponse::Error {
+                message: "the plugin is still being fetched".to_string(),
+            };
+        };
+        // What the page shows in its status line is the sentence logged here;
+        // a source URL is in the log only, because it can be very long.
+        let outcome: Result<String, String> = match ready {
+            Ready::Install { bytes } => {
+                let name = name.unwrap_or_else(|| summary.name.clone());
+                if !plugin_file_name_ok(&name) {
+                    Err(format!("invalid plugin name {name:?}"))
+                } else {
+                    plugin::ensure_plugin_dirs(&self.config);
+                    match self.config.plugin_dirs.first().cloned() {
+                        None => Err("addplugin needs a plugin directory".to_string()),
+                        Some(dir) => {
+                            let exists_now = dir.join(&name).exists();
+                            if exists_now && !summary.overwrite {
+                                Err(format!("a plugin appeared at {name:?}; ask again"))
+                            } else {
+                                match write_plugin(&dir, &name, &bytes, exists_now) {
+                                    Ok(target) => {
+                                        let message = match summary.source {
+                                            Some(_) => format!(
+                                                "Successfully added plugin {name} from a url"
+                                            ),
+                                            None => {
+                                                format!(
+                                                    "Successfully added plugin {name} from a link"
+                                                )
+                                            }
+                                        };
+                                        match &summary.source {
+                                            Some(src) => log::info!("{message}: {src}"),
+                                            None => log::info!("{message}"),
+                                        }
+                                        log::debug!("wrote {}", target.display());
+                                        self.reload_plugins();
+                                        Ok(message)
+                                    }
+                                    Err(message) => Err(message),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ready::Ephemeral { bytes, exit_after } => {
+                let name = name.unwrap_or_else(|| summary.name.clone());
+                if !plugin_file_name_ok(&name) {
+                    Err(format!("invalid plugin name {name:?}"))
+                } else {
+                    match self.ephemeral.set(&name, &bytes, exit_after) {
+                        Ok(()) => {
+                            let message = format!("Successfully added ephemeral plugin {name}");
+                            match &summary.source {
+                                Some(src) => log::info!("{message}: {src}"),
+                                None => log::info!("{message}"),
+                            }
+                            self.reload_plugins();
+                            Ok(message)
+                        }
+                        Err(message) => Err(message),
+                    }
+                }
+            }
+            Ready::Variables { plugin_id, env } => {
+                let index = self
+                    .states
+                    .iter()
+                    .position(|state| state.plugin.id == plugin_id);
+                match index {
+                    Some(index) => {
+                        // The run consumes the variables by plugin id, so the
+                        // insert precedes it.
+                        self.pending_url_env.insert(plugin_id.clone(), env);
+                        self.start_run(index, RefreshReason::Manual);
+                        if always_allow {
+                            let known = self
+                                .config
+                                .refresh_env_allowed
+                                .iter()
+                                .any(|allowed| allowed.eq_ignore_ascii_case(&summary.name));
+                            if !known {
+                                self.config.refresh_env_allowed.push(summary.name.clone());
+                                if let Err(e) = self.persist_config() {
+                                    log::warn!("cannot record the URL variables allowance: {e}");
+                                }
+                            }
+                        }
+                        let message =
+                            format!("refreshed {} with the variables from a link", summary.name);
+                        log::info!("{message}");
+                        Ok(message)
+                    }
+                    None => Err(format!("unknown plugin: {plugin_id}")),
+                }
+            }
+        };
+        self.drop_confirmation();
+        match outcome {
+            Ok(message) => ControlResponse::Notice { message },
+            Err(message) => {
+                log::warn!("{message}");
+                ControlResponse::Error { message }
+            }
+        }
+    }
+
+    /// Drop the open prompt and forget the tokens minted for it.
+    fn drop_confirmation(&mut self) {
+        let Some(pending) = self.pending_confirmation.take() else {
+            return;
+        };
+        if let Some(server) = &self.control {
+            server.drop_scoped(pending.summary.id);
+        }
+    }
+
     fn refresh_all(&mut self) {
         for index in 0..self.states.len() {
             self.start_run(index, RefreshReason::Manual);
@@ -2437,17 +2980,23 @@ impl App {
             .map(|(position, _)| position)
     }
 
-    /// Rename a plugin file to enable or disable it, then rediscover.
-    fn set_plugin_enabled(&mut self, path: &std::path::Path, enabled: bool) -> Result<(), String> {
+    /// Rename a plugin file to enable or disable it, then rediscover. The
+    /// returned sentence is both the log line and the status the page shows.
+    fn set_plugin_enabled(
+        &mut self,
+        path: &std::path::Path,
+        enabled: bool,
+    ) -> Result<String, String> {
         self.stop_plugins_at(path);
         // An ephemeral plugin has no file to keep around while disabled: it is
         // this run's, so disabling it removes it.
         if !enabled {
             if let Some(name) = self.ephemeral_name(path) {
                 self.ephemeral.set(&name, b"", None)?;
-                log::info!("removed ephemeral plugin {name}");
+                let message = format!("removed ephemeral plugin {name}");
+                log::info!("{message}");
                 self.reload_plugins();
-                return Ok(());
+                return Ok(message);
             }
         }
         let result = if enabled {
@@ -2457,14 +3006,14 @@ impl App {
         };
         match result {
             Ok(target) => {
-                log::info!(
-                    "{} plugin {} to {}",
+                let message = format!(
+                    "{} plugin {}",
                     if enabled { "enabled" } else { "disabled" },
-                    path.display(),
                     target.display()
                 );
+                log::info!("{message}");
                 self.reload_plugins();
-                Ok(())
+                Ok(message)
             }
             Err(e) => Err(format!("{e:#}")),
         }
@@ -2491,22 +3040,27 @@ impl App {
                     };
                 };
                 self.start_run(index, RefreshReason::Manual);
-                ControlResponse::Ok
+                let message = format!("restarted plugin {}", self.states[index].plugin.name);
+                log::info!("{message}");
+                ControlResponse::Notice { message }
             }
             ControlRequest::RefreshAll => {
                 self.refresh_all();
-                ControlResponse::Ok
+                let message = "refreshed every plugin".to_string();
+                log::info!("{message}");
+                ControlResponse::Notice { message }
             }
             ControlRequest::ReloadPlugins => {
-                self.reload_plugins();
-                ControlResponse::Ok
+                let message = self.reload_plugins();
+                ControlResponse::Notice { message }
             }
             ControlRequest::AddPlugin { path } => {
                 match plugin::add_plugin(&path, &self.config.plugin_dirs, self.config.auto_chmod) {
                     Ok(target) => {
-                        log::info!("added plugin {}", target.display());
+                        let message = format!("added plugin {}", target.display());
+                        log::info!("{message}");
                         self.reload_plugins();
-                        ControlResponse::Ok
+                        ControlResponse::Notice { message }
                     }
                     Err(e) => ControlResponse::Error {
                         message: format!("{e:#}"),
@@ -2524,7 +3078,9 @@ impl App {
                     plugin::apply_edit(&path, &name, &interval, enabled, &self.config.plugin_dirs);
                 match result {
                     Ok(target) => {
-                        log::info!("renamed plugin {} to {}", path.display(), target.display());
+                        let message =
+                            format!("renamed plugin {} to {}", path.display(), target.display());
+                        log::info!("{message}");
                         let from = plugin::environment_key(&path);
                         let to = plugin::environment_key(&target);
                         if from != to && self.config.rename_plugin_environment(&from, &to) {
@@ -2533,7 +3089,7 @@ impl App {
                             }
                         }
                         self.reload_plugins();
-                        ControlResponse::Renamed { name: to }
+                        ControlResponse::Renamed { name: to, message }
                     }
                     Err(message) => ControlResponse::Error { message },
                 }
@@ -2562,18 +3118,20 @@ impl App {
                 if let Some(name) = self.ephemeral_name(&path) {
                     return match self.ephemeral.set(&name, b"", None) {
                         Ok(()) => {
-                            log::info!("removed ephemeral plugin {name}");
+                            let message = format!("removed ephemeral plugin {name}");
+                            log::info!("{message}");
                             self.reload_plugins();
-                            ControlResponse::Ok
+                            ControlResponse::Notice { message }
                         }
                         Err(message) => ControlResponse::Error { message },
                     };
                 }
                 match plugin::remove_plugin(&path, &self.config.plugin_dirs) {
                     Ok(()) => {
-                        log::info!("removed plugin {}", path.display());
+                        let message = format!("removed plugin {}", path.display());
+                        log::info!("{message}");
                         self.reload_plugins();
-                        ControlResponse::Ok
+                        ControlResponse::Notice { message }
                     }
                     Err(e) => ControlResponse::Error {
                         message: format!("{e:#}"),
@@ -2582,7 +3140,7 @@ impl App {
             }
             ControlRequest::SetPluginEnabled { path, enabled } => {
                 match self.set_plugin_enabled(&path, enabled) {
-                    Ok(()) => ControlResponse::Ok,
+                    Ok(message) => ControlResponse::Notice { message },
                     Err(message) => ControlResponse::Error { message },
                 }
             }
@@ -2610,6 +3168,7 @@ impl App {
                     },
                     None => None,
                 };
+                let mut notice = None;
                 if self
                     .config
                     .set_plugin_environment(&key, canonical.as_deref())
@@ -2617,24 +3176,29 @@ impl App {
                     if let Err(e) = self.persist_config() {
                         return ControlResponse::Error { message: e };
                     }
-                    log::info!(
+                    let message = format!(
                         "plugin {key}: environment {}",
                         canonical.as_deref().unwrap_or("Default")
                     );
+                    log::info!("{message}");
+                    notice = Some(message);
                 }
                 // A plugin whose environment was just created has to run in it.
                 self.reload_plugins();
-                ControlResponse::Ok
+                match notice {
+                    Some(message) => ControlResponse::Notice { message },
+                    None => ControlResponse::Ok,
+                }
             }
             ControlRequest::SaveConfig { config } => match self.save_config(*config) {
-                Ok(()) => {
+                Ok(message) => {
                     // A mode that no longer paints the screen drops the picture
                     // it kept, and a mode that now wants one takes it.
                     self.forget_stale_backdrop();
                     if self.wants_screen_picture() && !self.backdrop_cache.ready() {
                         self.backdrop_cache.refresh(self.desktop);
                     }
-                    ControlResponse::Ok
+                    ControlResponse::Notice { message }
                 }
                 Err(message) => ControlResponse::Error { message },
             },
@@ -2660,13 +3224,15 @@ impl App {
                     .and_then(|merged| crate::metadata::write_vars(&path, &merged));
                 match result {
                     Ok(()) => {
+                        let name = self.states[index].plugin.name.clone();
+                        let message = format!("variables saved for {name}");
                         logging::plugin_log(
                             &self.states[index].plugin.id,
                             log::Level::Info,
-                            format_args!("variables saved"),
+                            format_args!("{message}"),
                         );
                         self.start_run(index, RefreshReason::Manual);
-                        ControlResponse::Ok
+                        ControlResponse::Notice { message }
                     }
                     Err(message) => ControlResponse::Error { message },
                 }
@@ -2783,9 +3349,59 @@ impl App {
                     ),
                 },
             },
-            ControlRequest::Url { url } => match crate::url::parse(&url) {
-                Ok(command) => self.run_scheme_command(command),
-                Err(message) => ControlResponse::Error { message },
+            ControlRequest::Url { url } => {
+                // The tray's own record of what arrived, before it is judged:
+                // the client that sent it may have had no console, and the
+                // settings window shows this ring, not another process's log
+                // file. A URL that fails to parse is still what came in.
+                log::info!("URL request: {url}");
+                match crate::url::parse(&url) {
+                    Ok(command) => self.run_scheme_command(command, Origin::Cli, target),
+                    Err(message) => {
+                        log::warn!("{message}");
+                        ControlResponse::Error { message }
+                    }
+                }
+            }
+            ControlRequest::Confirmation { id } => {
+                let pending = self.pending_confirmation.as_ref().filter(|pending| {
+                    pending.summary.id == id && pending.started.elapsed() < confirm::PENDING_TTL
+                });
+                match pending {
+                    None => ControlResponse::Error {
+                        message: "that confirmation is no longer open".to_string(),
+                    },
+                    Some(pending) => ControlResponse::Confirmation {
+                        confirmation: pending.ready.as_ref().map(|ready| {
+                            Box::new(confirm::Confirmation {
+                                summary: pending.summary.clone(),
+                                body: match ready {
+                                    Ready::Install { bytes } | Ready::Ephemeral { bytes, .. } => {
+                                        body_text(bytes)
+                                    }
+                                    Ready::Variables { .. } => String::new(),
+                                },
+                            })
+                        }),
+                    },
+                }
+            }
+            ControlRequest::ResolveConfirmation {
+                id,
+                accept,
+                name,
+                always_allow,
+            } => self.resolve_confirmation(id, accept, name, always_allow),
+            ControlRequest::PluginName { name, ephemeral } => ControlResponse::PluginName {
+                valid: plugin_file_name_ok(&name),
+                taken: if ephemeral {
+                    self.ephemeral.taken(&name)
+                } else {
+                    self.config
+                        .plugin_dirs
+                        .first()
+                        .is_some_and(|dir| dir.join(&name).exists())
+                },
             },
             ControlRequest::MenuBackdrop { monitor } => {
                 if self.wants_screen_picture() && !self.backdrop_cache.ready() {
@@ -2926,7 +3542,9 @@ impl App {
             .map_err(|e| format!("{e:#}"))
     }
 
-    fn save_config(&mut self, mut next: Config) -> Result<(), String> {
+    fn save_config(&mut self, mut next: Config) -> Result<String, String> {
+        let previous_startup = self.config.run_at_startup;
+        let previous_access = self.config.url_access_level();
         // Before normalisation: it repairs a bad template with the platform
         // default, which would hide the problem from the person who typed it.
         next.validate_templates()?;
@@ -2956,9 +3574,14 @@ impl App {
         if !crate::config::valid_menu_shadow(&next.menu_shadow) {
             return Err("menu_shadow must be auto, on or off".to_string());
         }
+        if !crate::config::valid_url_access(&next.url_access) {
+            return Err("url_access must be all, cli, internal or off".to_string());
+        }
         next.write_to(&self.config_path)
             .map_err(|e| format!("{e:#}"))?;
         self.file_plugin_dirs = next.plugin_dirs.clone();
+        let startup_wanted = next.run_at_startup;
+        let access_wanted = next.url_access_level();
         let mut effective = next;
         effective.set_plugin_dirs(self.plugin_dir_override.clone());
         self.config = effective;
@@ -2982,8 +3605,33 @@ impl App {
         self.app_tray = None;
         self.app_menu_key = None;
         self.update_app_tray();
-        log::info!("configuration reloaded");
-        Ok(())
+        if startup_wanted != previous_startup {
+            crate::autostart::set_enabled(startup_wanted).map_err(|e| {
+                format!(
+                    "cannot {} running at startup: {e}",
+                    if startup_wanted { "enable" } else { "disable" }
+                )
+            })?;
+        }
+        if access_wanted != previous_access {
+            let result = match access_wanted {
+                crate::url::Access::All => crate::url::register_scheme(),
+                _ => crate::url::unregister_scheme(),
+            };
+            result.map_err(|e| {
+                format!(
+                    "cannot {} the URL handler: {e}",
+                    if access_wanted == crate::url::Access::All {
+                        "register"
+                    } else {
+                        "unregister"
+                    }
+                )
+            })?;
+        }
+        let message = "configuration reloaded".to_string();
+        log::info!("{message}");
+        Ok(message)
     }
 
     fn preview_png(&self, id: &str) -> Result<(Vec<u8>, u32, u32), String> {
@@ -3254,53 +3902,65 @@ fn open_path(path: &std::path::Path) -> ControlResponse {
     }
 }
 
-/// Write a plugin script into the first plugin directory.
+/// The bytes a plugin source names, fetched or already in hand.
+fn fetch_source(source: &crate::url::PluginSource) -> Result<Vec<u8>, String> {
+    match source {
+        crate::url::PluginSource::Url(src) => crate::url::download(src),
+        crate::url::PluginSource::Content(text) => Ok(text.as_bytes().to_vec()),
+    }
+}
+
+/// A prompt shows the code as text. A binary body is still installable, so it
+/// is described rather than refused.
+fn body_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => format!("the file is not text ({} bytes)", bytes.len()),
+    }
+}
+
+/// The name rule a plugin file must satisfy, shared by the writer and the
+/// prompt's name check so a name the page accepts is one the writer takes.
 ///
-/// Both `addplugin` forms end here, so a script that arrived over the network
-/// is placed exactly like one that came inline.
+/// Discovery ignores dot names and reads the suffixes as sidecars, so a name
+/// with either would report success for a plugin that never appears.
+fn plugin_file_name_ok(name: &str) -> bool {
+    crate::url::valid_name(name)
+        && !name.ends_with(".vars.json")
+        && !name.ends_with(".off")
+        && !name.ends_with(".disabled")
+}
+
+/// Write a plugin script into `dir`, staging it beside its target.
 ///
-/// The file is written under a dot name beside its target and renamed into
-/// place: discovery skips dot names, the rename is atomic on the destination
-/// filesystem, and the mode that makes a script executable survives it.
-fn install_plugin(
-    config: &Config,
-    name: Option<&str>,
-    source: &crate::url::PluginSource,
+/// The file is written under a dot name and renamed into place: discovery
+/// skips dot names, the rename is atomic on the destination filesystem, and the
+/// mode that makes a script executable survives it. `replace` says whether an
+/// existing file at `name` is replaced; it is decided by the caller, which has
+/// seen what the reader was told.
+fn write_plugin(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+    replace: bool,
 ) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    let bytes = match source {
-        crate::url::PluginSource::Url(src) => crate::url::download(src)?,
-        crate::url::PluginSource::Content(text) => text.as_bytes().to_vec(),
-    };
-    let name = match name {
-        Some(name) => name.to_string(),
-        None => match source {
-            crate::url::PluginSource::Url(src) => name_from_url(src),
-            // Only the parser can produce content without a name, and it
-            // refuses; this keeps a direct caller from writing a nameless file.
-            crate::url::PluginSource::Content(_) => "plugin.1m.sh".to_string(),
-        },
-    };
-    if name.ends_with(".vars.json") || name.ends_with(".off") || name.ends_with(".disabled") {
-        return Err(format!("addplugin names a non-plugin file: {name}"));
+    if !plugin_file_name_ok(name) {
+        return Err(format!("invalid plugin name {name:?}"));
     }
-    // A downloaded source installs on a worker thread and inline content on
-    // the event loop. Claiming a name is a check followed by a rename, so only
-    // one installer may be between them at a time: `rename` replaces an
-    // existing file silently.
+    // Claiming a name is a check followed by a rename, so only one installer
+    // may be between them at a time.
     static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _installing = INSTALL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = config
-        .plugin_dirs
-        .first()
-        .cloned()
-        .ok_or_else(|| "addplugin needs a plugin directory".to_string())?;
-    plugin::ensure_plugin_dirs(config);
-    let target = dir.join(&name);
+    let target = dir.join(name);
     if target.exists() {
-        return Err(format!("plugin already exists: {}", target.display()));
+        if !replace {
+            return Err(format!("plugin already exists: {}", target.display()));
+        }
+        // `rename` replaces a file on Unix but not on Windows.
+        let _ = std::fs::remove_file(&target);
     }
     static STAGE: AtomicU64 = AtomicU64::new(0);
     let staged = dir.join(format!(
@@ -3308,7 +3968,7 @@ fn install_plugin(
         std::process::id(),
         STAGE.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = crate::fsutil::write_private(&staged, &bytes).and_then(|()| {
+    let written = crate::fsutil::write_private(&staged, bytes).and_then(|()| {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3323,21 +3983,33 @@ fn install_plugin(
     Ok(target)
 }
 
-/// The file name a plugin URL implies: its last path segment, when that is a
-/// plain file name.
-fn name_from_url(src: &str) -> String {
-    let path = src.split(['?', '#']).next().unwrap_or(src);
-    let segment = path.rsplit('/').next().unwrap_or("");
-    let valid = (1..=128).contains(&segment.len())
-        && !segment.starts_with('.')
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if valid {
-        segment.to_string()
-    } else {
-        "plugin.1m.sh".to_string()
-    }
+/// Write a plugin script into the first plugin directory.
+///
+/// Both `addplugin` forms end here, so a script that arrived over the network
+/// is placed exactly like one that came inline. A menu row's own `addplugin`
+/// refuses a name that is already taken.
+fn install_plugin(
+    config: &Config,
+    name: Option<&str>,
+    source: &crate::url::PluginSource,
+) -> Result<PathBuf, String> {
+    let bytes = fetch_source(source)?;
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => match source {
+            crate::url::PluginSource::Url(src) => crate::url::name_from_url(src),
+            // Only the parser can produce content without a name, and it
+            // refuses; this keeps a direct caller from writing a nameless file.
+            crate::url::PluginSource::Content(_) => "plugin.1m.sh".to_string(),
+        },
+    };
+    let dir = config
+        .plugin_dirs
+        .first()
+        .cloned()
+        .ok_or_else(|| "addplugin needs a plugin directory".to_string())?;
+    plugin::ensure_plugin_dirs(config);
+    write_plugin(&dir, &name, &bytes, false)
 }
 
 pub fn run(
@@ -3383,6 +4055,37 @@ pub fn run(
                 "cannot write configuration {}: {e:#}",
                 config_path.display()
             ),
+        }
+    }
+    // The configuration file is the source of truth for both OS integrations:
+    // an edit applies at the next start, a save applies at once. A failure is
+    // not fatal. Only macOS is quiet about it: a development build there has no
+    // bundle, so it would say so on every start.
+    let quiet = cfg!(target_os = "macos");
+    if let Err(e) = crate::autostart::set_enabled(config.run_at_startup) {
+        let message = format!(
+            "cannot {} running at startup: {e}",
+            if config.run_at_startup {
+                "enable"
+            } else {
+                "disable"
+            }
+        );
+        if quiet {
+            log::debug!("{message}");
+        } else {
+            log::warn!("{message}");
+        }
+    }
+    let applied = match config.url_access_level() {
+        crate::url::Access::All => crate::url::register_scheme(),
+        _ => crate::url::unregister_scheme(),
+    };
+    if let Err(e) = applied {
+        if quiet {
+            log::debug!("URL handler: {e}");
+        } else {
+            log::warn!("URL handler: {e}");
         }
     }
     // The sinks the tray icons report through. Linux items carry them; the
@@ -3540,7 +4243,9 @@ pub fn run(
             Event::UserEvent(UserEvent::Tick) => app.on_tick(),
             Event::UserEvent(UserEvent::Scheme { url }) => match crate::url::parse(&url) {
                 Ok(command) => {
-                    if let ControlResponse::Error { message } = app.run_scheme_command(command) {
+                    if let ControlResponse::Error { message } =
+                        app.run_scheme_command(command, Origin::Internal, event_loop)
+                    {
                         log::warn!("{message}");
                     }
                 }
@@ -3566,6 +4271,44 @@ pub fn run(
                 }
                 Err(message) => log::warn!("{message}"),
             },
+            Event::UserEvent(UserEvent::ConfirmationReady { id, outcome }) => {
+                let applies = app
+                    .pending_confirmation
+                    .as_ref()
+                    .is_some_and(|pending| pending.summary.id == id);
+                if !applies {
+                    log::debug!("a confirmation closed before its plugin arrived");
+                    return;
+                }
+                match outcome {
+                    Ok(bytes) => {
+                        if let Some(pending) = app.pending_confirmation.as_mut() {
+                            let ephemeral =
+                                pending.summary.kind == confirm::ConfirmationKind::Ephemeral;
+                            pending.ready = Some(if ephemeral {
+                                Ready::Ephemeral {
+                                    bytes,
+                                    exit_after: pending.exit_after,
+                                }
+                            } else {
+                                Ready::Install { bytes }
+                            });
+                            pending.summary.preparing = false;
+                        }
+                    }
+                    Err(message) => {
+                        // A prompt whose code cannot be fetched has nothing to
+                        // ask about: it is dropped, and the log says why.
+                        let source = app
+                            .pending_confirmation
+                            .as_ref()
+                            .and_then(|pending| pending.summary.source.clone())
+                            .unwrap_or_default();
+                        app.drop_confirmation();
+                        log::warn!("cannot fetch {source}: {message}");
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::OpenWebView { plugin, request }) => {
                 app.open_webview(event_loop, plugin, request);
             }
@@ -3662,7 +4405,7 @@ pub fn run(
                     match crate::url::parse(url.as_str()) {
                         Ok(command) => {
                             if let ControlResponse::Error { message } =
-                                app.run_scheme_command(command)
+                                app.run_scheme_command(command, Origin::Handler, event_loop)
                             {
                                 log::warn!("{message}");
                             }
@@ -3797,9 +4540,14 @@ fn known_plugin_keys(config: &Config, disabled: &[plugin::DisabledPlugin]) -> Ha
 
 #[cfg(test)]
 mod tests {
-    use super::{click_policy, known_plugin_keys, page_anchor};
+    use super::{
+        click_policy, confirm_kind, known_plugin_keys, page_anchor, url_refusal, write_plugin,
+        Origin,
+    };
     use crate::config::{Config, Override};
+    use crate::confirm::ConfirmationKind;
     use crate::plugin;
+    use std::collections::BTreeMap;
 
     /// A mapping names a plugin that exists, so a save keeps it while the
     /// plugin is here — including one a configuration override hides, which a
@@ -3846,6 +4594,136 @@ mod tests {
         );
         assert!(keys.contains("sleepy"), "{keys:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name is claimed by a check and a rename, and the prompt decides
+    /// replacement from what the reader was told: the writer honours that
+    /// decision and refuses a name discovery would not find.
+    #[test]
+    fn a_plugin_name_is_written_once_unless_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-write-plugin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho one\n", false).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho one\n");
+
+        let refused = write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", false).unwrap_err();
+        assert!(refused.starts_with("plugin already exists"), "{refused}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho one\n");
+
+        write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", true).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho two\n");
+
+        let invalid = write_plugin(&dir, "../x", b"", true).unwrap_err();
+        assert_eq!(invalid, "invalid plugin name \"../x\"");
+
+        // The staging file is gone either way: only the plugin is left.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["x.1m.sh"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A menu row names code that is installed, so its command runs at once. A
+    /// URL from anywhere else asks first, and only where the command installs
+    /// code or changes what a plugin runs.
+    #[test]
+    fn only_an_external_caller_is_asked_before_code_runs() {
+        use crate::url::{Command, EphemeralBody, Notification, PluginSource};
+        let env = std::collections::BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
+        let install = Command::AddPlugin {
+            name: None,
+            source: PluginSource::Url("https://example.com/x.1m.sh".into()),
+        };
+        let ephemeral = Command::SetEphemeralPlugin {
+            name: "e".into(),
+            body: EphemeralBody::Content("#!/bin/sh\necho hi\n".into()),
+            exit_after: None,
+        };
+        let commands = [
+            Command::RefreshAllPlugins,
+            Command::RefreshPlugin {
+                name: Some("a".into()),
+                index: None,
+                env: BTreeMap::new(),
+            },
+            Command::SetPluginEnabled {
+                name: "a".into(),
+                state: None,
+            },
+            Command::Notify(Notification {
+                title: "t".into(),
+                subtitle: String::new(),
+                body: String::new(),
+                href: None,
+                silent: false,
+            }),
+            install.clone(),
+            ephemeral.clone(),
+        ];
+        for command in &commands {
+            assert_eq!(
+                confirm_kind(command, Origin::Internal),
+                None,
+                "internal {command:?}"
+            );
+        }
+
+        assert_eq!(
+            confirm_kind(&install, Origin::Cli),
+            Some(ConfirmationKind::Install)
+        );
+        assert_eq!(
+            confirm_kind(&ephemeral, Origin::Cli),
+            Some(ConfirmationKind::Ephemeral)
+        );
+        // A macOS Apple Event is the same untrusted caller as the command line.
+        assert_eq!(
+            confirm_kind(&install, Origin::Handler),
+            Some(ConfirmationKind::Install)
+        );
+        assert_eq!(
+            confirm_kind(
+                &Command::RefreshPlugin {
+                    name: Some("a".into()),
+                    index: None,
+                    env,
+                },
+                Origin::Cli
+            ),
+            Some(ConfirmationKind::Variables)
+        );
+        // A refresh without variables runs what the plugin already runs.
+        assert_eq!(
+            confirm_kind(
+                &Command::RefreshPlugin {
+                    name: Some("a".into()),
+                    index: None,
+                    env: BTreeMap::new(),
+                },
+                Origin::Cli
+            ),
+            None
+        );
+        assert_eq!(confirm_kind(&Command::RefreshAllPlugins, Origin::Cli), None);
+        assert_eq!(
+            confirm_kind(
+                &Command::SetPluginEnabled {
+                    name: "a".into(),
+                    state: None,
+                },
+                Origin::Cli
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3950,5 +4828,38 @@ mod tests {
             ),
             crate::menu::html::MenuAnchor::Click { x: 300.0, y: 50.0 }
         );
+    }
+
+    /// The level decides every source, and the sentence names the level's
+    /// reason so the reader can find the row that refuses it.
+    #[test]
+    fn an_access_level_refuses_the_sources_it_excludes() {
+        use crate::url::Access;
+        let off = "URL access is off (Settings → URL access)";
+        let cli =
+            "the command line may not run trayscripter:// commands here (Settings → URL access)";
+        let handler = "links from other applications may not run trayscripter:// commands here \
+                       (Settings → URL access)";
+        let table = [
+            (Access::Off, Origin::Internal, Some(off)),
+            (Access::Off, Origin::Cli, Some(off)),
+            (Access::Off, Origin::Handler, Some(off)),
+            (Access::Internal, Origin::Internal, None),
+            (Access::Internal, Origin::Cli, Some(cli)),
+            (Access::Internal, Origin::Handler, Some(handler)),
+            (Access::Cli, Origin::Internal, None),
+            (Access::Cli, Origin::Cli, None),
+            (Access::Cli, Origin::Handler, Some(handler)),
+            (Access::All, Origin::Internal, None),
+            (Access::All, Origin::Cli, None),
+            (Access::All, Origin::Handler, None),
+        ];
+        for (access, origin, expected) in table {
+            assert_eq!(
+                url_refusal(access, origin).as_deref(),
+                expected,
+                "{access:?} and {origin:?}"
+            );
+        }
     }
 }
