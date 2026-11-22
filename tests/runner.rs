@@ -129,12 +129,16 @@ fn background_descendant_holding_stdout_does_not_block() {
 /// A descendant that keeps *writing* is the case a per-message timeout misses:
 /// every chunk restarts the wait, so the run never ends. The 500 ms budget is
 /// for the whole join, so the run finishes and the reader is detached.
+///
+/// The plugin writes its own line *before* starting the descendant: both share
+/// one pipe, so writing them the other way round would race, and a loaded
+/// machine would put a dot in front of the plugin's output.
 #[test]
 fn a_descendant_that_keeps_writing_does_not_hold_the_run() {
     let root = common::temp_dir("runner-trickle");
     common::write(
         &root.join("trickle.sh"),
-        "#!/bin/sh\n(sh -c 'while :; do echo .; sleep 0.1; done' &) ; echo ok\n",
+        "#!/bin/sh\necho ok\n(sh -c 'while :; do echo .; sleep 0.1; done' &)\n",
     );
     let started = Instant::now();
     let result = run(
