@@ -418,6 +418,8 @@ pub fn kill_tree(pid: u32) {
 mod tests {
     use super::*;
 
+    /// A flag no run sets, for the tests that spawn a child and wait for it.
+    #[cfg(unix)]
     fn never() -> AtomicBool {
         AtomicBool::new(false)
     }

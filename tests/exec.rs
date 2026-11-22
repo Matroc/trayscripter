@@ -347,3 +347,45 @@ fn stale_launchers_are_pruned() {
     assert!(fresh.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The regression: a launcher the command never names made an environment fail
+/// when its cache directory was unwritable — a build sandbox, or a read-only
+/// home — even though the command runs the script itself and needs no file of
+/// ours. A command that does name `{launcher}` still needs it, and its failure
+/// is still reported.
+#[test]
+fn an_environment_that_does_not_name_the_launcher_needs_no_directory() {
+    let root = common::temp_dir("exec-no-launcher");
+    // A file where the launcher directory would go: nothing can be created
+    // under it, which is the case the fix is about.
+    let blocked = root.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let script = root.join("p.1m.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    let dirs: Vec<PathBuf> = Vec::new();
+    let args: Vec<String> = Vec::new();
+
+    let direct = exec::Environment {
+        template: "#!/bin/sh\nexec {shebang} {script} {args}\n",
+        command: "{script}",
+        script: &script,
+        cwd: &root,
+        args: &args,
+        dirs: &dirs,
+        login: false,
+    };
+    assert!(
+        direct.prepare(&blocked).is_ok(),
+        "the script runs itself; no launcher has to be written"
+    );
+
+    let through_launcher = exec::Environment {
+        command: "{launcher}",
+        ..direct
+    };
+    assert!(
+        through_launcher.prepare(&blocked).is_err(),
+        "a command that runs the launcher has to be able to write it"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

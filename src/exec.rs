@@ -672,7 +672,12 @@ pub struct Prepared {
 }
 
 /// How long an `ETXTBSY` from a just-written launcher is retried for.
-const SPAWN_RETRY: Duration = Duration::from_millis(50);
+///
+/// The kernel clears the answer as soon as the other process execs, which is
+/// microseconds; the budget is generous because a loaded machine may not get
+/// around to that process for a while, and a shorter one turned a busy launcher
+/// into a failed run there.
+const SPAWN_RETRY: Duration = Duration::from_secs(1);
 /// How long one retry waits before it tries the exec again.
 const SPAWN_BACKOFF: Duration = Duration::from_millis(5);
 
@@ -793,7 +798,10 @@ impl Environment<'_> {
     }
 
     /// Render the body around `script` and write it as a launcher.
-    fn prepare_launcher(&self, dir: &Path) -> Result<(Rendered<'_>, String), String> {
+    /// Render the body an environment runs, and name the launcher it would be
+    /// written to. The file itself is written by [`Environment::prepare`] and
+    /// only when a template names it.
+    fn render_body(&self, dir: &Path) -> Result<(Rendered<'_>, String), String> {
         let rendered = self.rendered(dir, Language::Shell)?;
         let body = substitute(
             self.template,
@@ -801,17 +809,18 @@ impl Environment<'_> {
             Quoting::Shell,
             Context::Environment,
         )?;
-        write_launcher(&rendered.launcher, &body)?;
         Ok((rendered, body))
     }
 
     /// The headless command: the first candidate of the environment command
     /// that resolves, or the launcher itself when the command is empty.
     pub fn prepare(&self, dir: &Path) -> Result<Prepared, String> {
-        let (rendered, body) = self.prepare_launcher(dir)?;
+        let (rendered, body) = self.render_body(dir)?;
         let values = rendered.values();
         let candidates = split_command(self.command);
         if candidates.is_empty() {
+            // An empty command runs the body itself, so the file is needed.
+            write_launcher(&rendered.launcher, &body)?;
             let mut command = Command::new(&rendered.launcher);
             with_environment_path(&mut command, self.dirs);
             return Ok(Prepared {
@@ -829,9 +838,20 @@ impl Environment<'_> {
             };
             let mut argv: Vec<String> = Vec::new();
             let mut wants_body = false;
+            let mut wants_launcher = false;
             for token in tokens {
                 if token == "{stdin}" {
                     wants_body = true;
+                } else if token.contains("{launcher") {
+                    // `{launcher}`, `{launcher_posix}`, `{launcher_dir}` and
+                    // `{launcher_name}` all need the file on disk.
+                    wants_launcher = true;
+                    argv.push(substitute(
+                        &token,
+                        &values,
+                        Quoting::Argv,
+                        Context::Environment,
+                    )?);
                 } else if token == "{args}" {
                     argv.extend(self.args.iter().cloned());
                 } else {
@@ -846,6 +866,14 @@ impl Environment<'_> {
             let Some(program) = argv.first() else {
                 continue;
             };
+            if wants_launcher {
+                // A directory that cannot hold the launcher is only an error
+                // for an environment that runs it: a command naming the script
+                // itself needs no file of ours. The file is written before the
+                // program lookup, because the lookup finds the launcher by its
+                // path.
+                write_launcher(&rendered.launcher, &body)?;
+            }
             let Some(path) = find_program(program, self.dirs) else {
                 log::debug!("environment command {candidate:?}: {program} is not here; skipped");
                 continue;
@@ -856,7 +884,7 @@ impl Environment<'_> {
             crate::platform::hide_console(&mut command);
             log::debug!(
                 "environment: {} via {}",
-                rendered.launcher.display(),
+                rendered.script.display(),
                 path.display()
             );
             return Ok(Prepared {
@@ -882,7 +910,8 @@ impl Environment<'_> {
         quoting: Quoting,
         run_quoting: Quoting,
     ) -> Result<String, String> {
-        let (rendered, _) = self.prepare_launcher(dir)?;
+        let (rendered, environment_body) = self.render_body(dir)?;
+        write_launcher(&rendered.launcher, &environment_body)?;
         let run = environment_line(self.command, &rendered.values(), run_quoting)?;
         let mut outer = rendered;
         outer.run = run;

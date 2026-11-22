@@ -405,7 +405,7 @@ pub(crate) fn create(
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
-                let _ = (&view, title_for(&view));
+                let _ = &view;
             }
         }
 
@@ -528,7 +528,7 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
                 tray.inner.icon.set_title(title);
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = (&view, title_for(&view));
+            let _ = &view;
         }
         tray.set_tooltip(&tooltip(state));
         tray_set_visible(tray, true);

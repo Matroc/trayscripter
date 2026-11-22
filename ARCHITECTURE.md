@@ -120,6 +120,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `stream.rs` | Long-lived child of a streamable plugin, `~~~` framing, stdin slot. |
 | `scheduler.rs` | Per-plugin state machine, due-time arithmetic and cron integration. |
 | `store/mod.rs` | The loaded configuration and the file it came from: persist, save. |
+| `host/mod.rs` | The plugin set: discovery, reload, each plugin's state, starting and cancelling runs, the due scan. |
 | `install/mod.rs` | Staging a source and writing what it produced: one script, or a package. |
 | `cron.rs` | `<swiftbar.schedule>` parser and next-occurrence search. |
 | `theme.rs` | Light/dark detection and theme text colours. |
@@ -139,7 +140,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `url.rs` | The `trayscripter://` grammar, the download an `src=` form performs, and the per-platform scheme registration. |
 | `ephemeral.rs` | The directory of scripts `setephemeralplugin` writes, their modes and their expiry. |
 | `notify.rs` | One notification, in the platform's own notifier. On macOS it is posted in-process by `src/notify_macos.m` (compiled into the binary), so the notification carries this app's icon and alert style and its `href` opens on a click; outside an app bundle there is no identity to post from and `osascript` is used instead. |
-| `app.rs` | `UserEvent`, event-loop wiring, dispatch, snapshots, control commands, plugin reload. |
+| `app.rs` | `UserEvent`, event-loop wiring, dispatch, tray and menu presentation, snapshots, control commands. |
 | `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
 | `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
 | `terminal.rs` | Action script generation and terminal command templates. |

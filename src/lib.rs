@@ -11,6 +11,7 @@ pub mod cron;
 pub mod ephemeral;
 pub mod exec;
 mod fsutil;
+pub mod host;
 pub mod hotkey;
 pub mod icons;
 pub mod install;

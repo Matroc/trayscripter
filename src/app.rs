@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use tao::event::{Event, StartCause};
@@ -280,7 +279,7 @@ struct App {
     store: crate::store::ConfigStore,
     installer: crate::install::Installer,
     plugin_dir_override: Vec<PathBuf>,
-    states: Vec<PluginState>,
+    host: crate::host::PluginHost,
     trays: Vec<Option<Tray>>,
     /// Rendered content hash per plugin, so an unchanged menu is not replaced.
     menu_signatures: Vec<u64>,
@@ -293,7 +292,6 @@ struct App {
     pending_app_menu: Option<u64>,
     app_tray: Option<Tray>,
     actions: HashMap<String, ClickAction>,
-    disabled_plugins: Vec<plugin::DisabledPlugin>,
     control: Option<ControlServer>,
     proxy: EventLoopProxy<UserEvent>,
     /// Sinks the tray icons report through.
@@ -344,9 +342,6 @@ struct App {
     backdrop_cache: crate::portal::Cache,
     /// The whole desktop in physical pixels, which is what a grab covers.
     desktop: crate::portal::Rect,
-    /// Environment a `refreshplugin?…` URL passed for the next run of a
-    /// plugin, consumed by `start_run`.
-    pending_url_env: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// The scripts `setephemeralplugin` created, and when each expires.
     ephemeral: crate::ephemeral::Store,
     /// The external URL command waiting for its answer, if any.
@@ -379,15 +374,19 @@ impl App {
         // must not leave its scripts for the next one to discover.
         let mut ephemeral = crate::ephemeral::Store::new();
         ephemeral.clear();
-        let states: Vec<PluginState> = plugin::discover(&config)
-            .into_iter()
-            .map(|plugin| PluginState::new(plugin, true))
-            .collect();
-        let disabled_plugins = plugin::discover_disabled(&config);
-        let trays = (0..states.len()).map(|_| None).collect();
-        let menu_signatures = vec![0; states.len()];
-        let renderings = (0..states.len()).map(|_| None).collect();
-        let pending_menus = (0..states.len()).map(|_| None).collect();
+        let notify_proxy = proxy.clone();
+        let host = crate::host::PluginHost::new(
+            &config,
+            theme::current(),
+            Arc::new(move |event| {
+                let _ = notify_proxy.send_event(event);
+            }),
+        );
+        let plugin_count = host.plugins().len();
+        let trays = (0..plugin_count).map(|_| None).collect();
+        let menu_signatures = vec![0; plugin_count];
+        let renderings = (0..plugin_count).map(|_| None).collect();
+        let pending_menus = (0..plugin_count).map(|_| None).collect();
         Self {
             store: crate::store::ConfigStore::new(
                 config.clone(),
@@ -399,7 +398,7 @@ impl App {
             plugin_dir_override,
             tray_events,
             activate,
-            states,
+            host,
             trays,
             menu_signatures,
             renderings,
@@ -407,7 +406,6 @@ impl App {
             pending_app_menu: None,
             app_tray: None,
             actions: HashMap::new(),
-            disabled_plugins,
             control,
             proxy,
             theme: theme::current(),
@@ -436,7 +434,6 @@ impl App {
             focus_guards: HashMap::new(),
             backdrop_cache: crate::portal::Cache::new(),
             desktop,
-            pending_url_env: std::collections::BTreeMap::new(),
             ephemeral,
             pending_confirmation: None,
             next_confirmation_id: 1,
@@ -445,6 +442,18 @@ impl App {
 
     fn config(&self) -> &Config {
         self.store.config()
+    }
+
+    fn states(&self) -> &[PluginState] {
+        self.host.plugins()
+    }
+
+    fn states_mut(&mut self) -> &mut Vec<PluginState> {
+        self.host.plugins_mut()
+    }
+
+    fn disabled(&self) -> &[plugin::DisabledPlugin] {
+        self.host.disabled()
     }
 
     fn config_mut(&mut self) -> &mut Config {
@@ -461,8 +470,8 @@ impl App {
             self.backdrop_cache.refresh(self.desktop);
         }
         self.build_trays();
-        for index in 0..self.states.len() {
-            if self.states[index].enabled {
+        for index in 0..self.states().len() {
+            if self.states_mut()[index].enabled {
                 self.start_run(index, RefreshReason::FirstLaunch);
             }
         }
@@ -483,18 +492,18 @@ impl App {
 
     /// Build a menu and tray icon for every plugin state.
     fn build_trays(&mut self) {
-        self.trays = (0..self.states.len()).map(|_| None).collect();
-        self.menu_signatures = vec![0; self.states.len()];
-        self.renderings = (0..self.states.len()).map(|_| None).collect();
-        self.pending_menus = (0..self.states.len()).map(|_| None).collect();
+        self.trays = (0..self.states().len()).map(|_| None).collect();
+        self.menu_signatures = vec![0; self.states().len()];
+        self.renderings = (0..self.states().len()).map(|_| None).collect();
+        self.pending_menus = (0..self.states().len()).map(|_| None).collect();
         self.pending_app_menu = None;
-        self.shortcuts = vec![std::collections::BTreeMap::new(); self.states.len()];
-        for index in 0..self.states.len() {
+        self.shortcuts = vec![std::collections::BTreeMap::new(); self.states().len()];
+        for index in 0..self.states().len() {
             let signature = self.menu_signature(index);
             match menu::model(
                 index,
-                &self.states,
-                &self.disabled_plugins,
+                self.states(),
+                self.disabled(),
                 self.control.is_some(),
                 self.theme,
                 self.scale,
@@ -502,7 +511,7 @@ impl App {
             ) {
                 Ok(model) => self.install_model(index, signature, model),
                 Err(e) => logging::plugin_log(
-                    &self.states[index].plugin.id,
+                    &self.states()[index].plugin.id,
                     log::Level::Warn,
                     format_args!("cannot build menu: {e}"),
                 ),
@@ -515,67 +524,38 @@ impl App {
 
     /// Replace every plugin state with a fresh discovery of the configured
     /// directories, keeping the previous output and run history where the
-    /// plugin still exists.
+    /// plugin still exists, and rebuild what shows them.
     fn reload_plugins(&mut self) -> String {
-        plugin::ensure_plugin_dirs(self.config());
-        let mut previous: HashMap<String, PluginState> = HashMap::new();
-        for mut state in std::mem::take(&mut self.states) {
-            state.cancel.store(true, Ordering::SeqCst);
-            if let Ok(slot) = state.child.lock() {
-                if let Some(handle) = *slot {
-                    runner::kill_tree(handle.pid);
-                }
-            }
-            state.running = false;
-            state.run_seq = state.run_seq.wrapping_add(1);
-            previous.insert(state.plugin.id.clone(), state);
-        }
         self.trays.clear();
         self.app_tray = None;
         self.actions.clear();
         self.pending_menu_open.clear();
-        self.pending_url_env.clear();
         self.app_menu_key = None;
         self.close_webviews();
         self.rich_menu_failures.clear();
         self.native_menu_failures.clear();
-
         // The ephemeral directory joins discovery for this call only, so the
         // configuration file never learns about a script that comes and goes.
-        let mut discovery = self.config().clone();
-        if let Some(dir) = self.ephemeral.dir() {
-            discovery.plugin_dirs.push(dir.to_path_buf());
-        }
-        let mut states = Vec::new();
-        for plugin in plugin::discover(&discovery) {
-            match previous.remove(&plugin.id) {
-                Some(mut state) => {
-                    state.set_plugin(plugin);
-                    state.enabled = true;
-                    states.push(state);
-                }
-                None => states.push(PluginState::new(plugin, true)),
-            }
-        }
-        self.states = states;
-        self.disabled_plugins = plugin::discover_disabled(self.config());
+        let extra: Vec<PathBuf> = self
+            .ephemeral
+            .dir()
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        let config = self.config().clone();
+        self.host.set_config(&config);
+        let message = self.host.reload(&extra);
         self.build_trays();
-        for index in 0..self.states.len() {
+        for index in 0..self.states().len() {
             self.start_run(index, RefreshReason::Manual);
         }
-        let message = format!(
-            "reloaded {} plugins, {} disabled",
-            self.states.len(),
-            self.disabled_plugins.len()
-        );
-        log::info!("{message}");
         message
     }
 
     fn build_app_menu(&mut self) -> Option<crate::menu::BuiltMenu> {
         match menu::build_app_menu(
-            &self.states,
-            &self.disabled_plugins,
+            self.states(),
+            self.disabled(),
             self.control.is_some(),
             self.theme,
             self.scale,
@@ -592,7 +572,7 @@ impl App {
     }
 
     fn any_plugin_tray_visible(&self) -> bool {
-        self.states.iter().enumerate().any(|(index, state)| {
+        self.states().iter().enumerate().any(|(index, state)| {
             state.enabled
                 && self
                     .trays
@@ -606,13 +586,13 @@ impl App {
         let mut hasher = DefaultHasher::new();
         self.config().always_show_app_tray.hash(&mut hasher);
         self.control.is_some().hash(&mut hasher);
-        self.states.len().hash(&mut hasher);
-        for state in &self.states {
+        self.states().len().hash(&mut hasher);
+        for state in self.states() {
             state.plugin.id.hash(&mut hasher);
             state.plugin.name.hash(&mut hasher);
             state.enabled.hash(&mut hasher);
         }
-        for plugin in &self.disabled_plugins {
+        for plugin in self.disabled() {
             plugin.name.hash(&mut hasher);
             plugin.path.hash(&mut hasher);
         }
@@ -665,7 +645,7 @@ impl App {
     /// menu is never replaced. Elsewhere (Linux) the host owns presentation and
     /// the menu is installed immediately.
     fn rebuild_menu(&mut self, index: usize) {
-        if index >= self.states.len() {
+        if index >= self.states().len() {
             return;
         }
         let signature = self.menu_signature(index);
@@ -697,7 +677,7 @@ impl App {
     }
 
     fn log_menu_build_failure(&self, index: usize) {
-        if let Some(state) = self.states.get(index) {
+        if let Some(state) = self.states().get(index) {
             logging::plugin_log(
                 &state.plugin.id,
                 log::Level::Warn,
@@ -709,7 +689,7 @@ impl App {
     /// Keep the dispatch map and the global shortcuts in step with the menu a
     /// model describes.
     fn record_menu_actions(&mut self, index: usize, model: &menu::MenuModel) {
-        let prefix = self.states[index].plugin.fnv8();
+        let prefix = self.states_mut()[index].plugin.fnv8();
         self.actions.retain(|id, _| !id.starts_with(&prefix));
         self.actions.extend(model.actions.clone());
         if let Some(slot) = self.shortcuts.get_mut(index) {
@@ -720,7 +700,7 @@ impl App {
 
     /// Turn a model into native widgets and record its signature.
     fn install_model(&mut self, index: usize, signature: u64, model: menu::MenuModel) {
-        if index >= self.states.len() {
+        if index >= self.states().len() {
             return;
         }
         self.record_menu_actions(index, &model);
@@ -739,7 +719,7 @@ impl App {
             // One line per change, so a reader can copy the decision out of the
             // Logs tab instead of the page: which renderer, and what decided it.
             logging::plugin_log(
-                &self.states[index].plugin.id,
+                &self.states()[index].plugin.id,
                 log::Level::Info,
                 format_args!("menu renderer: {renderer} ({reason})"),
             );
@@ -762,7 +742,7 @@ impl App {
                 {
                     self.native_menu_failures.insert(index);
                     logging::plugin_log(
-                        &self.states[index].plugin.id,
+                        &self.states()[index].plugin.id,
                         log::Level::Warn,
                         format_args!(
                             "cannot build the native menu ({e}); the rich renderer draws it instead"
@@ -781,7 +761,7 @@ impl App {
             self.apply_click_policy(index, tray);
         } else {
             let tray = tray::create(
-                &self.states[index],
+                &self.states()[index],
                 self.theme,
                 self.scale,
                 tray::Presentation {
@@ -797,7 +777,7 @@ impl App {
             }
             self.trays[index] = tray;
         }
-        log::debug!("menu rebuilt for {}", self.states[index].plugin.name);
+        log::debug!("menu rebuilt for {}", self.states_mut()[index].plugin.name);
     }
 
     /// Install a plugin's pending menu, if any. Only reached where the app
@@ -815,8 +795,8 @@ impl App {
     fn menu_model(&self, index: usize) -> Option<menu::MenuModel> {
         match menu::model(
             index,
-            &self.states,
-            &self.disabled_plugins,
+            self.states(),
+            self.disabled(),
             self.control.is_some(),
             self.theme,
             self.scale,
@@ -1032,7 +1012,7 @@ impl App {
         } else {
             return self.show_menu_process(index, model, anchor, monitor, factor);
         }
-        let plugin = self.states[index].plugin.clone();
+        let plugin = self.states_mut()[index].plugin.clone();
         // The in-process popup is a GTK window whose page is laid out in
         // logical pixels, like the Wayland surfaces. Its tray reports device
         // pixels on macOS and Windows, which is where this function is used.
@@ -1102,7 +1082,7 @@ impl App {
         monitor: (f64, f64, f64, f64),
         factor: f64,
     ) {
-        let plugin = self.states[index].plugin.clone();
+        let plugin = self.states_mut()[index].plugin.clone();
         let Some(server) = &self.control else {
             self.show_native_menu(index);
             return;
@@ -1236,11 +1216,11 @@ impl App {
         plugin_id: String,
         request: crate::webview::DocumentRequest,
     ) {
-        let Some(index) = self.states.iter().position(|s| s.plugin.id == plugin_id) else {
+        let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin_id) else {
             log::debug!("dropping webview request of removed plugin {plugin_id}");
             return;
         };
-        let plugin = self.states[index].plugin.clone();
+        let plugin = self.states_mut()[index].plugin.clone();
         if plugin.metadata.persistent_web_view {
             if let Some(document) = self.documents.get(&plugin_id) {
                 if document.url == request.url
@@ -1325,7 +1305,7 @@ impl App {
         if title.is_empty() {
             return None;
         }
-        for (index, state) in self.states.iter().enumerate() {
+        for (index, state) in self.states().iter().enumerate() {
             let named = state.plugin.name.eq_ignore_ascii_case(plugin)
                 || state.plugin.id.eq_ignore_ascii_case(plugin);
             if !named {
@@ -1344,27 +1324,6 @@ impl App {
     /// The index of the plugin a run event names, when that run is still the
     /// current one. A removed plugin and a superseded run are both dropped with
     /// a debug line rather than acted on.
-    fn current_run(&self, plugin: &str, seq: u64) -> Option<usize> {
-        let Some(index) = self
-            .states
-            .iter()
-            .position(|state| state.plugin.id == plugin)
-        else {
-            log::debug!("dropping run event of removed plugin {plugin}");
-            return None;
-        };
-        let state = self.states.get(index)?;
-        if state.run_seq != seq {
-            logging::plugin_log(
-                plugin,
-                log::Level::Debug,
-                format_args!("ignoring stale run result"),
-            );
-            return None;
-        }
-        Some(index)
-    }
-
     /// What every completed run does to what the user sees: rebuild the menu,
     /// refresh both tray icons, and open a menu the run was asked to open.
     fn settle_run(
@@ -1398,8 +1357,8 @@ impl App {
     fn menu_signature(&self, index: usize) -> u64 {
         menu::plugin_menu_signature(
             index,
-            &self.states,
-            &self.disabled_plugins,
+            self.states(),
+            self.disabled(),
             self.control.is_some(),
             self.theme,
         )
@@ -1427,38 +1386,37 @@ impl App {
             tray.set_click_policy(false, false);
             return;
         }
-        let header_action = self.states[index]
+        let header_action = self.states()[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
-        let (left, right) = click_policy(
-            self.states[index].plugin.metadata.refresh_on_open,
-            header_action,
-        );
+        let refresh_on_open = self.states()[index].plugin.metadata.refresh_on_open;
+        let (left, right) = click_policy(refresh_on_open, header_action);
         tray.set_click_policy(left, right);
     }
 
     fn update_tray(&mut self, index: usize) {
-        if index >= self.states.len() {
+        if index >= self.states().len() {
             return;
         }
-        if !self.states[index].enabled {
+        if !self.states()[index].enabled {
             if let Some(Some(tray)) = self.trays.get_mut(index) {
                 tray.set_visible(false);
                 tray.set_visible(false);
             }
             return;
         }
-        let header_action = self.states[index]
+        let header_action = self.states()[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
         let compact = crate::tray::compact_items(self.config());
-        if let Some(Some(tray)) = self.trays.get_mut(index) {
-            tray::update(tray, &self.states[index], self.theme, self.scale, compact);
+        let refresh_on_open = self.states()[index].plugin.metadata.refresh_on_open;
+        let theme = self.theme;
+        let scale = self.scale;
+        let (state, trays) = (&self.host.plugins()[index], &mut self.trays);
+        if let Some(Some(tray)) = trays.get_mut(index) {
+            tray::update(tray, state, theme, scale, compact);
             if !tray::PRESENT_MENUS_OURSELVES {
-                let (left, right) = click_policy(
-                    self.states[index].plugin.metadata.refresh_on_open,
-                    header_action,
-                );
+                let (left, right) = click_policy(refresh_on_open, header_action);
                 tray.set_click_policy(left, right);
             }
         }
@@ -1466,120 +1424,16 @@ impl App {
 
     fn start_run(&mut self, index: usize, reason: RefreshReason) {
         let config = self.config().clone();
-        let state = &mut self.states[index];
-        if !state.enabled {
-            return;
-        }
-        if state.running {
-            // A new run supersedes the old one. A pending refreshOnOpen
-            // presentation stays: it is presented by the run that replaces the
-            // cancelled one, which is the run the click asked for.
-            state.cancel.store(true, Ordering::SeqCst);
-            if let Ok(slot) = state.child.lock() {
-                if let Some(handle) = *slot {
-                    runner::kill_tree(handle.pid);
-                }
-            }
-        }
-        state.running = true;
-        state.run_seq = state.run_seq.wrapping_add(1);
-        let seq = state.run_seq;
-        let cancel = Arc::new(AtomicBool::new(false));
-        state.cancel = Arc::clone(&cancel);
-        let plugin = state.plugin.clone();
-        let url_env = self.pending_url_env.remove(&plugin.id).unwrap_or_default();
-        let child = Arc::clone(&state.child);
-        let theme = self.theme;
-        let proxy = self.proxy.clone();
-        if plugin
-            .metadata
-            .plugin_type
-            .eq_ignore_ascii_case("streamable")
-        {
-            // Each stream owns its stdin slot, so a previous generation's
-            // cleanup can only ever drop its own handle.
-            let stdin = Arc::new(Mutex::new(None));
-            state.stdin = Arc::clone(&stdin);
-            let id = plugin.id.clone();
-            crate::stream::spawn(
-                crate::stream::StreamRequest {
-                    plugin,
-                    reason,
-                    cfg: config,
-                    theme,
-                    seq,
-                    cancel,
-                    data_root: None,
-                    cache_root: None,
-                    url_env: url_env.clone(),
-                },
-                child,
-                stdin,
-                move |event| match event {
-                    crate::stream::StreamEvent::Frame { text, truncated } => {
-                        let _ = proxy.send_event(UserEvent::StreamFrame {
-                            plugin: id.clone(),
-                            seq,
-                            frame: text,
-                            truncated,
-                            reason,
-                        });
-                    }
-                    crate::stream::StreamEvent::Ended {
-                        status,
-                        stderr,
-                        cancelled,
-                    } => {
-                        let _ = proxy.send_event(UserEvent::StreamEnded {
-                            plugin: id.clone(),
-                            seq,
-                            status,
-                            stderr,
-                            cancelled,
-                        });
-                    }
-                },
-            );
-            return;
-        }
-        std::thread::spawn(move || {
-            let request = runner::RunRequest {
-                plugin: &plugin,
-                reason,
-                cfg: &config,
-                theme,
-                item_args: Vec::new(),
-                seq,
-                cancel,
-                data_root: None,
-                cache_root: None,
-                url_env,
-            };
-            let result = runner::run(&request, &child);
-            let _ = proxy.send_event(UserEvent::RunDone {
-                plugin: plugin.id.clone(),
-                result,
-                reason,
-                seq,
-            });
-        });
+        self.host.set_config(&config);
+        self.host.set_theme(self.theme);
+        self.host.start_run(index, reason);
     }
 
     fn kill_all(&mut self) {
         self.close_all_menus();
         self.close_webviews();
         self.action_registry.kill_all();
-        for state in &mut self.states {
-            state.cancel.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = state.stdin.lock() {
-                slot.take();
-            }
-            if let Ok(slot) = state.child.lock() {
-                if let Some(handle) = *slot {
-                    runner::kill_tree(handle.pid);
-                }
-            }
-        }
+        self.host.kill_all();
     }
 
     fn on_menu(&mut self, target: &tao::event_loop::EventLoopWindowTarget<UserEvent>, id: String) {
@@ -1604,8 +1458,8 @@ impl App {
             }
             ClickAction::Refresh { plugin } => self.start_run(plugin, RefreshReason::Manual),
             ClickAction::RefreshAll => {
-                for index in 0..self.states.len() {
-                    if self.states[index].enabled {
+                for index in 0..self.states().len() {
+                    if self.states_mut()[index].enabled {
                         self.start_run(index, RefreshReason::Manual);
                     }
                 }
@@ -1621,7 +1475,7 @@ impl App {
                 }
             }
             ClickAction::PluginSettings { plugin } => {
-                let id = self.states[plugin].plugin.id.clone();
+                let id = self.states()[plugin].plugin.id.clone();
                 if let ControlResponse::Error { message } =
                     self.open_settings_window_at(target, Some(&id), None)
                 {
@@ -1629,7 +1483,7 @@ impl App {
                 }
             }
             ClickAction::Diagnostics { plugin } => {
-                let id = self.states[plugin].plugin.id.clone();
+                let id = self.states()[plugin].plugin.id.clone();
                 if let ControlResponse::Error { message } =
                     self.open_settings_window_at(target, Some(&id), Some("output"))
                 {
@@ -1648,11 +1502,11 @@ impl App {
             }
             ClickAction::EditVars { plugin } => self.edit_vars(target, plugin),
             ClickAction::About { plugin } => {
-                let metadata = &self.states[plugin].plugin.metadata;
+                let metadata = self.states()[plugin].plugin.metadata.clone();
                 if !metadata.about_url.is_empty() {
                     if let Err(e) = crate::platform::open_url(&metadata.about_url) {
                         logging::plugin_log(
-                            &self.states[plugin].plugin.id,
+                            &self.states()[plugin].plugin.id,
                             log::Level::Warn,
                             format_args!("cannot open {}: {e}", metadata.about_url),
                         );
@@ -1686,7 +1540,7 @@ impl App {
         if actions.is_empty() {
             return;
         }
-        let plugin = self.states[index].plugin.clone();
+        let plugin = self.states_mut()[index].plugin.clone();
         let webview_proxy = self.proxy.clone();
         let webview_id = plugin.id.clone();
         let webview: crate::webview::Sink = Arc::new(move |request| {
@@ -1714,45 +1568,21 @@ impl App {
             self.theme,
             callback,
             Arc::clone(&self.action_registry),
-            Some(Arc::clone(&self.states[index].stdin)),
+            Some(Arc::clone(&self.states()[index].stdin)),
             Some(webview),
             Some(scheme),
         );
     }
 
-    /// Cancel and kill any run of the plugins at `path` before their files are
-    /// renamed or deleted: Windows refuses both while an interpreter holds the
-    /// file open, and a running plugin can rewrite what is being moved.
     fn stop_plugins_at(&mut self, path: &std::path::Path) {
-        for index in 0..self.states.len() {
-            let state = &self.states[index];
-            let matches = state.plugin.display_path == path
-                || state.plugin.entry == path
-                || state.plugin.id == path.to_string_lossy();
-            if !matches {
-                continue;
-            }
-            let state = &mut self.states[index];
-            state.run_seq = state.run_seq.wrapping_add(1);
-            state
-                .cancel
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Ok(mut slot) = state.stdin.lock() {
-                slot.take();
-            }
-            if let Ok(slot) = state.child.lock() {
-                if let Some(handle) = *slot {
-                    runner::kill_tree(handle.pid);
-                }
-            }
-            state.running = false;
+        for index in self.host.stop_at(path) {
             self.pending_menu_open.remove(&index);
         }
     }
 
     /// Rename the plugin file to `<name>.disabled` and reload the plugin set.
     fn disable_plugin(&mut self, index: usize) {
-        let path = self.states[index].plugin.display_path.clone();
+        let path = self.states_mut()[index].plugin.display_path.clone();
         if let Err(message) = self.set_plugin_enabled(&path, false) {
             log::warn!("cannot disable {}: {message}", path.display());
         }
@@ -1766,17 +1596,17 @@ impl App {
         // The file has to exist before the window shows it, and keeping the
         // creation here means a plugin that declares no file does not arrive at
         // an empty tab.
-        let plugin = &self.states[index].plugin;
+        let plugin = self.states()[index].plugin.clone();
         let path = plugin.vars_path();
         if let Err(e) = crate::metadata::ensure_vars_file(&path, &plugin.metadata.variables) {
             logging::plugin_log(
-                &self.states[index].plugin.id,
+                &self.states()[index].plugin.id,
                 log::Level::Warn,
                 format_args!("cannot create {}: {e}", path.display()),
             );
             return;
         }
-        let id = self.states[index].plugin.id.clone();
+        let id = self.states_mut()[index].plugin.id.clone();
         if let ControlResponse::Error { message } =
             self.open_settings_window_at(target, Some(&id), Some("variables"))
         {
@@ -1803,7 +1633,7 @@ impl App {
         _target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
         id: &str,
     ) {
-        let Some(index) = self.states.iter().position(|state| state.plugin.id == id) else {
+        let Some(index) = self.states().iter().position(|state| state.plugin.id == id) else {
             return;
         };
         if self.menu_is_visible(index) {
@@ -1811,13 +1641,13 @@ impl App {
             return;
         }
         self.delay_refresh_for_menu(index);
-        let header_params = self.states[index]
+        let header_params = self.states()[index]
             .current_header()
             .map(|line| line.params.clone());
         // A header action runs because the icon was clicked, which is what the
         // host has just reported; a refreshOnOpen run replaces the menu the
         // host is about to draw, so it goes first.
-        if self.states[index].plugin.metadata.refresh_on_open {
+        if self.states_mut()[index].plugin.metadata.refresh_on_open {
             if let Some(params) = &header_params {
                 if has_action(params) {
                     self.run_actions(index, params);
@@ -1844,7 +1674,7 @@ impl App {
             return;
         }
         let Some(index) = self
-            .states
+            .states()
             .iter()
             .position(|state| state.plugin.id == click.id)
         else {
@@ -1863,10 +1693,10 @@ impl App {
         }
         // Give the menu time before the next refresh changes it.
         self.delay_refresh_for_menu(index);
-        let header_params = self.states[index]
+        let header_params = self.states()[index]
             .current_header()
             .map(|line| line.params.clone());
-        let refresh_on_open = self.states[index].plugin.metadata.refresh_on_open;
+        let refresh_on_open = self.states_mut()[index].plugin.metadata.refresh_on_open;
         if refresh_on_open {
             if let Some(params) = &header_params {
                 if has_action(params) {
@@ -1943,7 +1773,7 @@ impl App {
     ) {
         log::debug!("webview message from {plugin}: {message}");
         let Some(index) = self
-            .states
+            .states()
             .iter()
             .position(|state| state.plugin.id == plugin)
         else {
@@ -1954,7 +1784,7 @@ impl App {
                 // Only this menu's own ids and the shared application ids are
                 // accepted: a page must not be able to drive another plugin's
                 // menu.
-                let own_prefix = format!("{}:", self.states[index].plugin.fnv8());
+                let own_prefix = format!("{}:", self.states_mut()[index].plugin.fnv8());
                 if !id.starts_with(&own_prefix) && !id.starts_with("app:") {
                     log::debug!("ignoring foreign action id {id} from {plugin}");
                     self.close_menu(index);
@@ -2091,7 +1921,7 @@ impl App {
     /// is moved out so the menu stays readable. A forced refresh on open
     /// (`refreshOnOpen`) already resets the timer, so no delay is needed there.
     fn delay_refresh_for_menu(&mut self, index: usize) {
-        let Some(state) = self.states.get(index) else {
+        let Some(state) = self.states().get(index) else {
             return;
         };
         // A forced refresh on open already resets the timer - but only where
@@ -2124,7 +1954,7 @@ impl App {
             now,
         );
         if postponed != state.next_due {
-            let state = &mut self.states[index];
+            let state = &mut self.states_mut()[index];
             state.next_due = postponed;
             logging::plugin_log(
                 &state.plugin.id,
@@ -2146,19 +1976,19 @@ impl App {
             self.reload_plugins();
         }
         let now = Instant::now();
-        let due = scheduler::due_plugins(&self.states, now);
+        let due = scheduler::due_plugins(self.states(), now);
         for index in due {
             self.start_run(index, RefreshReason::Schedule);
         }
         if now.duration_since(self.last_cycle) >= Duration::from_secs(5) {
             self.last_cycle = now;
             let disabled = plugin::discover_disabled(self.config());
-            let disabled_changed = disabled != self.disabled_plugins;
+            let disabled_changed = disabled != self.disabled();
             if disabled_changed {
-                self.disabled_plugins = disabled;
+                self.host.set_disabled(disabled);
             }
-            for index in 0..self.states.len() {
-                self.states[index].advance_cycle();
+            for index in 0..self.states().len() {
+                self.states_mut()[index].advance_cycle();
                 if disabled_changed {
                     self.rebuild_menu(index);
                 }
@@ -2171,7 +2001,7 @@ impl App {
             let detected = theme::current();
             if detected != self.theme {
                 self.theme = detected;
-                for index in 0..self.states.len() {
+                for index in 0..self.states().len() {
                     self.rebuild_menu(index);
                     self.update_tray(index);
                 }
@@ -2185,7 +2015,7 @@ impl App {
         let wall = scheduler::now_millis();
         let mut inline_budget = SNAPSHOT_INLINE_LIMIT;
         let plugins = self
-            .states
+            .states()
             .iter()
             .enumerate()
             .map(|(index, state)| {
@@ -2278,7 +2108,7 @@ impl App {
             rich_unavailable: crate::webview::rich_unavailable_reason().map(str::to_string),
             logs: logging::recent(500).iter().map(bounded_log).collect(),
             plugins,
-            disabled_plugins: self.disabled_plugins.clone(),
+            disabled_plugins: self.disabled().to_vec(),
             confirmation: self
                 .pending_confirmation
                 .as_ref()
@@ -2500,7 +2330,7 @@ impl App {
                         Err(message) => return ControlResponse::Error { message },
                     };
                     let allowed = self.config().refresh_env_allowed.iter().any(|allowed| {
-                        allowed.eq_ignore_ascii_case(&self.states[index].plugin.name)
+                        allowed.eq_ignore_ascii_case(&self.states()[index].plugin.name)
                     });
                     if !allowed {
                         return self.begin_variables(index, env.clone(), target);
@@ -2529,8 +2359,8 @@ impl App {
                     Err(message) => return ControlResponse::Error { message },
                 };
                 if !env.is_empty() {
-                    self.pending_url_env
-                        .insert(self.states[index].plugin.id.clone(), env);
+                    let id = self.states()[index].plugin.id.clone();
+                    self.host.set_url_env(id, env);
                 }
                 self.start_run(index, RefreshReason::Manual);
                 ControlResponse::Ok
@@ -2540,12 +2370,12 @@ impl App {
                 // tray icon and no run. It is still the one a name must reach,
                 // or `enableplugin` could never enable anything.
                 let resolved = self
-                    .states
+                    .states()
                     .iter()
                     .find(|existing| existing.plugin.name.eq_ignore_ascii_case(&name))
                     .map(|existing| (existing.plugin.display_path.clone(), existing.enabled))
                     .or_else(|| {
-                        self.disabled_plugins
+                        self.disabled()
                             .iter()
                             .find(|existing| existing.name.eq_ignore_ascii_case(&name))
                             .map(|existing| (existing.path.clone(), false))
@@ -2856,7 +2686,7 @@ impl App {
         env: std::collections::BTreeMap<String, String>,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     ) -> ControlResponse {
-        let plugin = &self.states[index].plugin;
+        let plugin = self.states()[index].plugin.clone();
         let kind = confirm::ConfirmationKind::Variables;
         let name = plugin.name.clone();
         let plugin_id = plugin.id.clone();
@@ -3079,14 +2909,14 @@ impl App {
             }
             Ready::Variables { plugin_id, env } => {
                 let index = self
-                    .states
+                    .states()
                     .iter()
                     .position(|state| state.plugin.id == plugin_id);
                 match index {
                     Some(index) => {
                         // The run consumes the variables by plugin id, so the
                         // insert precedes it.
-                        self.pending_url_env.insert(plugin_id.clone(), env);
+                        self.host.set_url_env(plugin_id.clone(), env);
                         self.start_run(index, RefreshReason::Manual);
                         if always_allow {
                             let known = self
@@ -3133,7 +2963,7 @@ impl App {
     }
 
     fn refresh_all(&mut self) {
-        for index in 0..self.states.len() {
+        for index in 0..self.states().len() {
             self.start_run(index, RefreshReason::Manual);
         }
     }
@@ -3142,7 +2972,7 @@ impl App {
     /// path: a URL is written by hand.
     fn plugin_index_by_name(&self, name: &str) -> Option<usize> {
         let mut found: Option<usize> = None;
-        for (index, state) in self.states.iter().enumerate() {
+        for (index, state) in self.states().iter().enumerate() {
             if !state.plugin.name.eq_ignore_ascii_case(name) {
                 continue;
             }
@@ -3150,8 +2980,8 @@ impl App {
                 None => found = Some(index),
                 Some(first) => log::debug!(
                     "{name:?} is ambiguous: it also names {}; using {}",
-                    self.states[index].plugin.display_path.display(),
-                    self.states[first].plugin.display_path.display()
+                    self.states()[index].plugin.display_path.display(),
+                    self.states()[first].plugin.display_path.display()
                 ),
             }
         }
@@ -3161,7 +2991,7 @@ impl App {
     /// The `index`-th enabled plugin in discovery order, which is the order
     /// the menus list them in.
     fn plugin_index_by_index(&self, index: usize) -> Option<usize> {
-        self.states
+        self.states()
             .iter()
             .enumerate()
             .filter(|(_, state)| state.enabled)
@@ -3223,13 +3053,13 @@ impl App {
                 snapshot: Box::new(self.snapshot()),
             },
             ControlRequest::Restart { plugin } => {
-                let Some(index) = self.states.iter().position(|s| s.plugin.id == plugin) else {
+                let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin) else {
                     return ControlResponse::Error {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
                 self.start_run(index, RefreshReason::Manual);
-                let message = format!("restarted plugin {}", self.states[index].plugin.name);
+                let message = format!("restarted plugin {}", self.states_mut()[index].plugin.name);
                 log::info!("{message}");
                 ControlResponse::Notice { message }
             }
@@ -3277,7 +3107,7 @@ impl App {
                 }
             }
             ControlRequest::PluginSource { plugin } => {
-                match self.states.iter().find(|state| state.plugin.id == plugin) {
+                match self.states().iter().find(|state| state.plugin.id == plugin) {
                     Some(state) => match plugin::source_text(&state.plugin.entry, 256 * 1024) {
                         Ok((text, truncated)) => ControlResponse::Source { text, truncated },
                         Err(message) => ControlResponse::Error { message },
@@ -3330,7 +3160,8 @@ impl App {
                 plugin,
                 environment,
             } => {
-                let Some(state) = self.states.iter().find(|state| state.plugin.id == plugin) else {
+                let Some(state) = self.states().iter().find(|state| state.plugin.id == plugin)
+                else {
                     return ControlResponse::Error {
                         message: format!("unknown plugin: {plugin}"),
                     };
@@ -3385,12 +3216,12 @@ impl App {
                 Err(message) => ControlResponse::Error { message },
             },
             ControlRequest::SaveVariables { plugin, values } => {
-                let Some(index) = self.states.iter().position(|s| s.plugin.id == plugin) else {
+                let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin) else {
                     return ControlResponse::Error {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
-                let state = &self.states[index];
+                let state = &self.states()[index];
                 let variables = &state.plugin.metadata.variables;
                 if variables.is_empty() {
                     return ControlResponse::Error {
@@ -3406,10 +3237,10 @@ impl App {
                     .and_then(|merged| crate::metadata::write_vars(&path, &merged));
                 match result {
                     Ok(()) => {
-                        let name = self.states[index].plugin.name.clone();
+                        let name = self.states_mut()[index].plugin.name.clone();
                         let message = format!("variables saved for {name}");
                         logging::plugin_log(
-                            &self.states[index].plugin.id,
+                            &self.states()[index].plugin.id,
                             log::Level::Info,
                             format_args!("{message}"),
                         );
@@ -3466,7 +3297,7 @@ impl App {
                 damage,
             } => {
                 let Some(index) = self
-                    .states
+                    .states()
                     .iter()
                     .position(|state| state.plugin.id == plugin)
                 else {
@@ -3502,7 +3333,7 @@ impl App {
                     "menu document: opaque {opaque}, device pixels {device_pixels}, damage {damage}"
                 );
                 let html = menu::html::document(
-                    &self.states[index].plugin,
+                    &self.states()[index].plugin,
                     &model.nodes,
                     anchor,
                     self.theme,
@@ -3640,7 +3471,7 @@ impl App {
             }
             ControlRequest::MenuRows { plugin } => {
                 let Some(index) = self
-                    .states
+                    .states()
                     .iter()
                     .position(|state| state.plugin.id == plugin)
                 else {
@@ -3708,7 +3539,7 @@ impl App {
                 open_path(&dir)
             }
             ControlRequest::PopupMenu { plugin } => {
-                let Some(index) = self.states.iter().position(|s| s.plugin.id == plugin) else {
+                let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin) else {
                     return ControlResponse::Error {
                         message: format!("unknown plugin: {plugin}"),
                     };
@@ -3760,7 +3591,7 @@ impl App {
         // is dropped: the walk that decides counts disabled plugins and the ones
         // an override hides. The store checks and writes the rest.
         next.normalize();
-        let known = known_plugin_keys(self.config(), &self.disabled_plugins);
+        let known = known_plugin_keys(self.config(), self.disabled());
         let before = next.plugin_environments.len();
         next.plugin_environments
             .retain(|key, _| known.contains(key));
@@ -3777,7 +3608,7 @@ impl App {
         self.reload_plugins();
         // The scales are part of what is drawn: re-render every icon, and let
         // the next menu be built with the new menu_scale.
-        for index in 0..self.states.len() {
+        for index in 0..self.states().len() {
             if let Some(slot) = self.menu_signatures.get_mut(index) {
                 *slot = 0;
             }
@@ -3820,7 +3651,7 @@ impl App {
     }
 
     fn preview_png(&self, id: &str) -> Result<(Vec<u8>, u32, u32), String> {
-        let Some(state) = self.states.iter().find(|state| state.plugin.id == id) else {
+        let Some(state) = self.states().iter().find(|state| state.plugin.id == id) else {
             return Err(format!("unknown plugin: {id}"));
         };
         let Some(line) = state.current_header() else {
@@ -4400,8 +4231,7 @@ pub fn run(
         desktop,
     );
     event_loop.run(move |event, event_loop, control_flow| {
-        *control_flow =
-            ControlFlow::WaitUntil(scheduler::next_deadline(&app.states, Instant::now()));
+        *control_flow = ControlFlow::WaitUntil(app.host.next_deadline(Instant::now()));
         match event {
             Event::NewEvents(StartCause::Init) => {
                 app.initialize();
@@ -4414,12 +4244,12 @@ pub fn run(
                 reason,
                 seq,
             }) => {
-                let Some(index) = app.current_run(&plugin, seq) else {
+                let Some(index) =
+                    app.host
+                        .apply_result(&plugin, result, reason, seq, Instant::now())
+                else {
                     return;
                 };
-                if let Some(state) = app.states.get_mut(index) {
-                    state.apply_result(result, reason, Instant::now());
-                }
                 app.settle_run(index, event_loop);
             }
             Event::UserEvent(UserEvent::StreamFrame {
@@ -4429,12 +4259,12 @@ pub fn run(
                 truncated,
                 reason,
             }) => {
-                let Some(index) = app.current_run(&plugin, seq) else {
+                let Some(index) =
+                    app.host
+                        .apply_frame(&plugin, seq, &frame, truncated, reason, Instant::now())
+                else {
                     return;
                 };
-                if let Some(state) = app.states.get_mut(index) {
-                    state.apply_frame(&frame, truncated, Instant::now(), reason);
-                }
                 app.settle_run(index, event_loop);
             }
             Event::UserEvent(UserEvent::StreamEnded {
@@ -4444,16 +4274,20 @@ pub fn run(
                 stderr,
                 cancelled,
             }) => {
-                let Some(index) = app.current_run(&plugin, seq) else {
+                let Some(index) = app.host.apply_stream_end(
+                    &plugin,
+                    seq,
+                    status,
+                    &stderr,
+                    cancelled,
+                    Instant::now(),
+                ) else {
                     return;
                 };
-                if let Some(state) = app.states.get_mut(index) {
-                    state.apply_stream_end(status, stderr, cancelled, Instant::now());
-                }
                 app.settle_run(index, event_loop);
             }
             Event::UserEvent(UserEvent::Refresh { plugin, reason }) => {
-                match app.states.iter().position(|s| s.plugin.id == plugin) {
+                match app.host.position(&plugin) {
                     Some(index) => app.start_run(index, reason),
                     None => log::debug!("ignoring refresh for removed plugin {plugin}"),
                 }
@@ -4561,7 +4395,7 @@ pub fn run(
             } => app.on_window_event(window_id, event),
             Event::UserEvent(UserEvent::MenuProcessEnded { plugin }) => {
                 let Some(index) = app
-                    .states
+                    .states()
                     .iter()
                     .position(|state| state.plugin.id == plugin)
                 else {
@@ -4583,7 +4417,7 @@ pub fn run(
             }
             Event::UserEvent(UserEvent::MenuProcessFailed { plugin }) => {
                 let Some(index) = app
-                    .states
+                    .states()
                     .iter()
                     .position(|state| state.plugin.id == plugin)
                 else {

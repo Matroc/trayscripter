@@ -1999,23 +1999,36 @@ pub fn system_font_px() -> f32 {
                 display.as_ref().map(|display| display.type_().name()),
                 settings.gtk_xft_dpi()
             );
-            let dpi = settings.gtk_xft_dpi();
-            let scale = if dpi > 0 && !on_wayland {
-                f64::from(dpi) / 1024.0 / 96.0
-            } else {
-                1.0
-            };
             if let Some(points) = points {
-                let px = points * 96.0 / 72.0 * scale as f32;
-                if px.is_finite() {
-                    return px.clamp(9.0, 40.0);
-                }
+                return font_px(points, settings.gtk_xft_dpi(), on_wayland);
             }
         }
         13.0
     }
     #[cfg(not(all(feature = "webview", target_os = "linux")))]
     {
+        13.0
+    }
+}
+
+/// A font size in points, X11's DPI and the session's display type, as the CSS
+/// pixels a page should use.
+///
+/// `gtk-xft-dpi` is in 1024ths of a point per inch, and a value of -1 means
+/// unknown. It describes X11's own scaling; on Wayland the compositor scales the
+/// finished surface, so applying it there would double it. The answer is
+/// clamped, because a bad session setting must not produce an unreadable menu.
+#[cfg_attr(not(all(feature = "webview", target_os = "linux")), allow(dead_code))]
+fn font_px(points: f32, xft_dpi: i32, on_wayland: bool) -> f32 {
+    let scale = if xft_dpi > 0 && !on_wayland {
+        f64::from(xft_dpi) / 1024.0 / 96.0
+    } else {
+        1.0
+    };
+    let px = points * 96.0 / 72.0 * scale as f32;
+    if px.is_finite() {
+        px.clamp(9.0, 40.0)
+    } else {
         13.0
     }
 }
@@ -2655,17 +2668,28 @@ mod tests {
             assert!(!rich_supported());
             assert!(rich_unavailable_reason().is_some());
         }
-        // Reading the desktop's font needs a toolkit, which a unit test has no
-        // display for; the clamp is what matters and it is applied to whatever
-        // the session reports.
-        #[cfg(all(feature = "webview", target_os = "linux"))]
-        {
-            if gtk::init().is_err() {
-                return;
-            }
-            let font = system_font_px();
-            assert!((9.0..=40.0).contains(&font), "font {font}");
-        }
+    }
+
+    /// The desktop's font size is arithmetic on what the session reports, so it
+    /// is tested as arithmetic: a unit test opens no toolkit, which would read
+    /// GSettings and wait on the session bus (tens of seconds where dconf is not
+    /// running) for a number the page only clamps.
+    #[test]
+    fn the_desktop_font_size_is_clamped_and_scaled() {
+        // A normal 10-point font at 96 dpi is 13⅓ CSS pixels.
+        let normal = font_px(10.0, 96 * 1024, false);
+        assert!((normal - 13.33).abs() < 0.01, "{normal}");
+        // Wayland scales the finished surface itself, so the DPI is not applied
+        // twice.
+        assert!((font_px(10.0, 96 * 1024, true) - 13.33).abs() < 0.01);
+        // An X11 session with 192 dpi doubles it.
+        assert!((font_px(10.0, 192 * 1024, false) - 26.67).abs() < 0.01);
+        // Unknown DPI (-1, which `gtk_xft_dpi` reports) means "no scaling".
+        assert!((font_px(10.0, -1, false) - 13.33).abs() < 0.01);
+        // A session setting that is absurd or unreadable is clamped.
+        assert_eq!(font_px(1.0, 96 * 1024, false), 9.0);
+        assert_eq!(font_px(300.0, 96 * 1024, false), 40.0);
+        assert_eq!(font_px(f32::NAN, 96 * 1024, false), 13.0);
     }
 
     /// A transparent backdrop asks nothing of the screen: the window blends the
@@ -2686,11 +2710,10 @@ mod tests {
     #[cfg(feature = "webview")]
     #[test]
     fn a_screenshot_backdrop_always_paints_something() {
-        // No display in a unit test, so on Linux this is the unreadable case.
-        #[cfg(all(feature = "webview", target_os = "linux"))]
-        if gtk::init().is_err() {
-            return;
-        }
+        // No toolkit here, so `capture_monitor` answers nothing and this is the
+        // unreadable case. Opening a toolkit to prove it would read the session
+        // bus and grab the live screen from a unit test, which is both slow and
+        // a different subject: the grab is checked by hand.
         let plan = plan_backdrop(Backdrop::Screenshot, (0.0, 0.0, 1920.0, 1080.0));
         assert!(
             plan.transparent || plan.script.is_some(),

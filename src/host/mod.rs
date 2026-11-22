@@ -1,0 +1,547 @@
+//! The plugins this program runs: their discovery, their state, and when a run
+//! starts.
+//!
+//! The host owns the plugin list and everything that decides whether a plugin
+//! runs — discovery, reload, the due scan, cancellation — and sends the
+//! completion events the event loop routes. What the user sees of a plugin
+//! (trays, menus, windows) belongs to the presenter, which reads this state.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::app::UserEvent;
+use crate::config::Config;
+use crate::plugin::{self, DisabledPlugin};
+use crate::runner;
+use crate::scheduler::{self, PluginState, RefreshReason};
+use crate::theme::Theme;
+
+/// The plugin set this run watches, and the runs it starts.
+pub struct PluginHost {
+    states: Vec<PluginState>,
+    disabled: Vec<DisabledPlugin>,
+    config: Config,
+    theme: Theme,
+    /// Where a run reports its completion: the event loop's own proxy in the
+    /// application, a channel in a test.
+    notify: Arc<dyn Fn(UserEvent) + Send + Sync>,
+    /// Environment a `refreshplugin?…` URL passed for the next run of a plugin,
+    /// consumed when that run starts.
+    pending_url_env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl PluginHost {
+    /// Discover every plugin the configuration names.
+    pub fn new(
+        config: &Config,
+        theme: Theme,
+        notify: Arc<dyn Fn(UserEvent) + Send + Sync>,
+    ) -> Self {
+        let states = plugin::discover(config)
+            .into_iter()
+            .map(|plugin| PluginState::new(plugin, true))
+            .collect();
+        let disabled = plugin::discover_disabled(config);
+        Self {
+            states,
+            disabled,
+            config: config.clone(),
+            theme,
+            notify,
+            pending_url_env: BTreeMap::new(),
+        }
+    }
+
+    pub fn plugins(&self) -> &[PluginState] {
+        &self.states
+    }
+
+    pub fn plugins_mut(&mut self) -> &mut Vec<PluginState> {
+        &mut self.states
+    }
+
+    /// The plugin states, leaving the host empty; a discovery merges them back.
+    pub fn take_plugins(&mut self) -> Vec<PluginState> {
+        std::mem::take(&mut self.states)
+    }
+
+    pub fn disabled(&self) -> &[DisabledPlugin] {
+        &self.disabled
+    }
+
+    pub fn set_disabled(&mut self, disabled: Vec<DisabledPlugin>) {
+        self.disabled = disabled;
+    }
+
+    pub fn set_config(&mut self, config: &Config) {
+        self.config = config.clone();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// Remember the environment a `refreshplugin` URL passed, for that plugin's
+    /// next run.
+    pub fn set_url_env(&mut self, id: String, env: BTreeMap<String, String>) {
+        self.pending_url_env.insert(id, env);
+    }
+
+    /// The position of a plugin by id, when it is still in the set.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.states.iter().position(|state| state.plugin.id == id)
+    }
+
+    /// The position of a run the event names, when that run is still the one in
+    /// flight for its plugin.
+    pub fn current_run(&self, id: &str, seq: u64) -> Option<usize> {
+        let Some(index) = self.position(id) else {
+            log::debug!("dropping run event of removed plugin {id}");
+            return None;
+        };
+        let state = self.states.get(index)?;
+        if state.run_seq != seq {
+            crate::logging::plugin_log(
+                id,
+                log::Level::Debug,
+                format_args!("ignoring stale run result"),
+            );
+            return None;
+        }
+        Some(index)
+    }
+
+    /// Start a run, replacing one already in flight: the newer run is the one
+    /// whose output matters.
+    pub fn start_run(&mut self, index: usize, reason: RefreshReason) {
+        let config = self.config.clone();
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        if !state.enabled {
+            return;
+        }
+        if state.running {
+            state.cancel.store(true, Ordering::SeqCst);
+            if let Ok(slot) = state.child.lock() {
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
+                }
+            }
+        }
+        state.running = true;
+        state.run_seq = state.run_seq.wrapping_add(1);
+        let seq = state.run_seq;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.cancel = Arc::clone(&cancel);
+        let plugin = state.plugin.clone();
+        let url_env = self.pending_url_env.remove(&plugin.id).unwrap_or_default();
+        let child = Arc::clone(&state.child);
+        let theme = self.theme;
+        let notify = Arc::clone(&self.notify);
+        if plugin
+            .metadata
+            .plugin_type
+            .eq_ignore_ascii_case("streamable")
+        {
+            // Each stream owns its stdin slot, so a previous generation's
+            // cleanup can only ever drop its own handle.
+            let stdin = Arc::new(Mutex::new(None));
+            state.stdin = Arc::clone(&stdin);
+            let id = plugin.id.clone();
+            crate::stream::spawn(
+                crate::stream::StreamRequest {
+                    plugin,
+                    reason,
+                    cfg: config,
+                    theme,
+                    seq,
+                    cancel,
+                    data_root: None,
+                    cache_root: None,
+                    url_env: url_env.clone(),
+                },
+                child,
+                stdin,
+                move |event| match event {
+                    crate::stream::StreamEvent::Frame { text, truncated } => {
+                        notify(UserEvent::StreamFrame {
+                            plugin: id.clone(),
+                            seq,
+                            frame: text,
+                            truncated,
+                            reason,
+                        });
+                    }
+                    crate::stream::StreamEvent::Ended {
+                        status,
+                        stderr,
+                        cancelled,
+                    } => {
+                        notify(UserEvent::StreamEnded {
+                            plugin: id.clone(),
+                            seq,
+                            status,
+                            stderr,
+                            cancelled,
+                        });
+                    }
+                },
+            );
+            return;
+        }
+        std::thread::spawn(move || {
+            let request = runner::RunRequest {
+                plugin: &plugin,
+                reason,
+                cfg: &config,
+                theme,
+                item_args: Vec::new(),
+                seq,
+                cancel,
+                data_root: None,
+                cache_root: None,
+                url_env,
+            };
+            let result = runner::run(&request, &child);
+            notify(UserEvent::RunDone {
+                plugin: plugin.id.clone(),
+                result,
+                reason,
+                seq,
+            });
+        });
+    }
+
+    /// Apply a finished run to its plugin, when it is still the run in flight.
+    /// Answers the plugin's position, so the caller can repaint what shows it.
+    pub fn apply_result(
+        &mut self,
+        id: &str,
+        result: runner::RunResult,
+        reason: RefreshReason,
+        seq: u64,
+        now: Instant,
+    ) -> Option<usize> {
+        let index = self.current_run(id, seq)?;
+        self.states
+            .get_mut(index)?
+            .apply_result(result, reason, now);
+        Some(index)
+    }
+
+    /// Apply a stream frame to its plugin.
+    pub fn apply_frame(
+        &mut self,
+        id: &str,
+        seq: u64,
+        frame: &str,
+        truncated: bool,
+        reason: RefreshReason,
+        now: Instant,
+    ) -> Option<usize> {
+        let index = self.current_run(id, seq)?;
+        self.states
+            .get_mut(index)?
+            .apply_frame(frame, truncated, now, reason);
+        Some(index)
+    }
+
+    /// Apply a stream's end to its plugin.
+    pub fn apply_stream_end(
+        &mut self,
+        id: &str,
+        seq: u64,
+        status: Option<i32>,
+        stderr: &str,
+        cancelled: bool,
+        now: Instant,
+    ) -> Option<usize> {
+        let index = self.current_run(id, seq)?;
+        self.states
+            .get_mut(index)?
+            .apply_stream_end(status, stderr.to_string(), cancelled, now);
+        Some(index)
+    }
+
+    /// The plugins whose next run is due.
+    pub fn due(&self, now: Instant) -> Vec<usize> {
+        scheduler::due_plugins(&self.states, now)
+    }
+
+    /// The instant the event loop may sleep until.
+    pub fn next_deadline(&self, now: Instant) -> Instant {
+        scheduler::next_deadline(&self.states, now)
+    }
+
+    /// Cancel and kill any run of the plugins at `path` before their files are
+    /// renamed or deleted: Windows refuses both while an interpreter holds the
+    /// file open, and a running plugin can rewrite what is being moved. Answers
+    /// the positions it stopped, so a caller holding per-plugin state can drop
+    /// it.
+    pub fn stop_at(&mut self, path: &Path) -> Vec<usize> {
+        let mut stopped = Vec::new();
+        for (index, state) in self.states.iter_mut().enumerate() {
+            let matches = state.plugin.display_path == path
+                || state.plugin.entry == path
+                || state.plugin.id == path.to_string_lossy();
+            if !matches {
+                continue;
+            }
+            state.run_seq = state.run_seq.wrapping_add(1);
+            state
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut slot) = state.stdin.lock() {
+                slot.take();
+            }
+            if let Ok(slot) = state.child.lock() {
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
+                }
+            }
+            state.running = false;
+            stopped.push(index);
+        }
+        stopped
+    }
+
+    /// Cancel every run in flight.
+    pub fn kill_all(&mut self) {
+        for state in &mut self.states {
+            state.cancel.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = state.stdin.lock() {
+                slot.take();
+            }
+            if let Ok(slot) = state.child.lock() {
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
+                }
+            }
+        }
+    }
+
+    /// Discover the configured directories again, keeping the previous output
+    /// and run history where a plugin still exists.
+    ///
+    /// `extra_dirs` are directories that join discovery for this call only, so
+    /// the configuration file never learns about a script that comes and goes.
+    pub fn reload(&mut self, extra_dirs: &[PathBuf]) -> String {
+        plugin::ensure_plugin_dirs(&self.config);
+        let mut previous: HashMap<String, PluginState> = HashMap::new();
+        for mut state in std::mem::take(&mut self.states) {
+            state.cancel.store(true, Ordering::SeqCst);
+            if let Ok(slot) = state.child.lock() {
+                if let Some(handle) = *slot {
+                    runner::kill_tree(handle.pid);
+                }
+            }
+            state.running = false;
+            state.run_seq = state.run_seq.wrapping_add(1);
+            previous.insert(state.plugin.id.clone(), state);
+        }
+        let mut discovery = self.config.clone();
+        discovery.plugin_dirs.extend(extra_dirs.iter().cloned());
+        let mut states = Vec::new();
+        for plugin in plugin::discover(&discovery) {
+            match previous.remove(&plugin.id) {
+                Some(mut state) => {
+                    state.set_plugin(plugin);
+                    state.enabled = true;
+                    states.push(state);
+                }
+                None => states.push(PluginState::new(plugin, true)),
+            }
+        }
+        self.states = states;
+        self.disabled = plugin::discover_disabled(&self.config);
+        let message = format!(
+            "reloaded {} plugins, {} disabled",
+            self.states.len(),
+            self.disabled.len()
+        );
+        log::info!("{message}");
+        message
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-host-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_plugin(path: &Path) {
+        std::fs::write(
+            path,
+            "#!/bin/sh\nprintf 'Header\\n---\\nRow | bash=/bin/true\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A configuration whose environment runs the script itself, so a run does
+    /// not depend on the launcher a platform's preset writes or on a cache
+    /// directory existing: this test measures the host, not the launch
+    /// templates.
+    fn config(dir: &Path) -> Config {
+        let mut config = Config {
+            plugin_dirs: vec![dir.to_path_buf()],
+            ..Config::default()
+        };
+        config.environments = vec![crate::config::Environment {
+            command: "{script}".to_string(),
+            script: "{script}".to_string(),
+            ..crate::config::Environment::default_entry()
+        }];
+        crate::plugin::ensure_plugin_dirs(&config);
+        config.plugin_dirs = vec![dir.to_path_buf()];
+        config
+    }
+
+    /// A host with no event loop: its runs report through a channel, so
+    /// discovery, a run, its result and a reload are all testable here.
+    fn host(config: &Config) -> (PluginHost, mpsc::Receiver<UserEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let host = PluginHost::new(
+            config,
+            Theme::Light,
+            Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        );
+        (host, rx)
+    }
+
+    #[test]
+    fn a_plugin_runs_and_its_result_lands_in_its_state() {
+        let dir = temp_dir("run");
+        write_plugin(&dir.join("a.1m.sh"));
+        write_plugin(&dir.join("b.5m.sh"));
+        let config = config(&dir);
+        let (mut host, events) = host(&config);
+        assert_eq!(host.plugins().len(), 2, "both plugins are discovered");
+
+        host.start_run(0, RefreshReason::Manual);
+        let event = events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the run reports completion");
+        let UserEvent::RunDone {
+            plugin,
+            result,
+            reason,
+            seq,
+        } = event
+        else {
+            panic!("a run reports a RunDone event");
+        };
+        assert_eq!(
+            result.status,
+            Some(0),
+            "the run did not start: {}",
+            result.stderr
+        );
+        let index = host
+            .apply_result(&plugin, result, reason, seq, Instant::now())
+            .expect("the result belongs to the run in flight");
+        assert_eq!(index, 0);
+        let state = &host.plugins()[0];
+        assert_eq!(
+            state.output.as_ref().map(|output| output.header.len()),
+            Some(1),
+            "the run printed nothing: stderr {:?}",
+            state.last_run.as_ref().map(|run| run.stderr.clone())
+        );
+        assert!(state.last_run.is_some());
+        assert!(!state.running);
+
+        // The other plugin never ran.
+        assert!(host.plugins()[1].output.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reload keeps what a plugin already showed, and drops one whose file
+    /// went away.
+    #[test]
+    fn a_reload_keeps_output_and_follows_the_directory() {
+        let dir = temp_dir("reload");
+        write_plugin(&dir.join("a.1m.sh"));
+        write_plugin(&dir.join("b.5m.sh"));
+        let config = config(&dir);
+        let (mut host, events) = host(&config);
+        host.start_run(0, RefreshReason::Manual);
+        let UserEvent::RunDone {
+            plugin,
+            result,
+            reason,
+            seq,
+        } = events.recv_timeout(Duration::from_secs(30)).unwrap()
+        else {
+            panic!("a run reports a RunDone event");
+        };
+        host.apply_result(&plugin, result, reason, seq, Instant::now())
+            .unwrap();
+
+        std::fs::remove_file(dir.join("b.5m.sh")).unwrap();
+        let message = host.reload(&[]);
+        assert!(message.contains("1 plugins"), "{message}");
+        assert_eq!(host.plugins().len(), 1);
+        assert!(
+            host.plugins()[0].output.is_some(),
+            "the surviving plugin keeps the output it had"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale completion is dropped: a newer run's answer is the one that
+    /// counts.
+    #[test]
+    fn a_stale_result_is_dropped() {
+        let dir = temp_dir("stale");
+        write_plugin(&dir.join("a.1m.sh"));
+        let config = config(&dir);
+        let (mut host, events) = host(&config);
+        host.start_run(0, RefreshReason::Manual);
+        let UserEvent::RunDone {
+            plugin,
+            result,
+            reason,
+            seq,
+        } = events.recv_timeout(Duration::from_secs(30)).unwrap()
+        else {
+            panic!("a run reports a RunDone event");
+        };
+        host.apply_result(&plugin, result, reason, seq, Instant::now())
+            .expect("the first result lands");
+        // The same sequence number no longer belongs to a run in flight.
+        host.start_run(0, RefreshReason::Manual);
+        let stale = runner::RunResult {
+            stdout: String::new(),
+            stderr: String::new(),
+            status: Some(0),
+            timed_out: false,
+            stdout_truncated: false,
+        };
+        assert!(host
+            .apply_result(&plugin, stale, reason, seq, Instant::now())
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

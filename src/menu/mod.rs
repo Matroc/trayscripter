@@ -1053,6 +1053,7 @@ pub(crate) fn muda_text(text: &str, has_icon: bool) -> String {
 
 /// The accelerator a `key=` row carries, as the text the StatusNotifier host
 /// wants.
+#[cfg(target_os = "linux")]
 fn display_accelerator(view: &RowView) -> Option<&str> {
     view.accelerator.as_ref().map(|view| view.display.as_str())
 }
