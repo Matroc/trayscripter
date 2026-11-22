@@ -361,7 +361,7 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     }
 
     // The app tray menu carries the same items at the top level.
-    let app = menu::app_model(&states, &[], false);
+    let app = menu::app_model(&states, &[], false, 2.0);
     assert_eq!(
         labels(&app.nodes),
         [
@@ -398,7 +398,7 @@ fn disabled_plugins_get_an_enable_entry() {
     ));
 
     // A profile with only disabled plugins still exposes them.
-    let app = menu::app_model(&[], &disabled, false);
+    let app = menu::app_model(&[], &disabled, false, 2.0);
     let plugins = find_submenu(&app.nodes, "Plugins");
     assert_eq!(labels(&plugins.children), ["Enable sleepy"]);
 }
@@ -616,7 +616,7 @@ fn rich_rows_ask_for_the_webview_renderer() {
     let nested = state("H\n---\nParent\n-- Child | badge=3");
     assert!(build(&nested).needs_rich(), "nested rows count");
 
-    let builtins = trayscripter::menu::app_model(std::slice::from_ref(&plain), &[], true);
+    let builtins = trayscripter::menu::app_model(std::slice::from_ref(&plain), &[], true, 2.0);
     assert!(!builtins.needs_rich(), "built-in rows are never rich");
 }
 
@@ -670,7 +670,7 @@ fn alternate_fold_and_always_visible_are_read() {
     let folded = find_submenu(&model.nodes, "Fold");
     assert!(folded.style.fold);
 
-    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(html.contains("class=\"row alt\""), "{html}");
     // Hiding the base row means `hidden` must beat `.row{display:flex}`: the
     // author rule wins over the UA `[hidden]` rule, so the page carries one.
@@ -685,6 +685,7 @@ fn alternate_fold_and_always_visible_are_read() {
         16.0,
         false,
         true,
+        false,
     );
     assert!(
         document.contains(".row[hidden]{display:none}"),
@@ -733,7 +734,7 @@ fn sfconfig_colours_and_scale_reach_the_symbol() {
     assert_eq!(styled.style.symbol_palette, vec!["#ff0000", "#00ff00"]);
     assert_eq!(styled.style.symbol_scale, Some(1.5));
 
-    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(
         html.contains("linear-gradient(180deg,#ff0000 0%,#00ff00 100%)"),
         "{html}"
@@ -749,7 +750,7 @@ fn an_unreadable_sfconfig_is_dropped() {
     let styled = entry(&model.nodes, "Styled");
     assert!(styled.style.symbol_palette.is_empty());
     assert_eq!(styled.style.symbol_scale, None);
-    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(!html.contains("linear-gradient"), "{html}");
     assert!(html.contains("background-color:"), "{html}");
 }
@@ -763,7 +764,7 @@ fn sfvalue_fills_part_of_the_symbol() {
         Some(0.4)
     );
 
-    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(html.contains("source-in"), "{html}");
     assert!(html.contains("40%"), "{html}");
     // Out of range is clamped to a fraction, rather than inverted by the page.
@@ -778,8 +779,8 @@ fn droptypes_as_a_row_parameter_is_ignored() {
     // meaning and must not change the menu.
     let plain = build(&state("H\n---\nRow | bash=/bin/true"));
     let with_param = build(&state("H\n---\nRow | bash=/bin/true droptypes=public.png"));
-    let plain_html = trayscripter::menu::html::body(&plain.nodes, Theme::Light, 2.0);
-    let param_html = trayscripter::menu::html::body(&with_param.nodes, Theme::Light, 2.0);
+    let plain_html = trayscripter::menu::html::body(&plain.nodes, Theme::Light, 2.0, false);
+    let param_html = trayscripter::menu::html::body(&with_param.nodes, Theme::Light, 2.0, false);
     assert!(!plain_html.contains("public.png"));
     assert!(!param_html.contains("public.png"));
     assert!(!with_param.needs_rich());
@@ -819,7 +820,7 @@ fn a_shortcut_row_carries_a_page_chord() {
         entry(&model.nodes, "Row").style.shortcut_chord.as_deref(),
         Some("shift+cmd+k")
     );
-    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0);
+    let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(html.contains("data-key=\"shift+cmd+k\""), "{html}");
 
     // A chord the page cannot express (an unknown modifier) stays display-only.
@@ -859,4 +860,168 @@ fn a_junk_style_value_does_not_choose_the_rich_renderer() {
     // A usable value still chooses rich.
     let styled = state("H\n---\nRow | color=#ff0000 bash=true terminal=false");
     assert!(build(&styled).needs_rich());
+}
+
+/// `sfimage` names a symbol the host draws: the row's style carries the bundled
+/// glyph and the native renderers get a raster of it.
+#[test]
+fn an_sfimage_line_carries_that_symbol() {
+    let state = state("H\n---\nThermo | sfimage=thermometer.high bash=/bin/true");
+    let model = build(&state);
+    let entry = entry(&model.nodes, "Thermo");
+    assert_eq!(
+        entry.style.symbol,
+        Some(("thermometer".to_string(), false)),
+        "the rich renderer masks the glyph"
+    );
+    assert!(matches!(entry.icon, Some(menu::EntryImage::Raster(_))));
+}
+
+/// A row may name two pictures; `image` is the explicit one and wins.
+#[test]
+fn image_wins_over_sfimage() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let both = state(&format!(
+        "H\n---\nA | image={png} sfimage=thermometer.high bash=/bin/true"
+    ));
+    let model = build(&both);
+    let row = entry(&model.nodes, "A");
+    assert!(row.style.symbol.is_none());
+    assert!(matches!(row.icon, Some(menu::EntryImage::Raster(_))));
+}
+
+/// `width` and `height` size the picture; nothing else does.
+#[test]
+fn width_and_height_set_the_icon_box() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let sized = state(&format!(
+        "H\n---\nA | image={png} width=120 height=40 bash=/bin/true"
+    ));
+    let model = build(&sized);
+    assert_eq!(entry(&model.nodes, "A").icon_box, Some((120, 40)));
+
+    let unsized_row = state(&format!("H\n---\nA | image={png} bash=/bin/true"));
+    let model = build(&unsized_row);
+    assert_eq!(entry(&model.nodes, "A").icon_box, None);
+}
+
+/// Only the rich renderer embeds SVG, so a row carrying one asks for it; the
+/// same row as a PNG stays on whatever the platform prefers.
+#[test]
+fn an_svg_row_needs_the_rich_renderer_and_a_png_row_does_not() {
+    let dir = common::temp_dir("menu-svg");
+    std::fs::write(
+        dir.join("map.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>"#,
+    )
+    .unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let mut vector = state("H\n---\nMap | image=map.svg");
+    vector.plugin.entry = dir.join("p.1m.sh");
+    let model = build(&vector);
+    assert!(model.needs_rich(), "an SVG row has no native form");
+    assert!(matches!(
+        entry(&model.nodes, "Map").icon,
+        Some(menu::EntryImage::Svg { .. })
+    ));
+
+    let mut raster = state(&format!("H\n---\nMap | image={png}"));
+    raster.plugin.entry = dir.join("p.1m.sh");
+    let model = build(&raster);
+    assert!(!model.needs_rich(), "a PNG row draws natively too");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The management menu says what state a plugin is in: a red error glyph for a
+/// failed run, an amber warning glyph for parser diagnostics, nothing when the
+/// plugin is healthy. The two glyphs are different pictures, so a user can tell
+/// them apart at a glance.
+#[test]
+fn the_plugins_submenu_marks_failures_and_diagnostics() {
+    let failed = {
+        let mut state = state("H\n---\nA | bash=/bin/true");
+        state.error = Some(trayscripter::scheduler::RunError {
+            message: "exit status 3".into(),
+            detail: "boom".into(),
+        });
+        state
+    };
+    // A parameter with no `=` is a diagnostic; the plugin still runs.
+    let warned = state("H\n---\nA | broken");
+    assert!(
+        !warned
+            .output
+            .as_ref()
+            .expect("output")
+            .diagnostics
+            .is_empty(),
+        "the fixture must produce a diagnostic"
+    );
+    let healthy = state("H\n---\nA | bash=true");
+
+    let app = menu::app_model(&[failed, warned, healthy], &[], true, 2.0);
+    let plugins = find_submenu(&app.nodes, "Plugins");
+    let icons: Vec<Option<menu::EntryImage>> = plugins
+        .children
+        .iter()
+        .filter_map(|node| match node {
+            MenuNode::Submenu(submenu) => Some(submenu.icon.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(icons.len(), 3);
+    assert!(
+        matches!(icons[0], Some(menu::EntryImage::Raster(_))),
+        "error icon"
+    );
+    assert!(
+        matches!(icons[1], Some(menu::EntryImage::Raster(_))),
+        "warning icon"
+    );
+    assert!(icons[2].is_none(), "a healthy plugin carries no icon");
+    let bytes = |image: &menu::EntryImage| match image {
+        menu::EntryImage::Raster(image) => image.as_raw().clone(),
+        menu::EntryImage::Svg { .. } => panic!("a raster glyph"),
+    };
+    assert_ne!(
+        bytes(icons[0].as_ref().unwrap()),
+        bytes(icons[1].as_ref().unwrap()),
+        "the two states are different pictures"
+    );
+
+    // Every plugin's own submenu opens its page in the window.
+    let settings_row = plugins
+        .children
+        .iter()
+        .find_map(|node| match node {
+            MenuNode::Submenu(submenu) => entries(&submenu.children)
+                .into_iter()
+                .find(|entry| entry.text == "Settings…")
+                .cloned(),
+            _ => None,
+        })
+        .expect("a Settings… row in a plugin submenu");
+    let id = settings_row
+        .id
+        .as_deref()
+        .expect("the row carries an action id");
+    assert!(
+        matches!(app.actions.get(id), Some(ClickAction::PluginSettings { plugin }) if *plugin == 0),
+        "{:?}",
+        app.actions.get(id)
+    );
+}
+
+/// The `Settings` entry in the app tray is a Settings entry: it opens that tab,
+/// not the plugin list. The dispatch is in `Product::`'s handler, so this checks
+/// the id it is wired to instead of a window that needs a display.
+#[test]
+fn the_settings_entry_carries_its_own_action() {
+    let app = menu::app_model(&[], &[], true, 2.0);
+    let row = entry(&app.nodes, "Settings");
+    let id = row.id.as_deref().expect("an action id");
+    assert!(
+        matches!(app.actions.get(id), Some(ClickAction::Manage)),
+        "{id}"
+    );
 }

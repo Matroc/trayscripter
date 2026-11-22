@@ -93,3 +93,44 @@ fn separators_have_no_action() {
         &out.body[0].children[0].line.params
     ));
 }
+
+/// A picture parameter this renderer cannot use is a diagnostic, not a silent
+/// nothing on the row.
+#[test]
+fn picture_parameters_are_checked() {
+    use trayscripter::parse::parse_output;
+    let output = parse_output(
+        "H | sfimage=no.such\n---\nA | width=40\nB | width=0 height=40\nC | sfsize=0\nD | sfimage=thermometer.high sfsize=18 width=20 height=20\n",
+    );
+    let messages: Vec<String> = output
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("sfimage: \"no.such\" has no glyph")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "width and height size an image together"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "width is not a pixel count from 1 to 1024"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "sfsize is not a positive number of pixels"),
+        "{messages:?}"
+    );
+    // The last line is complete, so it adds nothing.
+    assert_eq!(messages.len(), 4, "{messages:?}");
+}

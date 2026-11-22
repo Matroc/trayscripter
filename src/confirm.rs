@@ -22,6 +22,36 @@ pub enum ConfirmationKind {
     Variables,
 }
 
+/// What a file in a package is: text the prompt can show, a picture it can
+/// draw, or something it can only name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Text,
+    Image,
+    Binary,
+}
+
+/// One file a package will install, as the prompt lists it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingFile {
+    /// The path inside the package.
+    pub path: String,
+    pub bytes: u64,
+    pub kind: FileKind,
+}
+
+/// One file the prompt shows: its text, or its picture, or neither.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePreview {
+    pub path: String,
+    pub kind: FileKind,
+    pub text: Option<String>,
+    pub truncated: bool,
+    /// A PNG data URI, or the SVG source as a data URI.
+    pub image: Option<String>,
+}
+
 /// What the prompt asks about, without the code itself: the window polls for
 /// this, and asks for the body only while the prompt is on screen.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,12 +71,21 @@ pub struct ConfirmationSummary {
     pub warnings: Vec<String>,
     /// `VAR -> value`, empty unless `kind == Variables`.
     pub variables: BTreeMap<String, String>,
+    /// Every file the package installs, in archive order.
+    #[serde(default)]
+    pub files: Vec<PendingFile>,
+    /// The package ships something that is neither text nor a picture.
+    #[serde(default)]
+    pub danger: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Confirmation {
     pub summary: ConfirmationSummary,
     pub body: String,
+    /// The files the prompt shows, one per previewable file.
+    #[serde(default)]
+    pub files: Vec<FilePreview>,
 }
 
 /// The warnings a reader must see, in this order, for this request.
@@ -86,9 +125,33 @@ pub fn warnings(
     warnings
 }
 
+/// The sentence a package carrying something other than text or a picture must
+/// show before it installs.
+///
+/// A plugin runs whatever it ships, so a binary the reader cannot inspect is
+/// the one case where the prompt says the code cannot be checked at all.
+pub fn binary_warning(files: &[PendingFile]) -> Option<String> {
+    let binaries: Vec<&PendingFile> = files
+        .iter()
+        .filter(|file| file.kind == FileKind::Binary)
+        .collect();
+    let first = binaries.first()?;
+    let rest = binaries.len() - 1;
+    Some(match rest {
+        0 => format!(
+            "\"{}\" is not text or an image. A plugin can run anything it ships, so install it only if you trust whoever sent you this link.",
+            first.path
+        ),
+        more => format!(
+            "\"{}\" and {more} more files are not text or images. A plugin can run anything it ships, so install it only if you trust whoever sent you this link.",
+            first.path
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{warnings, ConfirmationKind};
+    use super::{binary_warning, warnings, ConfirmationKind, FileKind, PendingFile};
     use ConfirmationKind::{Ephemeral, Install, Variables};
 
     #[test]
@@ -130,6 +193,34 @@ mod tests {
         assert_eq!(
             warnings("x.1m.sh", Some("https://example.com/x"), false, Install),
             Vec::<String>::new()
+        );
+    }
+
+    fn file(path: &str, kind: FileKind) -> PendingFile {
+        PendingFile {
+            path: path.to_string(),
+            bytes: 1,
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_binary_names_itself_and_counts_the_rest() {
+        assert!(binary_warning(&[file("plugin.sh", FileKind::Text)]).is_none());
+        assert_eq!(
+            binary_warning(&[
+                file("plugin.sh", FileKind::Text),
+                file("blob.bin", FileKind::Binary)
+            ]),
+            Some("\"blob.bin\" is not text or an image. A plugin can run anything it ships, so install it only if you trust whoever sent you this link.".to_string())
+        );
+        assert_eq!(
+            binary_warning(&[
+                file("a.bin", FileKind::Binary),
+                file("pic.png", FileKind::Image),
+                file("b.bin", FileKind::Binary),
+            ]),
+            Some("\"a.bin\" and 1 more files are not text or images. A plugin can run anything it ships, so install it only if you trust whoever sent you this link.".to_string())
         );
     }
 

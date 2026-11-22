@@ -103,10 +103,11 @@ pub enum UserEvent {
         body: Vec<u8>,
         exit_after: Option<u64>,
     },
-    /// The body a confirmation was waiting for arrived, or the fetch failed.
+    /// What a confirmation was waiting for arrived, or the fetch failed: the
+    /// package's own root name when the source carried one, and its files.
     ConfirmationReady {
         id: u64,
-        outcome: Result<Vec<u8>, String>,
+        outcome: Result<(Option<String>, Vec<crate::package::StagedFile>), String>,
     },
 }
 
@@ -195,12 +196,18 @@ struct PendingConfirmation {
     ready: Option<Ready>,
     /// How long an accepted ephemeral plugin lives; unused by the other kinds.
     exit_after: Option<u64>,
+    /// The request named the target, so a package's own root must not take
+    /// that name back when the files arrive.
+    named: bool,
 }
 
 /// What an accepted prompt does, decided when its code arrives.
 enum Ready {
     Install {
-        bytes: Vec<u8>,
+        files: Vec<crate::package::StagedFile>,
+        /// The request installs one script file rather than a package: an
+        /// inline body or a single non-archive URL.
+        single: bool,
     },
     Ephemeral {
         bytes: Vec<u8>,
@@ -558,7 +565,12 @@ impl App {
     }
 
     fn build_app_menu(&mut self) -> Option<crate::menu::BuiltMenu> {
-        match menu::build_app_menu(&self.states, &self.disabled_plugins, self.control.is_some()) {
+        match menu::build_app_menu(
+            &self.states,
+            &self.disabled_plugins,
+            self.control.is_some(),
+            self.scale,
+        ) {
             Ok(built) => {
                 self.actions.extend(built.actions.clone());
                 Some(built)
@@ -984,7 +996,12 @@ impl App {
             // A menu process follows its plugin's output itself, so there is
             // nothing to push to it.
             if let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) {
-                let rows = menu::html::body(&model.nodes, self.theme, self.scale);
+                let rows = menu::html::body(
+                    &model.nodes,
+                    self.theme,
+                    self.scale,
+                    self.config.hide_empty_icon_column,
+                );
                 let dark = self.theme.is_dark();
                 let page_anchor = page_anchor(anchor, monitor, factor, true, false);
                 if let Err(e) = popup.set_rows(&rows, dark) {
@@ -1038,6 +1055,7 @@ impl App {
             crate::webview::system_font_px(),
             damage,
             self.config.menu_shadow_enabled(),
+            self.config.hide_empty_icon_column,
         );
         let spec = crate::webview::PopupSpec {
             plugin: &plugin,
@@ -1168,7 +1186,9 @@ impl App {
     ///
     /// A dismissed menu keeps its rows for the next presentation but stays
     /// dismissed: a plugin that refreshes every second must not reopen it. Open
-    /// submenus are part of the document, so a new model closes them.
+    /// submenus survive the new model in the in-process popup, whose
+    /// `trayscripterSetRows` reopens each panel by id, while the Wayland menu
+    /// process replaces the rows with `innerHTML` and closes them.
     fn update_rich_menu(&mut self, index: usize, model: &menu::MenuModel) {
         let dark = self.theme.is_dark();
         let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) else {
@@ -1177,7 +1197,12 @@ impl App {
         if !popup.is_visible() {
             return;
         }
-        let rows = menu::html::body(&model.nodes, self.theme, self.scale);
+        let rows = menu::html::body(
+            &model.nodes,
+            self.theme,
+            self.scale,
+            self.config.hide_empty_icon_column,
+        );
         if let Err(e) = popup.set_rows(&rows, dark) {
             log::warn!("cannot update the rich menu: {e}");
         }
@@ -1590,7 +1615,19 @@ impl App {
             }
             ClickAction::DisablePlugin { plugin } => self.disable_plugin(plugin),
             ClickAction::Manage => {
-                if let ControlResponse::Error { message } = self.open_settings_window(target) {
+                // The entry is named Settings, so it opens that tab rather than
+                // the plugin list it used to land on.
+                if let ControlResponse::Error { message } =
+                    self.open_settings_window_at(target, None, Some("settings"))
+                {
+                    log::warn!("{message}");
+                }
+            }
+            ClickAction::PluginSettings { plugin } => {
+                let id = self.states[plugin].plugin.id.clone();
+                if let ControlResponse::Error { message } =
+                    self.open_settings_window_at(target, Some(&id), None)
+                {
                     log::warn!("{message}");
                 }
             }
@@ -2157,6 +2194,16 @@ impl App {
             .map(|(index, state)| {
                 let mut environment =
                     runner::build_env(&state.plugin, RefreshReason::Manual, self.theme);
+                let spec = self.config.environment(
+                    self.config
+                        .plugin_environment(&plugin::environment_key(&state.plugin.display_path)),
+                );
+                for var in spec.vars {
+                    let name = var.name.trim();
+                    if crate::config::env_name_ok(name) {
+                        environment.insert(name.to_string(), var.value.clone());
+                    }
+                }
                 for (key, value) in runner::build_variables(&state.plugin) {
                     environment.entry(key).or_insert(value);
                 }
@@ -2350,7 +2397,12 @@ impl App {
         if directory {
             dialog = dialog.set_directory(crate::platform::default_plugin_dir());
         } else {
-            dialog = dialog.add_filter("Shell scripts", &["sh", "bash"]);
+            dialog = dialog.add_filter(
+                "Plugins and packages",
+                &[
+                    "sh", "bash", "zsh", "py", "rb", "js", "ts", "mjs", "pl", "php", "swift", "zip",
+                ],
+            );
         }
         let started = std::time::Instant::now();
         let picked = if directory {
@@ -2394,7 +2446,7 @@ impl App {
         origin: Origin,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     ) -> ControlResponse {
-        use crate::url::{Command, EphemeralBody, PluginSource};
+        use crate::url::{Command, EphemeralBody};
         if let Some(message) = url_refusal(self.config.url_access_level(), origin) {
             // A menu row and a macOS Apple Event have their answer logged by
             // the event-loop arm that called this. A control request has a
@@ -2416,8 +2468,8 @@ impl App {
         // have seen: the policy says whether the reader has to answer first.
         if let Some(kind) = confirm_kind(&command, origin) {
             match (&command, kind) {
-                (Command::AddPlugin { name, source }, confirm::ConfirmationKind::Install) => {
-                    return self.begin_install(name.clone(), source.clone(), false, None, target);
+                (Command::AddPlugin { name, sources }, confirm::ConfirmationKind::Install) => {
+                    return self.begin_install(name.clone(), sources.clone(), false, None, target);
                 }
                 (
                     Command::SetEphemeralPlugin {
@@ -2429,7 +2481,7 @@ impl App {
                 ) => {
                     return self.begin_install(
                         Some(name.clone()),
-                        source_of(body.clone()),
+                        crate::url::PluginSources::Single(source_of(body.clone())),
                         true,
                         *exit_after,
                         target,
@@ -2514,9 +2566,9 @@ impl App {
                     Err(message) => ControlResponse::Error { message },
                 }
             }
-            Command::AddPlugin { name, source } => match &source {
-                PluginSource::Content(_) => {
-                    match install_plugin(&self.config, name.as_deref(), &source) {
+            Command::AddPlugin { name, sources } => {
+                if sources.urls().is_empty() {
+                    match install_plugin(&self.config, name.as_deref(), &sources) {
                         Ok(target) => {
                             log::info!("added plugin {}", target.display());
                             self.reload_plugins();
@@ -2524,12 +2576,11 @@ impl App {
                         }
                         Err(message) => ControlResponse::Error { message },
                     }
-                }
-                PluginSource::Url(_) => {
+                } else {
                     let config = self.config.clone();
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let outcome = install_plugin(&config, name.as_deref(), &source)
+                        let outcome = install_plugin(&config, name.as_deref(), &sources)
                             .map(|target| format!("added plugin {}", target.display()));
                         let _ = proxy.send_event(UserEvent::SchemeApplied {
                             outcome,
@@ -2538,7 +2589,7 @@ impl App {
                     });
                     ControlResponse::Ok
                 }
-            },
+            }
             Command::Notify(notification) => {
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -2594,57 +2645,63 @@ impl App {
     }
 
     /// Ask before installing a plugin an external URL named.
+    ///
+    /// The request may carry one script, several files, or an archive; staging
+    /// decides which, and the prompt lists what will be written.
     fn begin_install(
         &mut self,
         name: Option<String>,
-        source: crate::url::PluginSource,
+        sources: crate::url::PluginSources,
         ephemeral: bool,
         exit_after: Option<u64>,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     ) -> ControlResponse {
+        use crate::url::{PluginSource, PluginSources};
         let kind = if ephemeral {
             confirm::ConfirmationKind::Ephemeral
         } else {
             confirm::ConfirmationKind::Install
         };
-        let source_url = match &source {
-            crate::url::PluginSource::Url(src) => Some(src.clone()),
-            crate::url::PluginSource::Content(_) => None,
+        // An ephemeral plugin lives in a file of its own, so a package has
+        // nowhere to go.
+        if ephemeral && !installs_one_script(&sources) {
+            return ControlResponse::Error {
+                message: "an ephemeral plugin is one file".to_string(),
+            };
+        }
+        let source_url = sources.first_url().map(str::to_string);
+        // The name the request itself implies; a package's own root can still
+        // take it back when the files arrive.
+        let derived = match &sources {
+            PluginSources::Single(PluginSource::Content(_)) => {
+                name.clone().unwrap_or_else(|| "plugin.1m.sh".to_string())
+            }
+            PluginSources::Single(PluginSource::Url(src)) => {
+                if crate::package::is_zip_source(src) {
+                    crate::package::package_name_for(src)
+                } else {
+                    crate::url::name_from_url(src)
+                }
+            }
+            PluginSources::Files(urls) => urls
+                .first()
+                .map(|src| crate::package::package_name_for(src))
+                .unwrap_or_else(|| "plugin".to_string()),
         };
-        let name = match name {
-            Some(name) => name,
-            None => match &source_url {
-                Some(src) => crate::url::name_from_url(src),
-                None => "plugin.1m.sh".to_string(),
-            },
-        };
+        let named = name.is_some();
+        let name = name.unwrap_or(derived);
+        let dirs = self.config.plugin_dirs.clone();
         let overwrite = if ephemeral {
             self.ephemeral.taken(&name)
         } else {
-            let Some(dir) = self.config.plugin_dirs.first() else {
-                return ControlResponse::Error {
-                    message: "addplugin needs a plugin directory".to_string(),
-                };
-            };
-            dir.join(&name).exists()
+            dirs.first().is_some_and(|dir| dir.join(&name).exists())
         };
+        let taken = |candidate: &str| dirs.first().is_some_and(|dir| dir.join(candidate).exists());
         let id = match self.reserve_confirmation() {
             Ok(id) => id,
             Err(response) => return response,
         };
-        let preparing = matches!(source, crate::url::PluginSource::Url(_));
-        let ready = match &source {
-            crate::url::PluginSource::Content(text) => {
-                let bytes = text.as_bytes().to_vec();
-                Some(if ephemeral {
-                    Ready::Ephemeral { bytes, exit_after }
-                } else {
-                    Ready::Install { bytes }
-                })
-            }
-            crate::url::PluginSource::Url(_) => None,
-        };
-        self.pending_confirmation = Some(PendingConfirmation {
+        let mut pending = PendingConfirmation {
             summary: confirm::ConfirmationSummary {
                 id,
                 kind,
@@ -2652,31 +2709,147 @@ impl App {
                 plugin: None,
                 source: source_url.clone(),
                 overwrite,
-                preparing,
-                warnings: confirm::warnings(&name, source_url.as_deref(), overwrite, kind),
+                preparing: matches!(sources, PluginSources::Single(PluginSource::Url(_)))
+                    || matches!(sources, PluginSources::Files(_)),
+                warnings: confirm::warnings(&name, source_url.as_deref(), false, kind),
                 variables: std::collections::BTreeMap::new(),
+                files: Vec::new(),
+                danger: false,
             },
             started: Instant::now(),
-            ready,
+            ready: None,
             exit_after,
-        });
-        if let crate::url::PluginSource::Url(src) = &source {
-            // A download may hang for the whole of its deadline: the prompt
-            // opens at once with only Cancel live, and the body arrives here.
-            let src = src.clone();
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                let outcome = crate::url::download(&src);
-                if let Err(e) = proxy.send_event(UserEvent::ConfirmationReady { id, outcome }) {
-                    log::debug!("confirmation reply dropped: {e}");
+            named,
+        };
+        match &sources {
+            PluginSources::Single(PluginSource::Content(_)) => {
+                match fetch_package(&name, &sources) {
+                    Ok((root, files)) => {
+                        describe_staged(&mut pending, files, root, true, true, &taken);
+                    }
+                    Err(message) => {
+                        self.drop_confirmation();
+                        return ControlResponse::Error { message };
+                    }
                 }
-            });
+            }
+            _ => {
+                self.pending_confirmation = Some(pending);
+                // A download may hang for the whole of its deadline: the prompt
+                // opens at once with only Cancel live, and the files arrive
+                // here.
+                let id = self
+                    .pending_confirmation
+                    .as_ref()
+                    .map(|pending| pending.summary.id);
+                let Some(id) = id else {
+                    return ControlResponse::Error {
+                        message: "no confirmation is waiting".to_string(),
+                    };
+                };
+                let sources = sources.clone();
+                let fetch_name = name.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let outcome = fetch_package(&fetch_name, &sources);
+                    if let Err(e) = proxy.send_event(UserEvent::ConfirmationReady { id, outcome }) {
+                        log::debug!("confirmation reply dropped: {e}");
+                    }
+                });
+                let asked = match &source_url {
+                    Some(src) => format!("{name} from {src}"),
+                    None => name,
+                };
+                return self.show_confirmation(&asked, target);
+            }
         }
+        self.pending_confirmation = Some(pending);
         let asked = match &source_url {
             Some(src) => format!("{name} from {src}"),
             None => name,
         };
         self.show_confirmation(&asked, target)
+    }
+
+    /// Ask before installing a file, directory or archive the configuration
+    /// page picked.
+    ///
+    /// A path discovery already walks is refused rather than copied onto
+    /// itself, and everything is staged before the prompt opens so the list of
+    /// files is what will be written.
+    fn begin_local_install(
+        &mut self,
+        path: &std::path::Path,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> ControlResponse {
+        let canonical = match path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(e) => {
+                return ControlResponse::Error {
+                    message: format!("cannot read {}: {e}", path.display()),
+                }
+            }
+        };
+        // A path discovery already walks is a plugin: installing it would copy
+        // it over itself and the reader would learn nothing.
+        let already = plugin::is_inside(&canonical, &self.config.plugin_dirs)
+            && (canonical.is_file() || plugin::is_bundle_dir(&canonical));
+        if already {
+            let message = format!("{} is already a plugin here", canonical.display());
+            log::info!("{message}");
+            return ControlResponse::Notice { message };
+        }
+        let staged = match crate::package::stage_path(&canonical) {
+            Ok(staged) => staged,
+            Err(message) => return ControlResponse::Error { message },
+        };
+        let name = staged
+            .root
+            .as_deref()
+            .map(|root| root.strip_suffix(".swiftbar").unwrap_or(root).to_string())
+            .filter(|name| crate::package::valid_package_name(name))
+            .or_else(|| {
+                canonical
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "plugin".to_string());
+        let id = match self.reserve_confirmation() {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let kind = confirm::ConfirmationKind::Install;
+        let source = Some(canonical.display().to_string());
+        let mut pending = PendingConfirmation {
+            summary: confirm::ConfirmationSummary {
+                id,
+                kind,
+                name: name.clone(),
+                plugin: None,
+                source: source.clone(),
+                overwrite: self
+                    .config
+                    .plugin_dirs
+                    .first()
+                    .is_some_and(|dir| dir.join(&name).exists()),
+                preparing: false,
+                warnings: Vec::new(),
+                variables: std::collections::BTreeMap::new(),
+                files: Vec::new(),
+                danger: false,
+            },
+            started: Instant::now(),
+            ready: None,
+            exit_after: None,
+            named: false,
+        };
+        let dirs = self.config.plugin_dirs.clone();
+        let taken = |candidate: &str| dirs.first().is_some_and(|dir| dir.join(candidate).exists());
+        let single =
+            canonical.is_file() && !crate::package::is_zip_source(&canonical.to_string_lossy());
+        describe_staged(&mut pending, staged.files, None, true, single, &taken);
+        self.pending_confirmation = Some(pending);
+        self.show_confirmation(&name, target)
     }
 
     /// Ask before running a plugin with variables an external URL supplied.
@@ -2705,10 +2878,13 @@ impl App {
                 preparing: false,
                 warnings: confirm::warnings(&name, None, false, kind),
                 variables: env.clone(),
+                files: Vec::new(),
+                danger: false,
             },
             started: Instant::now(),
             ready: Some(Ready::Variables { plugin_id, env }),
             exit_after: None,
+            named: true,
         });
         self.show_confirmation(&name, target)
     }
@@ -2831,10 +3007,19 @@ impl App {
         // What the page shows in its status line is the sentence logged here;
         // a source URL is in the log only, because it can be very long.
         let outcome: Result<String, String> = match ready {
-            Ready::Install { bytes } => {
+            Ready::Install { files, single } => {
                 let name = name.unwrap_or_else(|| summary.name.clone());
-                if !plugin_file_name_ok(&name) {
+                let one_script = single;
+                if one_script && !plugin_file_name_ok(&name)
+                    || !one_script && !crate::package::valid_package_name(&name)
+                {
                     Err(format!("invalid plugin name {name:?}"))
+                } else if one_script
+                    && !plugin::staged_is_plugin(&name, files.first().map_or(&[][..], |f| &f.bytes))
+                {
+                    Err(format!(
+                        "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
+                    ))
                 } else {
                     plugin::ensure_plugin_dirs(&self.config);
                     match self.config.plugin_dirs.first().cloned() {
@@ -2844,17 +3029,24 @@ impl App {
                             if exists_now && !summary.overwrite {
                                 Err(format!("a plugin appeared at {name:?}; ask again"))
                             } else {
-                                match write_plugin(&dir, &name, &bytes, exists_now) {
+                                let written = if one_script {
+                                    write_plugin(&dir, &name, &files[0].bytes, exists_now)
+                                } else {
+                                    crate::package::write_package(&dir, &name, &files, exists_now)
+                                };
+                                match written {
                                     Ok(target) => {
-                                        let message = match summary.source {
-                                            Some(_) => format!(
-                                                "Successfully added plugin {name} from a url"
-                                            ),
-                                            None => {
-                                                format!(
+                                        let message = if one_script {
+                                            match summary.source {
+                                                Some(_) => format!(
+                                                    "Successfully added plugin {name} from a url"
+                                                ),
+                                                None => format!(
                                                     "Successfully added plugin {name} from a link"
-                                                )
+                                                ),
                                             }
+                                        } else {
+                                            format!("Successfully added package {name}")
                                         };
                                         match &summary.source {
                                             Some(src) => log::info!("{message}: {src}"),
@@ -3054,19 +3246,7 @@ impl App {
                 let message = self.reload_plugins();
                 ControlResponse::Notice { message }
             }
-            ControlRequest::AddPlugin { path } => {
-                match plugin::add_plugin(&path, &self.config.plugin_dirs, self.config.auto_chmod) {
-                    Ok(target) => {
-                        let message = format!("added plugin {}", target.display());
-                        log::info!("{message}");
-                        self.reload_plugins();
-                        ControlResponse::Notice { message }
-                    }
-                    Err(e) => ControlResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                }
-            }
+            ControlRequest::AddPlugin { path } => self.begin_local_install(&path, target),
             ControlRequest::EditPlugin {
                 path,
                 name,
@@ -3330,6 +3510,7 @@ impl App {
                     crate::webview::system_font_px(),
                     damage,
                     self.config.menu_shadow_enabled(),
+                    self.config.hide_empty_icon_column,
                 );
                 ControlResponse::MenuHtml { html }
             }
@@ -3376,10 +3557,28 @@ impl App {
                             Box::new(confirm::Confirmation {
                                 summary: pending.summary.clone(),
                                 body: match ready {
-                                    Ready::Install { bytes } | Ready::Ephemeral { bytes, .. } => {
-                                        body_text(bytes)
-                                    }
+                                    // The primary text file keeps the browser
+                                    // fallback readable without the page.
+                                    Ready::Install { files, .. } => files
+                                        .iter()
+                                        .find(|file| {
+                                            crate::package::kind_of(&file.path, &file.bytes)
+                                                == confirm::FileKind::Text
+                                        })
+                                        .map(|file| body_text(&file.bytes))
+                                        .unwrap_or_default(),
+                                    Ready::Ephemeral { bytes, .. } => body_text(bytes),
                                     Ready::Variables { .. } => String::new(),
+                                },
+                                files: match ready {
+                                    Ready::Install { files, .. } => previews(files),
+                                    Ready::Ephemeral { bytes, .. } => {
+                                        previews(&[crate::package::StagedFile {
+                                            path: std::path::PathBuf::from(&pending.summary.name),
+                                            bytes: bytes.clone(),
+                                        }])
+                                    }
+                                    Ready::Variables { .. } => Vec::new(),
                                 },
                             })
                         }),
@@ -3392,8 +3591,16 @@ impl App {
                 name,
                 always_allow,
             } => self.resolve_confirmation(id, accept, name, always_allow),
-            ControlRequest::PluginName { name, ephemeral } => ControlResponse::PluginName {
-                valid: plugin_file_name_ok(&name),
+            ControlRequest::PluginName {
+                name,
+                ephemeral,
+                package,
+            } => ControlResponse::PluginName {
+                valid: if package {
+                    crate::package::valid_package_name(&name)
+                } else {
+                    plugin_file_name_ok(&name)
+                },
                 taken: if ephemeral {
                     self.ephemeral.taken(&name)
                 } else {
@@ -3445,7 +3652,12 @@ impl App {
                     };
                 };
                 ControlResponse::Rows {
-                    rows: menu::html::body(&model.nodes, self.theme, self.scale),
+                    rows: menu::html::body(
+                        &model.nodes,
+                        self.theme,
+                        self.scale,
+                        self.config.hide_empty_icon_column,
+                    ),
                     dark: self.theme.is_dark(),
                 }
             }
@@ -3643,10 +3855,12 @@ impl App {
         };
         // The preview is what the tray shows: one glyph on a compact item, the
         // line with its text where the item carries a title.
+        let asset_dir = Some(state.plugin.working_dir());
         let image = if crate::tray::compact_items(&self.config) {
-            crate::tray::render::compact_image(line, self.theme, self.scale)
+            crate::tray::render::compact_image(line, self.theme, self.scale, asset_dir)
         } else {
-            crate::tray::render::render_line(line, self.theme, self.scale).map(|r| r.image)
+            crate::tray::render::render_line(line, self.theme, self.scale, asset_dir)
+                .map(|r| r.image)
         };
         let image = image.ok_or_else(|| "empty tray line".to_string())?;
         let width = image.width();
@@ -3902,12 +4116,201 @@ fn open_path(path: &std::path::Path) -> ControlResponse {
     }
 }
 
-/// The bytes a plugin source names, fetched or already in hand.
-fn fetch_source(source: &crate::url::PluginSource) -> Result<Vec<u8>, String> {
-    match source {
-        crate::url::PluginSource::Url(src) => crate::url::download(src),
-        crate::url::PluginSource::Content(text) => Ok(text.as_bytes().to_vec()),
+/// Whether a request writes one script or a package: an inline body or a bare
+/// script URL is one file, while an archive or a list of files is a package —
+/// even when the archive happens to hold a single `plugin.sh`.
+fn installs_one_script(sources: &crate::url::PluginSources) -> bool {
+    match sources {
+        crate::url::PluginSources::Single(crate::url::PluginSource::Content(_)) => true,
+        crate::url::PluginSources::Single(crate::url::PluginSource::Url(src)) => {
+            !crate::package::is_zip_source(src)
+        }
+        crate::url::PluginSources::Files(_) => false,
     }
+}
+
+/// What an `addplugin` request installs: the package's own root name when it
+/// had one, and the files themselves.
+fn fetch_package(
+    name: &str,
+    sources: &crate::url::PluginSources,
+) -> Result<(Option<String>, Vec<crate::package::StagedFile>), String> {
+    use crate::package::{StagedFile, MAX_FILE_BYTES, MAX_TOTAL_BYTES};
+    use crate::url::{PluginSource, PluginSources};
+    if let Some(text) = sources.content() {
+        return Ok((
+            None,
+            vec![StagedFile {
+                path: std::path::PathBuf::from(name),
+                bytes: text.as_bytes().to_vec(),
+            }],
+        ));
+    }
+    match sources {
+        PluginSources::Single(PluginSource::Url(src)) => {
+            if crate::package::is_zip_source(src) {
+                let bytes = crate::url::download_with_limit(src, MAX_TOTAL_BYTES)?;
+                let package = crate::package::stage_zip(&bytes)?;
+                Ok((package.root, package.files))
+            } else {
+                let bytes = crate::url::download(src)?;
+                Ok((
+                    None,
+                    vec![StagedFile {
+                        path: std::path::PathBuf::from(crate::url::name_from_url(src)),
+                        bytes,
+                    }],
+                ))
+            }
+        }
+        PluginSources::Files(urls) => {
+            let mut files = Vec::with_capacity(urls.len());
+            for src in urls {
+                let bytes = crate::url::download_with_limit(src, MAX_FILE_BYTES)?;
+                files.push(StagedFile {
+                    path: std::path::PathBuf::from(crate::url::name_from_url(src)),
+                    bytes,
+                });
+            }
+            Ok((None, files))
+        }
+        PluginSources::Single(PluginSource::Content(_)) => {
+            Err("addplugin carried content the fetch path does not read".to_string())
+        }
+    }
+}
+
+/// Fill a prompt from what was staged: every file it will write, the sentence a
+/// package carrying something unreadable must show, and — when the request
+/// named no target — the package's own root as the name.
+fn describe_staged(
+    pending: &mut PendingConfirmation,
+    files: Vec<crate::package::StagedFile>,
+    root: Option<String>,
+    named: bool,
+    single: bool,
+    taken: &dyn Fn(&str) -> bool,
+) {
+    let before = pending.summary.name.clone();
+    if !named {
+        if let Some(root) = root {
+            let root = root.strip_suffix(".swiftbar").unwrap_or(&root).to_string();
+            if crate::package::valid_package_name(&root) {
+                pending.summary.name = root;
+            }
+        }
+    }
+    // A name the prompt already carries was checked when it was chosen; only a
+    // name the package brought itself has to be checked here.
+    if pending.summary.name != before {
+        pending.summary.overwrite = taken(&pending.summary.name);
+    }
+    pending.summary.files = files
+        .iter()
+        .map(|file| confirm::PendingFile {
+            path: file.path.to_string_lossy().replace('\\', "/"),
+            bytes: file.bytes.len() as u64,
+            kind: crate::package::kind_of(&file.path, &file.bytes),
+        })
+        .collect();
+    pending.summary.warnings = confirm::warnings(
+        &pending.summary.name,
+        pending.summary.source.as_deref(),
+        pending.summary.overwrite,
+        pending.summary.kind,
+    );
+    pending.summary.danger = false;
+    if let Some(warning) = confirm::binary_warning(&pending.summary.files) {
+        pending.summary.danger = true;
+        pending.summary.warnings.push(warning);
+    }
+    pending.summary.preparing = false;
+    pending.ready = Some(match pending.summary.kind {
+        confirm::ConfirmationKind::Ephemeral => {
+            let bytes = files
+                .into_iter()
+                .next()
+                .map(|file| file.bytes)
+                .unwrap_or_default();
+            Ready::Ephemeral {
+                bytes,
+                exit_after: pending.exit_after,
+            }
+        }
+        _ => Ready::Install { files, single },
+    });
+}
+
+/// Most files a prompt shows the contents of; the rest it lists only.
+const MAX_PREVIEWS: usize = 24;
+/// Most bytes of a text file a prompt shows.
+const PREVIEW_TEXT_BYTES: usize = 16 * 1024;
+/// Largest edge of an image preview, so the page draws it quickly.
+const PREVIEW_IMAGE_PX: u32 = 256;
+
+/// The files a prompt shows: text to read, pictures to look at, or a name.
+fn previews(files: &[crate::package::StagedFile]) -> Vec<confirm::FilePreview> {
+    files
+        .iter()
+        .take(MAX_PREVIEWS)
+        .map(|file| {
+            let kind = crate::package::kind_of(&file.path, &file.bytes);
+            let path = file.path.to_string_lossy().replace('\\', "/");
+            match kind {
+                confirm::FileKind::Text => confirm::FilePreview {
+                    path,
+                    kind,
+                    text: Some(
+                        String::from_utf8_lossy(
+                            &file.bytes[..file.bytes.len().min(PREVIEW_TEXT_BYTES)],
+                        )
+                        .into_owned(),
+                    ),
+                    truncated: file.bytes.len() > PREVIEW_TEXT_BYTES,
+                    image: None,
+                },
+                confirm::FileKind::Image => confirm::FilePreview {
+                    path,
+                    kind,
+                    text: None,
+                    truncated: false,
+                    image: image_preview(&file.path, &file.bytes),
+                },
+                confirm::FileKind::Binary => confirm::FilePreview {
+                    path,
+                    kind,
+                    text: None,
+                    truncated: false,
+                    image: None,
+                },
+            }
+        })
+        .collect()
+}
+
+/// A picture as a data URI the page can draw: the SVG source itself, or a
+/// raster scaled to a preview. `None` when the bytes are not a picture this
+/// build can read, so the prompt lists the file without one.
+fn image_preview(path: &std::path::Path, bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension == "svg" {
+        return Some(format!("data:image/svg+xml;base64,{}", encode(bytes)));
+    }
+    let wrapped = format!("data:application/octet-stream;base64,{}", encode(bytes));
+    let image =
+        crate::icons::decode_image(&wrapped, crate::theme::Theme::Light, [0, 0, 0], false, None)
+            .ok()?;
+    let scaled = image::DynamicImage::ImageRgba8(image).resize(
+        PREVIEW_IMAGE_PX,
+        PREVIEW_IMAGE_PX,
+        image::imageops::FilterType::Triangle,
+    );
+    crate::menu::html::png_data_uri(&scaled.to_rgba8())
 }
 
 /// A prompt shows the code as text. A binary body is still installable, so it
@@ -3950,10 +4353,7 @@ fn write_plugin(
     }
     // Claiming a name is a check followed by a rename, so only one installer
     // may be between them at a time.
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _installing = INSTALL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _installing = crate::package::install_lock();
     let target = dir.join(name);
     if target.exists() {
         if !replace {
@@ -3983,33 +4383,57 @@ fn write_plugin(
     Ok(target)
 }
 
-/// Write a plugin script into the first plugin directory.
+/// Install what an `addplugin` row or CLI command names, without a prompt.
 ///
-/// Both `addplugin` forms end here, so a script that arrived over the network
-/// is placed exactly like one that came inline. A menu row's own `addplugin`
-/// refuses a name that is already taken.
+/// A menu row and the command line name code the reader chose deliberately, so
+/// the files are written under the same rules the prompted path uses: one
+/// script, or a staged package.
 fn install_plugin(
     config: &Config,
     name: Option<&str>,
-    source: &crate::url::PluginSource,
+    sources: &crate::url::PluginSources,
 ) -> Result<PathBuf, String> {
-    let bytes = fetch_source(source)?;
-    let name = match name {
-        Some(name) => name.to_string(),
-        None => match source {
-            crate::url::PluginSource::Url(src) => crate::url::name_from_url(src),
-            // Only the parser can produce content without a name, and it
-            // refuses; this keeps a direct caller from writing a nameless file.
-            crate::url::PluginSource::Content(_) => "plugin.1m.sh".to_string(),
-        },
-    };
     let dir = config
         .plugin_dirs
         .first()
         .cloned()
         .ok_or_else(|| "addplugin needs a plugin directory".to_string())?;
     plugin::ensure_plugin_dirs(config);
-    write_plugin(&dir, &name, &bytes, false)
+    // Content is written under the name it carries; a package's own root wins
+    // over the name a URL implies.
+    let derived = name
+        .map(str::to_string)
+        .or_else(|| {
+            sources.urls().first().map(|src| {
+                if crate::package::is_zip_source(src) {
+                    crate::package::package_name_for(src)
+                } else {
+                    crate::url::name_from_url(src)
+                }
+            })
+        })
+        .unwrap_or_else(|| "plugin.1m.sh".to_string());
+    let (root, files) = fetch_package(&derived, sources)?;
+    let name = name.map(str::to_string).or_else(|| {
+        root.as_deref()
+            .map(|root| root.strip_suffix(".swiftbar").unwrap_or(root).to_string())
+            .filter(|root| crate::package::valid_package_name(root))
+    });
+    let name = name.unwrap_or(derived);
+    if installs_one_script(sources) {
+        let bytes = files
+            .first()
+            .map(|file| file.bytes.as_slice())
+            .unwrap_or(&[]);
+        if !plugin::staged_is_plugin(&name, bytes) {
+            return Err(format!(
+                "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
+            ));
+        }
+        write_plugin(&dir, &name, bytes, false)
+    } else {
+        crate::package::write_package(&dir, &name, &files, false)
+    }
 }
 
 pub fn run(
@@ -4281,19 +4705,17 @@ pub fn run(
                     return;
                 }
                 match outcome {
-                    Ok(bytes) => {
+                    Ok((root, files)) => {
+                        let dirs = app.config.plugin_dirs.clone();
+                        let taken = |candidate: &str| {
+                            dirs.first().is_some_and(|dir| dir.join(candidate).exists())
+                        };
                         if let Some(pending) = app.pending_confirmation.as_mut() {
-                            let ephemeral =
-                                pending.summary.kind == confirm::ConfirmationKind::Ephemeral;
-                            pending.ready = Some(if ephemeral {
-                                Ready::Ephemeral {
-                                    bytes,
-                                    exit_after: pending.exit_after,
-                                }
-                            } else {
-                                Ready::Install { bytes }
-                            });
-                            pending.summary.preparing = false;
+                            let named = pending.named;
+                            // Only an inline body or a bare script URL is one
+                            // file; a download that produced one file is still
+                            // a package.
+                            describe_staged(pending, files, root, named, false, &taken);
                         }
                     }
                     Err(message) => {
@@ -4541,13 +4963,34 @@ fn known_plugin_keys(config: &Config, disabled: &[plugin::DisabledPlugin]) -> Ha
 #[cfg(test)]
 mod tests {
     use super::{
-        click_policy, confirm_kind, known_plugin_keys, page_anchor, url_refusal, write_plugin,
-        Origin,
+        click_policy, confirm_kind, installs_one_script, known_plugin_keys, page_anchor,
+        url_refusal, write_plugin, Origin,
     };
     use crate::config::{Config, Override};
     use crate::confirm::ConfirmationKind;
     use crate::plugin;
     use std::collections::BTreeMap;
+
+    /// What a request installs decides the name rule and the write: an inline
+    /// body or a bare script URL is one file, while an archive is a package even
+    /// when it holds a single `plugin.sh` — installing that as a file would put
+    /// it under the archive's name with no interval.
+    #[test]
+    fn an_archive_is_always_a_package() {
+        use crate::url::{PluginSource, PluginSources};
+        assert!(installs_one_script(&PluginSources::Single(
+            PluginSource::Content("echo hi".into())
+        )));
+        assert!(installs_one_script(&PluginSources::Single(
+            PluginSource::Url("https://example.com/weather.5m.sh".into())
+        )));
+        assert!(!installs_one_script(&PluginSources::Single(
+            PluginSource::Url("https://example.com/fx.zip".into())
+        )));
+        assert!(!installs_one_script(&PluginSources::Files(vec![
+            "https://example.com/a.sh".into()
+        ])));
+    }
 
     /// A mapping names a plugin that exists, so a save keeps it while the
     /// plugin is here — including one a configuration override hides, which a
@@ -4641,7 +5084,9 @@ mod tests {
         let env = std::collections::BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
         let install = Command::AddPlugin {
             name: None,
-            source: PluginSource::Url("https://example.com/x.1m.sh".into()),
+            sources: crate::url::PluginSources::Single(PluginSource::Url(
+                "https://example.com/x.1m.sh".into(),
+            )),
         };
         let ephemeral = Command::SetEphemeralPlugin {
             name: "e".into(),

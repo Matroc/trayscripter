@@ -30,6 +30,10 @@ url = "=2.5.8"
 anstyle-parse = "=1.0.0"
 emojis = "=0.9.1"
 globset = "=0.4.21"
+# Reading a packaged plugin: `addplugin?src=…zip` installs a directory, so the
+# ZIP reader needs deflate and nothing else (no encryption, no compression
+# codecs the archive format does not require).
+zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2"] }
 dirs = "=7.0.0"
 dark-light = "=3.0.0"
 log = { version = "=0.4.35", features = ["std"] }

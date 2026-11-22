@@ -54,3 +54,21 @@ fn a_desktop_entry_claims_the_scheme() {
     let replaced = std::fs::read_to_string(&desktop).expect("the desktop entry");
     assert_eq!(text, replaced);
 }
+
+/// A URL a browser hands over keeps the names it was written with, however many
+/// files it installs. Covered here because the handler is registered for this
+/// scheme and a parser that rejects its own scheme's URLs would be a defect
+/// nothing else catches.
+#[test]
+fn a_package_url_parses() {
+    let parsed = trayscripter::url::parse(
+        "trayscripter://addplugin?src1=https://example.com/plugin.sh&src2=https://example.com/a.png",
+    )
+    .expect("a package URL");
+    match parsed {
+        trayscripter::url::Command::AddPlugin { sources, .. } => {
+            assert_eq!(sources.urls().len(), 2);
+        }
+        other => panic!("expected an install, got {other:?}"),
+    }
+}

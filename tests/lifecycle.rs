@@ -17,84 +17,6 @@ fn names(disabled: &[DisabledPlugin]) -> Vec<String> {
 }
 
 #[test]
-fn add_copies_into_the_managed_directory() {
-    let managed = common::temp_dir("lifecycle-managed");
-    let elsewhere = common::temp_dir("lifecycle-source");
-    let source = elsewhere.join("new.5m.sh");
-    common::write(&source, "#!/bin/sh\necho hi\n");
-
-    let config = config(&[&managed]);
-    let target = plugin::add_plugin(&source, &config.plugin_dirs, true).unwrap();
-    assert_eq!(target, managed.join("new.5m.sh"));
-    assert!(target.is_file());
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "#!/bin/sh\necho hi\n"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o111;
-        assert_ne!(mode, 0, "the copy must be executable");
-    }
-    let discovered = plugin::discover(&config);
-    assert_eq!(discovered.len(), 1);
-    assert_eq!(discovered[0].name, "new");
-}
-
-#[test]
-fn add_never_overwrites_an_existing_name() {
-    let managed = common::temp_dir("lifecycle-collision");
-    common::write(&managed.join("dup.1m.sh"), "#!/bin/sh\necho one\n");
-    let elsewhere = common::temp_dir("lifecycle-collision-source");
-    let source = elsewhere.join("dup.1m.sh");
-    common::write(&source, "#!/bin/sh\necho two\n");
-
-    let config = config(&[&managed]);
-    let error = plugin::add_plugin(&source, &config.plugin_dirs, true).unwrap_err();
-    assert!(
-        error.to_string().contains("plugin already exists"),
-        "{error}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(managed.join("dup.1m.sh")).unwrap(),
-        "#!/bin/sh\necho one\n"
-    );
-}
-
-#[test]
-fn add_returns_the_source_when_it_is_already_managed() {
-    let managed = common::temp_dir("lifecycle-already-managed");
-    let source = managed.join("inside.1m.sh");
-    common::write(&source, "#!/bin/sh\necho hi\n");
-
-    let config = config(&[&managed]);
-    let target = plugin::add_plugin(&source, &config.plugin_dirs, true).unwrap();
-    assert_eq!(target, source.canonicalize().unwrap());
-    assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 1);
-}
-
-#[test]
-fn add_rejects_directories_and_ignored_names() {
-    let managed = common::temp_dir("lifecycle-reject");
-    let elsewhere = common::temp_dir("lifecycle-reject-source");
-    let config = config(&[&managed]);
-
-    let directory = elsewhere.join("bundle.swiftbar");
-    std::fs::create_dir_all(&directory).unwrap();
-    assert!(plugin::add_plugin(&directory, &config.plugin_dirs, true).is_err());
-
-    for name in ["a.vars.json", "b.off", "c.disabled"] {
-        let source = elsewhere.join(name);
-        common::write(&source, "#!/bin/sh\n");
-        assert!(
-            plugin::add_plugin(&source, &config.plugin_dirs, true).is_err(),
-            "{name} must be rejected"
-        );
-    }
-}
-
-#[test]
 fn disable_and_enable_rename_exactly_one_suffix() {
     let managed = common::temp_dir("lifecycle-disable");
     let file = managed.join("a.1m.sh");
@@ -183,27 +105,23 @@ fn remove_refuses_paths_outside_the_plugin_directories() {
 }
 
 #[test]
-fn discover_disabled_walks_nested_directories_without_descending() {
+fn discover_disabled_reads_the_plugin_directory_only() {
     let managed = common::temp_dir("lifecycle-disabled-walk");
     common::write(&managed.join("top.1m.sh.disabled"), "#!/bin/sh\n");
+    common::write(&managed.join("skip.2m.sh.disabled"), "#!/bin/sh\n");
+    common::write(
+        &managed.join("bundle.swiftbar.disabled/plugin.sh"),
+        "#!/bin/sh\n",
+    );
+    // The same one level `discover` reads: a renamed plugin in a subdirectory
+    // is an asset like everything else there, so it is not listed as disabled.
     common::write(&managed.join("nested/deep.5m.sh.disabled"), "#!/bin/sh\n");
-    common::write(
-        &managed.join("nested/bundle.swiftbar.disabled/plugin.sh"),
-        "#!/bin/sh\n",
-    );
-    common::write(
-        &managed.join("nested/ignored.disabled/plugin.sh"),
-        "#!/bin/sh\n",
-    );
-    common::write(
-        &managed.join(".swiftbarignore"),
-        "nested/ignored.disabled\n",
-    );
+    common::write(&managed.join(".swiftbarignore"), "skip.2m.sh.disabled\n");
     common::write(&managed.join("live.1m.sh"), "#!/bin/sh\n");
 
     let config = config(&[&managed]);
     let disabled = plugin::discover_disabled(&config);
-    assert_eq!(names(&disabled), ["bundle", "deep", "top"]);
+    assert_eq!(names(&disabled), ["bundle", "top"]);
     assert!(plugin::discover(&config).iter().all(|p| p.name == "live"));
 }
 
@@ -264,35 +182,6 @@ fn a_missing_root_is_empty_rather_than_an_error() {
     assert!(plugin::discover(&config).is_empty());
     assert!(plugin::discover_disabled(&config).is_empty());
     assert!(!missing.exists(), "discovery must not create directories");
-}
-
-/// Regression: a plugin is often a symlink into a dotfiles repository, where
-/// the target's name carries no interval. Adding it must keep the picked name,
-/// otherwise the copy silently loses its refresh timer.
-#[cfg(unix)]
-#[test]
-fn add_keeps_the_picked_name_of_a_symlink() {
-    let managed = common::temp_dir("lifecycle-symlink-managed");
-    let elsewhere = common::temp_dir("lifecycle-symlink-source");
-    let real = elsewhere.join("swiftbar-updates");
-    common::write(&real, "#!/bin/sh\necho hi\n");
-    let picked = elsewhere.join("dotfiles.30s.sh");
-    std::os::unix::fs::symlink(&real, &picked).unwrap();
-
-    let config = config(&[&managed]);
-    let target = plugin::add_plugin(&picked, &config.plugin_dirs, true).unwrap();
-    assert_eq!(target, managed.join("dotfiles.30s.sh"));
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "#!/bin/sh\necho hi\n"
-    );
-    let discovered = plugin::discover(&config);
-    assert_eq!(discovered.len(), 1);
-    assert_eq!(
-        discovered[0].interval,
-        Some(std::time::Duration::from_secs(30)),
-        "the interval must survive the copy"
-    );
 }
 
 /// Regression: discovery followed directory symlinks without a cycle guard, so

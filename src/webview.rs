@@ -400,7 +400,12 @@ mod window {
             // treats a focus loss right after showing it as its own.
             builder.with_focused(true)
         } else {
-            builder.with_resizable(true)
+            // A window of its own carries the app's icon: the taskbar on
+            // Windows and the window list on Linux show it, and macOS ignores
+            // it. The menu popup stays iconless because it is a popup.
+            builder
+                .with_resizable(true)
+                .with_window_icon(crate::appicon::window_icon(crate::theme::current()))
         };
         let window = builder.build(target).map_err(|e| format!("window: {e}"))?;
         #[cfg(target_os = "linux")]
@@ -1029,7 +1034,8 @@ mod window {
             let builder = WindowBuilder::new()
                 .with_title("trayscripter webview")
                 .with_inner_size(LogicalSize::new(size.0, size.1))
-                .with_visible(false);
+                .with_visible(false)
+                .with_window_icon(crate::appicon::window_icon(crate::theme::current()));
             builder.build(target).map_err(|e| format!("window: {e}"))
         }
 
@@ -2253,6 +2259,10 @@ fn run_settings_window_with(url: &str) -> anyhow::Result<()> {
     // resolution when it initialises, so this has to happen before the webview
     // exists, not after.
     fix_screen_resolution();
+    // The settings process is a window of its own, so it carries the app icon.
+    if let Some(icon) = crate::appicon::gtk_icon(crate::theme::current()) {
+        gtk::Window::set_default_icon(&icon);
+    }
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("trayscripter");
     window.set_default_size(1000, 700);

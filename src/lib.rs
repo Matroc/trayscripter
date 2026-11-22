@@ -1,6 +1,7 @@
 //! trayscripter: a SwiftBar/xbar/BitBar-compatible system tray application.
 
 pub mod app;
+pub mod appicon;
 pub mod autostart;
 pub mod cli;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod menu;
 pub mod metadata;
 pub mod model;
 pub mod notify;
+pub mod package;
 pub mod parse;
 pub mod platform;
 pub mod plugin;

@@ -278,6 +278,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             false,
             // Inspection shows the page as the platform would: `auto` decides.
             config.menu_shadow_enabled(),
+            config.hide_empty_icon_column,
         );
         match &args.out {
             Some(out) => std::fs::write(out, html)
@@ -316,8 +317,13 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             .first()
             .ok_or_else(|| anyhow::anyhow!("{}: no header line", plugin.name))?;
         let scale = crate::tray::render::scale_for(None, config.tray_scale);
-        let rendered = crate::tray::render::render_line(line, theme::current(), scale)
-            .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
+        let rendered = crate::tray::render::render_line(
+            line,
+            theme::current(),
+            scale,
+            Some(plugin.working_dir()),
+        )
+        .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
         rendered.image.save(out)?;
         return Ok(());
     }

@@ -50,14 +50,16 @@ fn every_verb_parses() {
         url::parse("trayscripter://addplugin?src=https://example.com/p.sh"),
         Ok(Command::AddPlugin {
             name: None,
-            source: PluginSource::Url("https://example.com/p.sh".to_string()),
+            sources: url::PluginSources::Single(PluginSource::Url(
+                "https://example.com/p.sh".to_string()
+            )),
         })
     );
     assert_eq!(
         url::parse("trayscripter://addplugin?name=inline.1m.sh&content=echo%20hi"),
         Ok(Command::AddPlugin {
             name: Some("inline.1m.sh".to_string()),
-            source: PluginSource::Content("echo hi".to_string()),
+            sources: url::PluginSources::Single(PluginSource::Content("echo hi".to_string())),
         })
     );
     assert_eq!(
@@ -153,7 +155,7 @@ fn enable_and_toggle_need_a_name() {
 fn addplugin_takes_exactly_one_source() {
     assert_eq!(
         url::parse("trayscripter://addplugin?src=http://x/a.sh&content=echo").unwrap_err(),
-        "addplugin takes ?src= or ?content=, not both"
+        "addplugin takes ?src= or ?name=&content=, not both"
     );
     assert_eq!(
         url::parse("trayscripter://addplugin?src=ftp://x/a.sh").unwrap_err(),
@@ -446,4 +448,88 @@ fn the_manual_page_links_parse() {
         links += 1;
     }
     assert_eq!(links, 4, "the page lost a link");
+}
+
+/// `src1`, `src2`, … are the files of one package, ordered by their number and
+/// not by the order the query string happens to carry them.
+#[test]
+fn several_sources_are_one_package() {
+    use trayscripter::url::PluginSources;
+    let parsed = url::parse(
+        "trayscripter://addplugin?name=weather.5m\
+         &src2=https://example.com/a.png\
+         &src1=https://example.com/plugin.sh",
+    )
+    .unwrap();
+    match parsed {
+        Command::AddPlugin { name, sources } => {
+            assert_eq!(name.as_deref(), Some("weather.5m"));
+            assert_eq!(
+                sources,
+                PluginSources::Files(vec![
+                    "https://example.com/plugin.sh".to_string(),
+                    "https://example.com/a.png".to_string(),
+                ])
+            );
+        }
+        other => panic!("expected an install, got {other:?}"),
+    }
+}
+
+/// A `.zip` source installs a package, which is one source like any other.
+#[test]
+fn a_zip_is_a_single_source() {
+    use trayscripter::url::PluginSources;
+    match url::parse("trayscripter://addplugin?src=https://example.com/fx.zip").unwrap() {
+        Command::AddPlugin { sources, .. } => {
+            assert!(
+                matches!(sources, PluginSources::Single(PluginSource::Url(_))),
+                "{sources:?}"
+            );
+        }
+        other => panic!("expected an install, got {other:?}"),
+    }
+}
+
+/// An ephemeral plugin is one file, so a package has nowhere to go.
+#[test]
+fn an_ephemeral_plugin_refuses_a_package() {
+    assert_eq!(
+        url::parse("trayscripter://setephemeralplugin?name=e&src=https://example.com/fx.zip")
+            .unwrap_err(),
+        "an ephemeral plugin is one file"
+    );
+    assert!(
+        url::parse("trayscripter://setephemeralplugin?name=e&src=https://example.com/a.sh").is_ok()
+    );
+}
+
+#[test]
+fn mixed_and_oversized_source_lists_are_refused() {
+    let refused = |link: &str| url::parse(link).unwrap_err();
+    assert_eq!(
+        refused(
+            "trayscripter://addplugin?src=https://example.com/a.sh&src1=https://example.com/b.sh"
+        ),
+        "addplugin takes ?src= or ?src1…?srcN=, not all"
+    );
+    assert_eq!(
+        refused("trayscripter://addplugin?src1=https://example.com/x&src2=https://example.com/x"),
+        "two sources name the same file"
+    );
+    assert_eq!(
+        refused("trayscripter://addplugin?src1=ftp://example.com/x"),
+        "addplugin needs ?src=http(s)://…"
+    );
+    assert_eq!(
+        refused("trayscripter://addplugin?content=echo%20hi&src1=https://example.com/x"),
+        "addplugin takes ?content= or ?src1…?srcN=, not all"
+    );
+    let many: Vec<String> = (1..=33)
+        .map(|index| format!("src{index}=https://example.com/f{index}.sh"))
+        .collect();
+    assert_eq!(
+        refused(&format!("trayscripter://addplugin?{}", many.join("&"))),
+        "addplugin takes at most 32 sources"
+    );
 }

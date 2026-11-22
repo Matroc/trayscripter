@@ -4,7 +4,7 @@
 
 ## 1. Purpose and scope
 
-trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their output as native system-tray icons and dropdown menus on Linux, macOS and Windows. It reproduces the reference implementations' plugin discovery, output grammar, metadata, variables and action semantics. It does not add compatibility shims around plugin scripts: the script's shebang, interpreter and environment are the plugin author's responsibility. The M1 deliverable is a native tray application with a native menu; rich rendering arrived with M4 (section 3), and the features still listed in section 13 are planned but unscheduled.
+trayscripter runs SwiftBar, xbar and BitBar plugins unchanged and presents their output as native system-tray icons and dropdown menus on Linux, macOS and Windows. It reproduces the reference implementations' plugin discovery, output grammar, metadata, variables and action semantics. It does not add compatibility shims around plugin scripts: the script's shebang, interpreter and environment are the plugin author's responsibility. It is written for a developer changing this code: it says how the pieces work, not how to use the program; the documents that answer other questions are mapped in section 19. The M1 deliverable is a native tray application with a native menu; rich rendering arrived with M4 (section 3), and the features still listed in section 13 are planned but unscheduled.
 
 ## 2. Milestones
 
@@ -26,7 +26,7 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Feature | Status | Milestone | Verification |
 |---|---|---|---|
 | Output parsing: header/body split, `---`, `--` nesting, parameter tokeniser, quoting | implemented | M1 | `cargo test --test parse --test params` |
-| Discovery: plugin dirs, `.swiftbarignore`, hidden files, `.off`/`.disabled`, bundles, symlink cycles | implemented | M1 | `cargo test --test discovery` |
+| Discovery: one level per plugin dir, plugin-name rule (extension, shebang, or extensionless executable), `.swiftbarignore`, hidden files, `.off`/`.disabled`, packages, assets left alone | implemented | M1 | `cargo test --test discovery` |
 | Plugin lifecycle: add to the managed directory, disable/enable by `.disabled` suffix from menus and the window, permanent remove, disabled listing, legacy `state.json` migration | implemented | M2 | `cargo test --test lifecycle --test menu` |
 | Parser diagnostics: unterminated quotes, missing `=`, empty keys, invalid or negative `length`, indentation jumps, malformed `sfconfig`/`sfvalue` render hints, with 1-based line numbers. The window shows them under the stdout, whose offending lines are shaded; a menu whose plugin has any starts with `N problems with this plugin`, which opens the window on that plugin's `Output & logs` | implemented | M2/M5 | `cargo test --test parse --test dump --test menu`; manual guide §M1/§M2 |
 | Central log file on every platform, session ring buffer, plugin-scoped log records | implemented | M2 | `cargo test --test logging` |
@@ -42,7 +42,7 @@ Status vocabulary: `implemented`, `planned`, `deferred`, `not supported`.
 | Native menus: order, IDs, item mapping, checkmarks, icons, accelerators | implemented | M1 | `cargo test --test menu` |
 | Actions: `href`, `bash`/`shell`, `paramN`, `stdin=` for streamable plugins, `refresh`, `terminal=false`, `webview=true` external fallback | implemented | M1 | `cargo test --test menu --lib` |
 | Tray: one icon per plugin, macOS native title, Linux/Windows pixmap title, tooltips, error state | implemented | M1 | `cargo test --test tray_render`; manual desktop run |
-| App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, plugin Disable list and Manage window entry | implemented | M1 | `cargo test --test menu`; manual desktop run |
+| App-level tray: sentinel when no plugin icon is visible, optional always-on, global Refresh/Quit, a `Plugins` submenu with per-plugin status icons and a `Settings…` row, and a Settings entry that opens the Settings tab | implemented | M1 | `cargo test --test menu`; manual desktop run |
 | Phosphor symbol table, SF-name aliases, image/templateImage decoding | implemented | M1 | `cargo test --test icons` |
 | Packaging: Nix flake, home-manager module, GitHub release workflow, `scripts/bundle-macos.sh` (macOS bundle) | implemented | M1 | file inspection; user-run Nix checks; `sh -n scripts/bundle-macos.sh` |
 | Styled text spans: ANSI colours, markdown emphasis, symbol and emoji tokens, `length` truncation | implemented | M4 | `cargo test --test parse --test dump` |
@@ -157,19 +157,19 @@ An entry whose file name ends in `.disabled` is skipped before the file/director
 
 A root that cannot be resolved because it does not exist holds no plugins and is skipped at debug level; other resolution errors are warnings. Discovery never creates directories.
 
-A file is a plugin when it is not a directory, does not end in `.vars.json`, and does not end in `.off` or `.disabled`. On Unix, when `auto_chmod` is true and a regular file has no execute bit, its mode is set to `0o755`; failure is logged and the plugin still loads. Symlinks are followed for discovery but their targets are never chmodded. A directory ending in `.swiftbar` is a bundled plugin; its entry is the first non-hidden file named `plugin.*` in sorted order, and its working directory is the bundle. A bundle without an entry is logged as `bundle has no plugin.* entry` and skipped.
+Discovery reads one level of each plugin directory. A directory holds plugins and assets: a subdirectory with a `plugin.*` entry is a package, any other subdirectory is an asset store that discovery never enters, and a file is a plugin only when its name declares it — a `sh` extension, a `#!` first line, or, for a compiled or deliberately unnamed plugin, no extension and an executable bit (`plugin::is_plugin_file`). Everything else — a picture a row draws, a document, a lockfile, a helper script, a folder of assets — stays out of the tray; `auto_chmod` therefore only ever touches a file discovery has already accepted. Hidden names, `.vars.json` and `.off` are skipped, a `.disabled` name is listed by `discover_disabled` under the same rule, and `.swiftbarignore` patterns are matched against each root's entry names. On Unix, when `auto_chmod` is true and an accepted regular file has no execute bit, its mode is set to `0o755`; failure is logged and the plugin still loads. Symlinks are followed for discovery but their targets are never chmodded. A package's entry is the first non-hidden file named `plugin.*` in sorted order, and its working directory is the bundle. A bundle without an entry is logged as `bundle has no plugin.* entry` and skipped.
 
 `Plugin::id` is the canonical absolute path of the entry file, or of the bundle for a bundle. `Plugin::name` is the first dot-separated component of the file or bundle name. The identity hash used for autosave names and data directories is the low 32 bits of FNV-1a-64 of `id`, formatted as 8 lowercase hexadecimal characters.
 
-`add_plugin` keeps the picked file name even when the selection is a symlink, because the refresh interval lives in that name and canonicalising first would copy the target's name. A file dialog that resolves the symlink before handing the path over yields the target's name; that is accepted rather than guessed at. `disable_plugin` and `enable_plugin` only ever add or strip the `.disabled` suffix, and `remove_plugin` deletes; none of them rename a plugin to anything else.
+Installing keeps the picked file name even when the selection is a symlink, because the refresh interval lives in that name and canonicalising first would copy the target's name. A file dialog that resolves the symlink before handing the path over yields the target's name; that is accepted rather than guessed at. A package names itself: a directory, or an archive whose entries all sit under one directory, is installed under that directory's name with a trailing `.swiftbar` removed, and a request that names the target keeps the name it was given. `disable_plugin` and `enable_plugin` only ever add or strip the `.disabled` suffix, and `remove_plugin` deletes; none of them rename a plugin to anything else.
 
 ### Plugin lifecycle
 
 `plugin_dirs` keeps its order, and the first entry is the managed plugin directory. `Config::normalize` inserts the platform default when the list is empty, so a managed directory always exists; `--plugin-dir` replaces the list for the running process and its first entry is managed. A command-line override is never written back: the tray process keeps the file's value (command-line directories apply to one-shot CLI commands and to this run only), `App::file_plugin_dirs` is what the window edits and what `save_config` writes, and the override is re-applied to the running configuration afterwards.
 
-`add_plugin(path, dirs, auto_chmod)` canonicalises the selection and requires a regular file whose name does not end in `.vars.json`, `.off` or `.disabled`. A file already under a configured root is returned unchanged. Otherwise it is copied into the first configured directory (created owner-only) as `plugin already exists: <target>` when the name is taken, and made executable on Unix when `auto_chmod` is set. `remove_plugin` deletes a file or a bundle directory and refuses any path outside the configured roots. `disable_plugin` renames a file or bundle to `<name>.disabled` and `enable_plugin` strips exactly one `.disabled` suffix; both refuse paths outside the roots and existing targets. `discover_disabled` walks the same roots with the same hidden-file and `.swiftbarignore` rules, collecting `.disabled` entries without descending into them; the reported name is the file name without the suffix, up to the first dot.
+Installing reads the selection into a package: `package::stage_path` takes a directory (a `plugin.*` entry required), a `.zip` (`stage_zip`, one directory level stripped, paths checked against traversal and symlinks), or a single file, under caps of 256 files, 8 MiB per file and 32 MiB in total. `package::write_package` stages the tree under a dot name inside the target directory, renames it into place under a name `valid_package_name` accepts, and makes the package entry executable; `write_plugin` does the same for one script. Both take `package::install_lock()`, because claiming a name is a check followed by a rename. `remove_plugin` deletes a file or a package directory and refuses any path outside the configured roots. `disable_plugin` renames a file or bundle to `<name>.disabled` and `enable_plugin` strips exactly one `.disabled` suffix; both refuse paths outside the roots and existing targets. `discover_disabled` walks the same roots with the same hidden-file and `.swiftbarignore` rules, collecting `.disabled` entries without descending into them; the reported name is the file name without the suffix, up to the first dot.
 
-`state.json` is no longer maintained. On the first start, `migrate_legacy_disabled` reads `<data>/trayscripter/state.json`, renames each listed plugin that still exists to its `.disabled` name, logs failures, removes the file and writes a `state-migrated` marker beside it. The marker is what makes the migration one-shot: a file re-created later is ignored, so no process can drive renames after the first start.
+`state.json` is read only by the one-shot migration below. On the first start, `migrate_legacy_disabled` reads `<data>/trayscripter/state.json`, renames each listed plugin that still exists to its `.disabled` name, logs failures, removes the file and writes a `state-migrated` marker beside it. The marker is what makes the migration one-shot: a file re-created later is ignored, so no process can drive renames after the first start.
 
 Inputs are bounded: a plugin file is read up to 256 KiB for its metadata tags (the rest is never needed), `vars.json` and the legacy state file up to 1 MiB, `.swiftbarignore` up to 64 KiB, and the Windows shebang reader up to 4 KiB. `vars.json` must be a regular file, so a FIFO or device cannot block or exhaust a read. A plugin directory is not a place to keep large assets.
 
@@ -214,7 +214,7 @@ A body item with no action and no children is rendered disabled. Callers use `mo
 
 The script is `plugin.entry`, with item arguments appended for item actions.
 
-A run is composed from the environment pair: `environment_script` is the body that starts the script, `environment_command` is the argv template that body runs under, and `environment_path` is prepended to the child's `PATH`. Both templates are rendered by `src/exec.rs`, and the result is a launcher file under the cache directory (`trayscripter/run`), one per spawn because `{args}` varies per activation. Placeholders are rendered with POSIX shell quoting for a body, `cmd.exe` quoting for a Windows line, AppleScript string literals for an `osascript` body, and no quoting at all for an argv entry.
+A run is composed from the environment pair the plugin's environment names: its `script` is the body that starts the script, its `command` is the argv template that body runs under, and its `path` is prepended to the child's `PATH`. `Config::environment(name)` resolves the name (a `[plugin_environments]` mapping, else the `Default` entry) into an `EnvironmentSpec`, whose `script`/`action` pairs and `vars` table are then all a launch reads. Both templates are rendered by `src/exec.rs`, and the result is a launcher file under the cache directory (`trayscripter/run`), one per spawn because `{args}` varies per activation. Placeholders are rendered with POSIX shell quoting for a body, `cmd.exe` quoting for a Windows line, AppleScript string literals for an `osascript` body, and no quoting at all for an argv entry.
 
 - Interpreter: `run_in_bash=true` (the default) names the login shell — `$SHELL`'s basename on Unix, `bash` on Windows — with `-l` for the shells that read their profile that way; the tray's own `PATH` is minimal, and the profile is where the user's comes from. `run_in_bash=false` (or a shebang that names an interpreter) uses the script's own first line: `{shebang}` is the interpreter name, `{shebang_abs}` its resolved path, `{shebang_raw}` the line itself. A shebang naming anything but a plain word is refused and `sh` is used, because the name goes into a shell command unquoted.
 - Candidates: the `;`-separated entries of `environment_command` are tried in order, the first whose program resolves through `environment_path` and `PATH` winning; an unresolvable or unparsable one is logged at debug and skipped. All failing is an error naming `environment_command`/`environment_path`. An empty command runs the launcher itself.
@@ -227,8 +227,6 @@ Environment variables set for every run, overwriting inherited values:
 | Variable | Value |
 |---|---|
 | `SWIFTBAR` | `1` |
-| `SWIFTBAR_VERSION` | tray version |
-| `SWIFTBAR_BUILD` | tray build identifier |
 | `SWIFTBAR_PLUGINS_PATH` | plugin root |
 | `SWIFTBAR_PLUGIN_PATH` | entry path |
 | `SWIFTBAR_PLUGIN_CACHE_PATH` | per-plugin cache directory |
@@ -239,12 +237,16 @@ Environment variables set for every run, overwriting inherited values:
 | `OS_APPEARANCE` | `Light` or `Dark` |
 | `OS_VERSION_MAJOR`, `OS_VERSION_MINOR`, `OS_VERSION_PATCH` | OS version components |
 | `OS_LAST_SLEEP_TIME`, `OS_LAST_WAKE_TIME` | empty in M1 |
-| `XBARDarkMode` | `true` or `false` |
+| `XBARDarkMode`, `BitBarDarkMode` | `true` or `false` |
+| `BitBar`, `XBAR` | `1` |
+| `XBAR_PLUGINS_DIR` | plugin root |
 | `TRAYSCRIPTER`, `TRAYSCRIPTER_VERSION` | `1` and tray version |
+
+No variable claims a SwiftBar version: this program speaks the plugin surface and is not a SwiftBar release, and a plugin that branches on a version number would take a branch nothing here implements.
 
 Bundles additionally receive `PACKAGE_DIR`, `PACKAGE_LIB_DIR`, `PACKAGE_BIN_DIR`, `PACKAGE_ASSETS_DIR` and `PACKAGE_RESOURCES_DIR`, joined under the bundle whether or not the directories exist.
 
-Metadata variable defaults and vars-file values are applied without overwriting the computed variables above.
+Layers, lowest first: the table above, the environment's `vars` table (a name `env_name_ok` rejects is logged and skipped), the variables a `refreshplugin` URL passed for this run, then the plugin's declared variables and vars-file values, which fill only a name no earlier layer set.
 
 Data lives in the application data root: `dirs::data_dir()` on Unix/macOS and `dirs::data_local_dir()` on Windows, under `trayscripter/plugin-data/{fnv8}`. Cache lives in `dirs::cache_dir()/trayscripter/plugin-cache/{fnv8}`. Both directories are created before each run with owner-only permissions on Unix; on Windows they inherit the per-user profile ACL. On macOS these are under `~/Library/Application Support` and `~/Library/Caches`; on Windows both are under `%LOCALAPPDATA%`.
 
@@ -282,7 +284,7 @@ The event loop runs a 1-second tick thread for due plugins and uses `ControlFlow
 
 ## 11. Tray rendering
 
-There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes the same application items as the `trayscripter` submenu of a plugin menu. Its status icon is the gear glyph alone — no title text on macOS and no text in the Linux/Windows pixmap — with the tooltip `trayscripter`.
+There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. A plugin whose last run failed has no item at all: `Tray::update` hides it instead of drawing an error glyph, so a session where nothing runs successfully shows the app-level tray and nothing else, and the failure is reported where it can be acted on — the `Plugins` submenu and the configuration window. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes the same application items as the `trayscripter` submenu of a plugin menu. Its status icon is the app icon alone (`src/appicon.rs`) — no title text on macOS and no text in the Linux/Windows pixmap — with the tooltip `trayscripter`.
 
 The current header line is `header[header_index % header.len()]`. An empty header or empty output hides the tray icon.
 
@@ -290,7 +292,7 @@ On macOS the tray uses the native title: `set_title(Some(text_with_symbol_tokens
 
 On Linux and Windows the whole header line is rasterised into one RGBA icon; no title text is set. Leading and inline symbols, filled symbols, and `image=`/`templateImage=` are drawn into the pixmap. A line with no visible content hides the tray.
 
-The tooltip is `tooltip`, else the metadata title when non-empty, else the plugin name. In the error state the icon is a rasterised `warning` glyph and the tooltip is `{name}: error`.
+The tooltip is `tooltip`, else the metadata title when non-empty, else the plugin name. A failed run has no icon and no tooltip: the item is invisible until a run succeeds (`tray::update`).
 
 Pixmap parameters:
 
@@ -317,7 +319,9 @@ Menu order:
 
 The application items are shared by every menu. `menu::trayscripter_items` builds `Refresh all`, `Settings` when the control server is running, a `Plugins` submenu, a separator and `Quit trayscripter`; `menu::build_app_menu` puts them under a disabled `trayscripter` title row for the app-level tray, and `menu::model` nests them as the `trayscripter` submenu of every plugin menu.
 
-The `Plugins` submenu lists one submenu per enabled plugin — `Refresh` and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations. `Settings` opens the configuration page.
+`Settings` opens the configuration window on the `Settings` tab (`open_settings_window_at(target, None, Some("settings"))`), not on the plugin list.
+
+The `Plugins` submenu lists one submenu per enabled plugin — `Refresh`, `Settings…` when the control server is running, and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. A plugin's own submenu row carries its state: a red `x-circle` when the last run failed, an amber `warning-circle` when its output produced parser diagnostics, and no icon otherwise (`menu::status_icon`; a native Linux menu has no row icons, so there the state is the configuration window's to show). `Settings…` opens the window on that plugin's page. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations.
 
 The disabled list is discovered once at startup, on every reload and on the five-second cycle tick, and cached in `App`, so building menus and answering snapshots never walks the plugin directories.
 
@@ -390,7 +394,7 @@ The Linux item is owned directly (`tray/sni.rs`): it publishes the icon at three
 
 `menu::MenuModel` carries the styling alongside the widget fields in `EntryStyle`: the line's spans, `color`, `font`, `size`, `badge`, `tooltip`, `sfcolor`, one colour per inline symbol, the `key=` text, and that chord in the spelling the page matches key events against. The rich page answers a row's `key=` itself: the row carries `data-key` and the page's keydown handler activates the matching row, so an accelerator works in both renderers (the native menu hands the parsed one to its toolkit). `MenuModel::needs_rich` is true when any row or submenu is rich. Native widgets continue to use text, icon, enabled, checked and accelerator only, so a native menu is byte-for-byte what it was; the styling simply reaches no widget there.
 
-`menu::html` turns the model into a self-contained document: theme colours from `Theme`, one `.row` per entry with a check column, the icon as an inline PNG, the text as spans, then the badge and the shortcut; separators become `.sep`. `color`/`sfcolor` values of the form `light,dark` pick one by theme. An inline symbol is drawn as a CSS mask over its colour, so `sfcolorN` applies to symbol *N*. The popup is one monitor-sized surface: its window is sized to the monitor it covers (`monitor size / scale factor`), the page places the panels inside it, and a panel taller than the space scrolls (`max-height: calc(100vh - .62em)`). There is no per-row geometry in the app any more — the CSS owns it, in `em` around the desktop's own font size. A long label ellipsises instead of widening the window.
+`menu::html` turns the model into a self-contained document: theme colours from `Theme`, one `.row` per entry, the text as spans, then the badge and the shortcut; separators become `.sep`. A row's left edge is one leading column: a checked row draws the tick there, an unchecked row with a tray-sized picture draws the picture there, and a checked row with a picture keeps the picture after the column (`entry_picture_fits`, `submenu_picture_fits`). A picture the line sized with `width=`/`height=` keeps its own box after the column, because the column is one glyph wide and a chart inside it would paint over its own label; those numbers are the page's pixels, not the device's, so a plugin writes the size it wants on screen. A row that is only such a picture spans the whole width — no empty column, no empty label — and the panel grows to fit it. The column is always emitted by default; `hide_empty_icon_column` lets a panel whose rows have neither a tick nor a column-sized picture drop it (`panel_lead`), which is opt-in because the column is what lines the labels up. A folded group's children count with their parent, an ordinary submenu decides for itself. The icon is an inline PNG or an SVG data URI. `color`/`sfcolor` values of the form `light,dark` pick one by theme. An inline symbol is drawn as a CSS mask over its colour, so `sfcolorN` applies to symbol *N*. The popup is one monitor-sized surface: its window is sized to the monitor it covers (`monitor size / scale factor`), the page places the panels inside it, and a panel taller than the space scrolls (`max-height: calc(100vh - .62em)`). There is no per-row geometry in the app any more — the CSS owns it, in `em` around the desktop's own font size. A long label ellipsises instead of widening the window.
 
 A rich menu is **one monitor-sized surface**, not a window per menu level. The window covers the monitor that holds the anchor, is borderless, always on top and takes focus; the page paints only its panels, so the rest of the screen shows whatever the window puts behind them. How that is done is `menu_backdrop`:
 
@@ -443,33 +447,15 @@ With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click 
 
 None of these is scheduled. The set, priority and order are decided by the user.
 
-### Named environments and a per-plugin override
+### What the environment model does not do yet
 
-One environment exists today; a user asked for several, so one plugin can run in
-Docker, another over SSH and a third locally. The launch code is already shaped
-for it, and the shape it will take is:
-
-- `environment = "<name>"` names the default, and `[environments.<name>]` holds a
-  `command`, `script` and `path` per name. The flat keys stay the default
-  environment, or become `[environments.default]` in a one-time rewrite of the
-  file.
-- A plugin picks one with a metadata tag (`<swiftbar.environment>docker</…>`,
-  the prefix rule already in force), which is a field on `Plugin`.
-- Every launch already reads the pair through `Config::environment()` and
-  `Config::action_environment()`, so those two become a lookup by name and no
-  call site in `runner.rs`, `menu/action.rs` or `terminal.rs` changes. A
-  `bash=` action keeps the plugin's environment unless it overrides it, as it
-  does now.
-- The settings page's presets are already data (a label, the platforms, the
-  fields they fill) that nothing in the program reads: "save this as a named
-  environment" is a page change, not a mechanism.
-- `{path}` comes from the spec, so two environments can prepend different
-  directories, and a launcher is written per spawn already, so nothing is shared
-  between them.
-
-The open questions are naming (a name that no longer exists), whether an
-environment can inherit another, and whether an encrypted secret (an SSH key
-path, a token) belongs in the configuration file.
+- An environment cannot inherit another, so two recipes that differ in one field
+  are two full entries.
+- A secret (an SSH key path, a token) has no home but the configuration file,
+  which is readable by its owner and no one else; there is no encrypted store.
+- Deleting an environment rewrites the mappings that named it in the same edit,
+  and a mapping left behind by hand is dropped at the next normalisation with a
+  warning.
 
 ### Native-menu badge and ANSI colour
 
@@ -489,26 +475,44 @@ timeout_secs = 120
 auto_chmod = true
 log_level = "info"
 tray_scale = 1.0
+tray_compact = false
 menu_scale = 1.0
 settings_scale = 1.0
 always_show_app_tray = false
-environment_script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
-environment_command = "{launcher}"
-environment_path = ""
-action_uses_environment = true
-action_script = ""
-action_command = ""
+run_at_startup = false
+url_access = "all"
 presentation_command = "osascript {launcher}"
 presentation_script = "on run\n  set target to {run}\n  …\nend run\n"
 menu_renderer = "auto"
 menu_backdrop = "auto"
 menu_surface = "auto"
 menu_shadow = "auto"
+hide_empty_icon_column = false
 webview_devtools = false
+refresh_env_allowed = []
 overrides = []
+
+[[environments]]
+name = "Default"
+command = "{launcher}"
+script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+path = ""
+vars = [{ name = "DEMO", value = "1" }]
+action_uses_environment = true
+action_command = ""
+action_script = ""
 ```
 
-`environment_script`, `environment_command` and `environment_path` are the environment layer: where a script runs. `presentation_command` and `presentation_script` are the presentation layer: which window shows a `terminal=true` action, with `{run}` carrying the environment command line, so presentation always wraps environment. `action_uses_environment` gives `bash=` actions the plugin's environment; when it is false, `action_command` and `action_script` are used, and a blank field inherits the environment's.
+`[[environments]]` is the environment layer: where a script runs. The first
+entry is named `Default` and cannot be deleted; a later one is picked per plugin
+through `[plugin_environments]` (plugin name part → environment name). Its
+`vars` table is exported above the built-in variables and below a
+`refreshplugin` URL's export. `presentation_command` and `presentation_script`
+are the presentation layer: which window shows a `terminal=true` action, with
+`{run}` carrying the environment command line, so presentation always wraps
+environment. `action_uses_environment` gives `bash=` actions the plugin's
+environment; when it is false, `action_command` and `action_script` are used,
+and a blank field inherits the environment's.
 
 The placeholder vocabulary is shared and per-layer: `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}`, `{script_dir_posix}`, `{args}`, `{cwd}`, `{cwd_posix}`, `{launcher}`, `{launcher_posix}`, `{launcher_dir}`, `{launcher_name}`, `{path}`, `{shebang}`, `{shebang_abs}` and `{shebang_raw}` in both; `{command}` (the rendered `{shebang} {script} {args}`), `{stdin}` and `{script_body}` (the script's own text, up to 1 MiB, read only for a body that asks for it) in the environment only; `{run}` in the presentation only. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
 
@@ -517,6 +521,8 @@ Launchers are written to `dirs::cache_dir()/trayscripter/run`, one per spawn, mo
 `environment_path` is a `;`-separated list on Windows (a `:`-separated one elsewhere) of directories prepended to a script process's `PATH`. The directories deliberately stay out of the tray's own environment: an MSYS2 or Git-for-Windows `usr\bin` shadows Windows' `find.exe` and `sort.exe`, which native tools and build systems call.
 
 `menu_shadow` is `auto`, `on` or `off`: whether a rich menu's panels paint a shadow. `auto` is `on` everywhere except macOS, whose transparent window draws a hairline at the edge of a faint shadow whichever way it is drawn (a `box-shadow` is cut at its extent, a `drop-shadow` filter at its filter region); `on` and `off` force it. The shadow lives on a `.surface` element behind each panel — never on the scrolling panel, and never on an element that is an ancestor of the nested submenu panels, which are `position: fixed`.
+
+`hide_empty_icon_column` (default `false`) lets a rich menu's panel drop the column it keeps for ticks and leading pictures when nothing in that panel uses it; the column stays by default because it is what lines a plugin's labels up, and a picture the line sized with `width=`/`height=` does not count as a user of it.
 
 `menu_renderer` is `auto`, `native` or `rich`: `auto` draws a rich menu in the webview popup where the platform allows it, `native` always uses the platform menu. Any other value logs a warning and means `auto`. `menu_backdrop` is `auto`, `screenshot` or `transparent` and chooses what a rich menu puts behind its panels; `auto` means a transparent window on macOS, Windows and a Wayland session, and a screenshot on an X11 session, where a compositor is not guaranteed. `webview_devtools` opens the web engine's developer tools in every embedded webview, the menu included.
 
@@ -571,8 +577,8 @@ These are properties of the engines, the compositors and this development VM. Th
 - **XWayland cannot see Wayland-native windows**: a grab of its root window is black wherever the desktop shows them, so no grab is taken for an X11 window inside a Wayland session — the menu is transparent there (or carries the portal's picture) and only an X11 session's grab is painted. That includes the case where the tray cannot be asked: a menu without an answer takes no grab of its own.
 - **A fullscreen surface is only as good as the compositor behind it.** Where the compositor has no layer shell the menu uses a fullscreen window: Mutter keeps drawing the desktop below it, so the page stays transparent there, while a compositor that stops drawing what a fullscreen window covers (sway) leaves the panels over black. That is still preferred to the theme sheet, which would hide the desktop on the compositors that do show it; the theme background is only painted where the desktop genuinely cannot show (an X11 window with no compositor).
 - **macOS needs Screen Recording** for a screenshot backdrop; without it the menu keeps the live desktop and the reason is logged at `warn`. The same is true on Wayland, where the portal asks once and remembers the answer per app id.
-- **A grab that dies must not take the next one with it.** `portal::Cache` keeps one grab in flight; the flag is cleared in a `catch_unwind` guard and released after 15 s even if a grab never returns, because a bus-layer panic used to leave it set and turn every later `screenshot` menu into a silent, picture-less surface. The tray also logs `menu backdrop: asking the portal for a grab` and the reason when it does not ask, so "no picture" is never invisible.
-- **A renderer retry keeps the surface that was asked for, and the renderer choice is sticky.** `AsAsked` means the surface the spec currently names (so an `x11` menu stays X11 across a renderer or DPI retry), an explicit `Wayland` retry is the only one that leaves it, and once the accelerated path has failed no later retry turns it back on. An `x11` menu that hit the engine's GBM failure used to come back on the Wayland surfaces, where the software renderer's partial repaints left only a few rows of the menu painted.
+- **A grab that dies must not take the next one with it.** `portal::Cache` keeps one grab in flight; the flag is cleared in a `catch_unwind` guard and released after 15 s even if a grab never returns, because a bus-layer panic that leaves it set turns every later `screenshot` menu into a silent, picture-less surface. The tray also logs `menu backdrop: asking the portal for a grab` and the reason when it does not ask, so "no picture" is never invisible.
+- **A renderer retry keeps the surface that was asked for, and the renderer choice is sticky.** `AsAsked` means the surface the spec currently names (so an `x11` menu stays X11 across a renderer or DPI retry), an explicit `Wayland` retry is the only one that leaves it, and once the accelerated path has failed no later retry turns it back on. An `x11` menu whose engine hits the GBM failure otherwise returns on the Wayland surfaces, where the software renderer's partial repaints leave only a few rows of the menu painted.
 - **Global shortcuts are the compositor's to grant.** GNOME 48+, KDE Plasma and Hyprland implement `org.freedesktop.portal.GlobalShortcuts`; `xdg-desktop-portal-wlr` does not, so a wlroots compositor is served by `trayscripter --trigger` from its own configuration instead.
 - **A macOS borderless window of an accessory app may not become key**, so Escape may not reach the page there; the backdrop click, an item click and the focus loss remain as dismissal paths.
 - **Action ids are namespaced by 32 bits** (the low half of FNV-1a-64). Two plugin files can share a prefix in theory; placing the second file already runs code as the user, so the namespace is accepted as is.
@@ -586,50 +592,73 @@ These are properties of the engines, the compositors and this development VM. Th
 - **The URL handler needs a registration**: `--register-scheme` writes the Linux desktop entry and the Windows `HKCU\Software\Classes` keys; macOS needs a bundle, which the Nix package installs as `Trayscripter.app` and the home-manager module registers with `lsregister`. A menu row whose `href` names the scheme needs none of this: the tray runs it itself.
 - **The harness needs process headroom**: this VM's cgroup allows 2048 pids, and each WebKitGTK menu spends a web process plus threads, so harness runs are re-run when `/sys/fs/cgroup/pids.current` leaves little room.
 
-## 18. Decision log
+## 18. Constraints and why
 
-| Date | Decision | Reason | Approved by user |
-|---|---|---|---|
-| 2026-11-04 | Native `muda` menus for M1 | Only cross-platform menu stack that needs no webview | plan approval |
-| 2026-11-04 | KSNI-only Linux tray backend | Avoids libappindicator/GTK tray dependency | plan approval |
-| 2026-11-04 | macOS native title; Linux/Windows pixmap title | Native status titles do not exist off macOS | plan approval |
-| 2026-11-04 | Bundled Phosphor fonts with SF-name aliases | Cross-platform symbols without platform assets | plan approval |
-| 2026-11-04 | Windows: shebang then `windows_bash`, no shims | Scripts own their interpreter; no compatibility layer | plan approval |
-| 2026-11-04 | App-level sentinel tray; `always_show_app_tray` makes it permanent | Prevented zero-plugin/all-disabled dead ends; user selected sentinel default with optional always-on | user approval (fix pass) |
-| 2026-11-04 | Inline and filled symbols are preserved and rendered in Linux/Windows pixmaps | Multi-symbol titles lost content; user selected full inline rendering | user approval (fix pass) |
-| 2026-11-04 | Windows plugin data/state use `%LOCALAPPDATA%` | Matches the default plugin folder and plan | user approval (fix pass) |
-| 2026-11-04 | About is an actionable normal menu item; Linux accelerators documented as unsupported | Predefined About and accelerators were inert under the ksni snapshot; user selected actionable About and documentation | user approval (fix pass) |
-| 2026-11-04 | M1 accepted; feature rows moved to `implemented` | User accepted the milestone after implementation, tests, adversarial reviews and a headless Linux tray run | user acceptance |
-| 2026-11-08 | `tooltip=` is a rich trigger: a menu that carries any tooltip is drawn by the popup | A tooltip has no native rendering at all, so the parameter would otherwise reach no surface | user decision |
-| 2026-11-08 | Focus-loss dismissal asks who took the focus, not where the pointer is | Premise is that `tao` has no cursor query; it does (`cursor_position()`), so the pointer test is available and the "who took the focus" half is simply not implemented yet — the 400 ms guard is the rule in force | user decision, premise corrected in the review round |
-| 2026-11-08 | CI and release follow the `stable` toolchain instead of a pinned version | The pin (`1.90.0`) was older than the crate's own `rust-version` (`1.95`), so the workflows could not build | user decision |
-| 2026-11-08 | Linux owns its `StatusNotifierItem` through `ksni`; `tray-icon` stays on macOS and Windows | `tray-icon`'s Linux backend cannot set `ItemIsMenu` (the ksni constant is fixed per type), so a host opened the menu only on its own gesture, and it publishes a single pixmap. Owning the item fixes the left click and lets the icon be published in several sizes | user decision |
-| 2026-11-05 | Configuration UI is driven by the loopback JSON control server | `eframe` cannot share the `tao` event loop; a separate process needs no webview or HTTP framework | plan approval |
-| 2026-11-08 | The configuration UI is a web page served over the control server, embedded by `wry` (the browser fallback was removed with the ticket handoff: a browser needs the credential in a URL) | `egui`/`eframe` needs a GPU adapter and a second process; the webview session already depends on wry for menus, so one stack covers both, and the page is testable as HTML | user decision |
-| 2026-11-05 | Plugin disable is a `.disabled` file-name suffix; `state.json` is migrated once and removed | Keeps disabled plugins visible in the file system and removes a second source of truth | plan approval |
-| 2026-11-05 | One append-only central log file on every platform, written by a small custom `log` backend | `env_logger` cannot write two targets; the custom sink is the only place a later rotation policy touches | plan approval |
-| 2026-11-05 | `terminal=true` uses a generic command template with `{script}`/`{cwd}` and falls back to headless | One mechanism covers every terminal without per-OS detection code | plan approval |
-| 2026-11-05 | Every plugin menu ends in an icon-only `trayscripter` submenu with the application items, and `Plugins` nests a submenu per plugin plus `Enable` rows for disabled plugins | Management actions were only reachable from the sentinel tray, which is hidden when plugins are present; re-enabling needed the window | user request |
-| 2026-11-05 | The window entry is named `Settings` and opens the `Settings` tab | Users looked for settings, not for plugin management | user request |
-| 2026-11-05 | The first header line and the header separator are not menu items; the app tray is a gear without text | Matches SwiftBar, where the first line is only the status item; menu icons are not rendered on every platform, so an icon-only entry would be unlabelled | user request |
-| 2026-11-05 | Menus are replaced only when their rendered content changes; `Last updated` is an absolute stamp and the shared submenus carry no time-dependent row | Replacing an installed menu closes it, and a relative age would force a replacement on a timer | user request |
-| 2026-11-05 | `refreshDelay` is a per-plugin metadata tag; `refreshOnOpen` is reused for forced refreshes; metadata prefixes are interchangeable | SwiftBar already defines `refreshOnOpen` and no delay tag, and plugin authors should not have to care which prefix a plugin was written for | user request |
-| 2026-11-05 | A command-line `--plugin-dir` never reaches `config.toml`; the window edits and writes the file's directories | The flag used to rewrite the user's configuration silently, and saving from the window discarded edits while the override was active | review round 2 |
-| 2026-11-06 | Snapshot payloads are bounded in every field, with a shared inline-symbol budget and an oversized-response guard; a truncated `.swiftbarignore` drops its partial line | A plugin's output must not be able to break the configuration window or hide its neighbours | review round 3 |
-| 2026-11-05 | `Last updated` renders the user's local time | A UTC stamp differed from the wall clock by the timezone offset, which reads as wrong | user request |
-| 2026-11-11 | Drawing decisions follow the window the toolkit created (`toolkit_is_wayland`, which is also what `session_is_wayland` answers whenever there is a toolkit; only a process without one (a build without the feature, or before the toolkit starts) falls back to `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`): hover damage applies to every X11 window. The backdrop arms are restored from the state the user tested before the review: `auto` = layer shell, or fullscreen on a Wayland toolkit, or an X11 window under a compositor; `screenshot` = opaque once the tray's picture or this process's own X11 grab exists. A menu in `screenshot` mode waits up to 900 ms for an in-flight grab, and `screen_composited` keeps a failed grab transparent instead of painting the flat sheet | The review round had collapsed those arms into one flag: an X11 window inside a Wayland session lost its hover damage (only the last drawn rows stayed visible), `screenshot` opened transparent where it used to paint the tray's picture, and a fullscreen `auto` menu was opaque | user report |
-| 2026-11-11 | `auto` stays transparent on every surface that composites, including a fullscreen window; the theme background is painted only for an X11 window with no compositor, and `screenshot` stays transparent until a picture lands | A fullscreen menu painted the theme over the desktop: on Mutter the desktop does show below a fullscreen window, and the user reported the dark rectangle as a regression, with `transparent` looking correct | user report |
-| 2026-11-10 | A menu process that ends without the tray asking is reported as `MenuProcessEnded`: the app drops the dead menu and its spec, without latching the native fallback. A dismissal the page reports still closes the menu through `close_menu`, which kills the process itself | A process whose window the compositor destroyed left the app holding a menu it could never present again, so every later click did nothing while the control protocol answered `ok` | review finding |
-| 2026-11-10 | On Linux a `refreshOnOpen` click presents the rich menu when the run it started ends, at the click position | The Linux item declares `ItemIsMenu` only when the host owns the menu, so a refreshOnOpen plugin's click reached the app and then showed nothing at all | review finding |
-| 2026-11-13 | The rich menu's shadow is a setting (`menu_shadow`), `auto` off on macOS; it is painted by a `.surface` element behind each panel, and a reused menu takes its backdrop picture again on every open | A transparent macOS window draws a hairline at the edge of a faint shadow under every formulation tried (box-shadow, stacked layers, drop-shadow on a shade, a padded shade), so the platform default leaves it out; the picture behind a menu must show the desktop as it is when the menu opens, not when its window was created | user report (macOS acceptance) |
-| 2026-11-12 | A macOS terminal action waits for Terminal.app's shell before handing it the script. `terminal_mode` has three values: `auto` decides per template (Terminal.app → the wait route, anything else → the template), `direct` always uses the template, and `terminal-app-script` names the route explicitly because it only works with Terminal.app | Terminal.app has no API that executes a command as a child; the file/`do script` routes type into the shell, so a slow shell start swallowed the line. Other terminals exec the script, so forcing one mechanism on them would be wrong; naming the Terminal.app one makes its constraint visible | user report (macOS acceptance) |
-| 2026-11-12 | A tray anchor is converted out of the frame the host speaks: macOS and Windows report device pixels, a Wayland host reports logical ones, and the monitor rectangles are physical. `page_anchor` and `monitor_for` take that unit explicitly; a device point is offset from the monitor's physical origin and divided by the scale factor for a logical page | Using a Retina tray rect as a logical coordinate placed the rich panel at twice its distance from the left edge, and compared a device point against logical monitor rectangles | user report (macOS acceptance) |
-| 2026-11-12 | Diagnostics are the parser's report on plugin output, and render hints are validated by the parser rather than by the renderer, so a malformed `sfconfig`/`sfvalue` is a diagnostic and not a log line. A plugin's file name is its only storage, so the window edits its name, interval and enabled state as one rename | The plugin log is the plugin's runtime voice; a value the parser can see is not a runtime event, and it used to be logged once per menu build. The file name already carries the schedule and the `.disabled` suffix, so three separate edits would be three renames | user request (macOS acceptance) |
-| 2026-11-12 | On macOS the URL arrives through `tao`'s `Event::Opened` (an Apple Event) and is run by the tray's own event loop; the bundle's executable is a copy of the binary (`scripts/bundle-macos.sh`) and the home-manager agent starts it from inside the bundle, so LaunchServices activates the running process instead of starting a second tray | macOS never passes a scheme URL in `argv`, and a `#!/bin/sh` wrapper would exec a path LaunchServices does not associate with the bundle | plan approval (mechanism filled in at review) |
-| 2026-11-12 | The scheme grammar is `trayscripter://<verb>?<query>`: the verb sits in the authority position, no path segment is accepted, keys are lowercased, values are percent-decoded by the decoder the menu page already uses, `+` stays literal and the last duplicate wins. A plugin is named by its name (case-insensitive, first match) or by its index among the enabled plugins in discovery order; `refreshplugin` exports every other parameter as an upper-cased variable for that run only | The grammar has to be writable by hand in a browser or a shortcut, and one decoder means one set of escapes to reason about | plan approval |
-| 2026-11-12 | The six parameters map per renderer: `fold` expands in place and `alternate` shows only while Option/Alt is held (the rich page); `sfconfig` gives the symbol a gradient and a size, `sfvalue` fills part of it (also rich); `alwaysVisible` and `dropTypes` are accepted and surfaced in the Info tab, because neither `ksni` nor `tray-icon` offers a drop target and there is no always-visible promise a tray icon can keep | The parameters exist so existing plugins do not break; inventing a native meaning for a tag the platform has no concept of would be a wrong promise | plan approval |
-| 2026-11-13 | macOS notifications wait for the system's permission answer before posting, and the packaged bundle is ad-hoc signed (`codesign --sign -`, `postFixup` after Nix's fixup) | The notification center refuses a post made before the permission prompt was answered, and it ties the permission to the app's identity, which an unsigned Nix bundle does not have (`UNErrorDomain Code=1`); an ad-hoc signature needs no developer certificate | user report (macOS acceptance) |
-| 2026-11-13 | macOS notifications are posted in-process through `UNUserNotificationCenter` (`src/notify_macos.m`, compiled into the binary by `build.rs`); the delegate is installed at startup, and a notification's `href` opens from its click | `osascript display notification` is attributed to Script Editor: its icon, its alert style (often Notification Center only), and clicking it opens Script Editor, and a script host's notification cannot carry a link | user report (macOS acceptance) |
-| 2026-11-12 | `addplugin`/`setephemeralplugin` downloads and `notify` answer acceptance before the work finishes, and report the outcome in the log; the file `addplugin` writes is staged under a dot name beside its target and renamed into place | The control reply times out at ten seconds and the event loop must not block on a download or a notifier; discovery skips dot names, so a partial file is never run | plan approval |
-| 2026-11-05 | One configuration window: the tray raises a registered window instead of spawning another, and `Quit` closes it. The `egui` window's per-tab title (`<Tab> | trayscripter <version>`) went with it: the served page sets only its own document title, and the webview window is titled `trayscripter` | Several settings windows were possible and quitting left them behind; the tab already identifies the window | user request |
-| 2026-11-14 | One composed launch model replaces `shell`, `windows_bash`, `windows_script_path`, `terminal` and `terminal_mode`: an environment pair (`environment_command`/`environment_script`/`environment_path`) decides where a script runs, a presentation pair (`presentation_command`/`presentation_script`) decides which window shows it, and a `bash=` action may override the environment. Quoting is POSIX shell for a body, `cmd.exe` for a Windows line, an AppleScript literal for an `osascript` body and none for an argv entry. Every launch workaround — including Terminal.app's wait for its shell — is template text, presets are UI-only data, and presentation always wraps environment so a WSL2, Docker or SSH action still opens a window on this desktop | Five settings could not express "run plugins under WSL2, Docker or a remote host", split one concept across two fields and a platform branch, and hid a platform workaround from the person living with it. Named environments are a second `EnvironmentSpec` plus a name on the plugin, which every launch already reads through `Config::environment` | plan approval (amended with the per-plugin environment follow-up) |
+Every row is a constraint the code obeys, with the failure it prevents. Dates,
+review rounds and approvals are process, and live in the working agreement and
+the plan files rather than here.
+
+| Decision | Why |
+|---|---|
+| Native menus are `muda` on every platform; the Linux item is a `ksni` `StatusNotifierItem`, and `tray-icon` serves macOS and Windows | One cross-platform menu stack that needs no webview, and a Linux item this process owns: `tray-icon`'s Linux backend cannot set `ItemIsMenu` (the constant is fixed per type) and publishes one pixmap, so the menu opened only on the host's own gesture and the icon could not be published at several sizes |
+| A macOS item carries its title; elsewhere the item is one pixmap | A status title exists only on macOS — Windows and Linux give an item one 16–24 px bitmap, where text is illegible |
+| Symbols are bundled Phosphor fonts with SF-name aliases, and a title's inline symbols are preserved and drawn in the Linux and Windows pixmaps | The same glyphs must exist on three platforms without a platform asset, and an inline symbol is content: dropping it loses what the plugin shows |
+| Windows runs a script through its shebang, then `windows_bash`, with no compatibility shim, and keeps plugin data under `%LOCALAPPDATA%` | The script owns its interpreter, so a shim can only be wrong; data sits beside the default plugin folder |
+| An app-level tray item exists as a sentinel, permanently with `always_show_app_tray` | Without it, a session whose plugins are all disabled has no route back to the configuration window |
+| A menu is dismissed by a focus loss only after a 400 ms guard | The click that opens a menu also moves the focus; dismissing on it would close every menu immediately |
+| `tooltip=` selects the rich renderer | A native menu item has no tooltip, so the parameter would otherwise reach no surface |
+| The configuration window is a web page served over a loopback JSON control server and embedded by `wry` | The page cannot share the tray's `tao` event loop, and one stack draws both the page and the rich menu; a browser tab was dropped because the page needs a credential in its URL |
+| Disabling a plugin is a `.disabled` file-name suffix; `state.json` is consumed once behind a `state-migrated` marker | The file name is the single source of truth for what runs, and the marker stops a re-created file from driving renames a second time |
+| One append-only central log file on every platform, written by a custom `log` backend | `env_logger` writes one target only; the custom sink is the one place a rotation policy would touch |
+| Every plugin menu ends in an icon-only `trayscripter` submenu, whose `Plugins` entry nests one submenu per plugin plus `Enable` rows | The sentinel tray is hidden when a plugin tray exists, so management actions must be reachable from any menu, and re-enabling a plugin must not need the window |
+| The window entry is named `Settings` and opens the `Settings` tab | A user looks for settings, not for plugin management |
+| The first header line and the header separator are not menu rows, and the app tray item carries the app icon without text | The first line is the status item, as in SwiftBar; menu icons do not render on every platform, so an icon-only row would be unlabelled |
+| A menu is replaced only when its rendered content changes; `Last updated` is an absolute stamp in local time and the shared submenus carry no time-dependent row | Replacing an installed menu closes it, a relative age would force a replacement on a timer, and a UTC stamp reads as wrong beside the wall clock |
+| `refreshDelay` is a tag of its own, `refreshOnOpen` is reused for a forced refresh, and the `xbar.`, `swiftbar.` and `trayscripter.` prefixes are interchangeable | SwiftBar defines `refreshOnOpen` and no delay tag, and a plugin author should not have to know which prefix a plugin was written for |
+| `fold` expands in place and `alternate` shows only while Option/Alt is held (the rich page); `sfconfig` and `sfvalue` paint and fill the leading symbol; `alwaysVisible` and `dropTypes` are accepted and surfaced in the Info tab | Neither `ksni` nor `tray-icon` offers a drop target and no tray icon can promise always-visible, so a native meaning would be a wrong promise; the parameters exist so a plugin that writes them still runs |
+| A command-line `--plugin-dir` never reaches `config.toml`; the window edits and writes the file's directories | A silent rewrite of the user's file cannot be undone, and saving from the window while an override was active discarded the edits |
+| Every snapshot field is bounded, with a shared inline-symbol budget and an oversized-response guard; a truncated `.swiftbarignore` drops its partial line | A plugin's output must not break the configuration window or hide its neighbours |
+| Drawing decisions follow the window the toolkit created (`toolkit_is_wayland`), and hover damage applies to every X11 window | An X11 window repaints only what it is told to damage, whether or not a compositor sits above it, and the window's own type is what decides that — not the session's |
+| `auto` stays transparent on every surface that composites, including a fullscreen window; the theme background is painted only for an X11 window with no compositor, and `screenshot` stays transparent until a picture lands | Painting the theme over a fullscreen window hides the desktop on the compositors that do show it, which reads as a dark rectangle |
+| A menu process that ends without the tray asking is reported as `MenuProcessEnded` and dropped without latching the native fallback; a dismissal the page reports closes the menu through `close_menu` | Holding a menu whose window the compositor destroyed leaves every later click doing nothing while the control protocol answers `ok` |
+| On Linux a `refreshOnOpen` click presents the rich menu when the run it started ends, at the click position | The Linux item declares `ItemIsMenu` only when the host owns the menu, so the click reaches the app and nothing else would show the menu |
+| The rich menu's shadow is a setting (`menu_shadow`), `auto` off on macOS, painted by a `.surface` element behind each panel; a reused menu takes its backdrop picture again on every open | A transparent macOS window draws a hairline at the edge of a faint shadow under every formulation tried, and the picture behind a menu must show the desktop as it is now, not as it was when the window was created |
+| A tray anchor is converted out of the unit the host speaks: macOS and Windows report device pixels, a Wayland host reports logical ones, and monitor rectangles are physical | Treating a Retina tray rect as logical places the rich panel at twice its distance from the edge, and compares a device point against logical rectangles |
+| Diagnostics are the parser's report on plugin output, render hints are validated by the parser rather than by the renderer, and a plugin's name, interval and enabled state are one file-name edit | The plugin log is the plugin's runtime voice, and a value the parser can see is not a runtime event; the file name already carries the schedule and the suffix, so three separate edits would be three renames |
+| On macOS the URL arrives through `tao`'s `Event::Opened`, the bundle's executable is a copy of the binary, and the home-manager agent starts it from inside the bundle | macOS never passes a scheme URL in `argv`, and a shell wrapper would exec a path LaunchServices does not associate with the bundle, which starts a second tray |
+| The scheme grammar is `trayscripter://<verb>?<query>`: the verb sits in the authority position, no path segment is accepted, keys are lowercased, values are percent-decoded by the decoder the menu page already uses, `+` stays literal and the last duplicate wins; `refreshplugin` exports its other parameters for one run | The grammar has to be writable by hand in a browser or a shortcut, and one decoder means one set of escapes to reason about |
+| macOS notifications are posted in-process through `UNUserNotificationCenter`, wait for the permission answer, and the packaged bundle is ad-hoc signed | `osascript display notification` is attributed to Script Editor — its icon, its alert style, and a click that opens Script Editor without the `href` — and the notification center ties the permission to the app's identity, which only a signed bundle has |
+| A scheme command answers before its work finishes and reports the outcome in the log; a written file is staged under a dot name beside its target | The control reply times out at ten seconds and the event loop must not block on a download or a notifier, and discovery skips dot names, so a partial file never runs |
+| One configuration window: the tray raises a registered window instead of spawning another, and `Quit` closes it | Several settings windows were possible and quitting left them behind |
+| One composed launch model: an environment pair (`command`/`script`/`path`) decides where a script runs, a presentation pair decides which window shows it, and a `bash=` action may override the environment. Quoting is POSIX shell for a body, `cmd.exe` for a Windows line, an AppleScript literal for an `osascript` body and none for an argv entry | One mechanism covers every target without per-OS detection code, and every launch quirk is template text: Terminal.app has no API that executes a command as a child, so its wait belongs in the template, not in Rust. Presets are UI data, so a new target needs no new mechanism |
+| Installing writes a package: `stage_path` reads a directory, a zip or one file under fixed caps, `write_package` stages the tree and renames it into place, and one lock spans the name check and the rename | A half-written package runs the moment discovery looks, a zip entry can name a path outside the package or a symbolic link, and claiming a name is a check followed by a rename |
+| An environment's variable table sits above the built-in variables and below a `refreshplugin` URL's export, which in turn sits below nothing | A built-in the program sets must be overridable by the reader who configured that environment, and a URL that was just approved is the most specific layer; the order is what makes "the most recent decision wins" true |
+| A row's picture is `templateimage`, else `image` (a data URI or a path to a file), else `sfimage` (the SF table, then the SwiftUI-style lookup), else the `:symbol:` span, and only the rich renderer embeds SVG | The order is the specificity of the request, and a native menu item and a tray bitmap have no SVG form: drawing something else there would show a wrong picture |
+| The app's own icon comes from `src/appicon.rs`, which the app tray item and every window icon call | One switch for the icon, so changing the artwork cannot leave the tray and the window list disagreeing |
+
+## 19. Documentation map
+
+The table below is the index of the project's documents: one row per document,
+so a reader knows which file answers a question and a writer knows which file
+owns a fact. A document that is added, renamed or deleted is a change to this
+table in the same commit, and a fact has exactly one owner — the document named
+in `Owns`.
+
+| Document | Audience | Purpose | Contents | Owns |
+|---|---|---|---|---|
+| [README.md](README.md) | someone evaluating or installing | The front page and quick start | What the program is with examples of what you might put in the tray, the features (environments and compatibility with SwiftBar, xbar and BitBar among them), the install steps per platform, a first tray item in three lines, and the index of documents. | The claim, the install steps per platform, the first-tray-item walkthrough |
+| [docs/user-guide.md](docs/user-guide.md) | anyone running the tool | Explains every setting and every control | The window and its tabs, each configuration field with its default, the environments fields, migration steps, the log file, the command line, and troubleshooting by symptom. | Every configuration field and window control, `url_access`, the log file, the CLI |
+| [docs/plugin-reference.md](docs/plugin-reference.md) | plugin authors | The output grammar and every parameter, for a programmer | How output becomes a menu, the metadata tags, the line parameters, packaged plugins, streaming, schedules, variables, actions, the variables a plugin can read, keyboard handling, the URL verbs, and what is not implemented. | Output grammar, every tag and parameter, packaged plugins, streaming, schedules, variables, actions, plugin-facing environment variables, URL verbs |
+| [docs/feature-matrix.md](docs/feature-matrix.md) | anyone asking "does this work here" | What each renderer and platform honours | How the renderer is chosen, one row per menu feature across rich/macOS/Windows/Linux/tray, platform notes, and what each plugin shape supports. | What each renderer, platform and plugin shape honours |
+| [docs/environments.md](docs/environments.md) | someone making a plugin run elsewhere | A recipe book for environments | The two pairs, every template placeholder and modifier, one recipe per target (MSYS2, Git for Windows, Cygwin, WSL2, Docker, SSH, PuTTY, local shell), presentation presets, and how to test one. | The template placeholders and every remote/container recipe |
+| [docs/building.md](docs/building.md) | someone compiling it | Build, test and package it | Requirements per platform, the build and run commands, the macOS bundle, tests and lints, cross-checks, and packaging. | Prerequisites and build/package steps |
+| [docs/development-environment.md](docs/development-environment.md) | a developer working in this VM | The toolchain and harnesses this VM provides | Installed toolchains, package names, the headless harnesses, and the platform caveats of this machine. | The exact toolchain of this VM and its harnesses |
+| [docs/manual-acceptance.md](docs/manual-acceptance.md) | a reviewer | The per-milestone manual checkpoints | What to click, what to expect, and the demo plugins that exercise each surface. | The per-milestone manual checkpoints |
+| [docs/settings-page.md](docs/settings-page.md) | maintainers of the settings page | The page's behaviour inventory | Each capability of the configuration page and the invariants its implementation keeps. | The page's behaviour inventory |
+| [docs/plugin-compatibility.md](docs/plugin-compatibility.md) | a developer deciding what to support | The corpus survey and its numbers, dated | How the survey was taken, what the reference hosts do, the parameter and tag tables, and the gaps found. | The corpus survey and its numbers |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | a developer changing the code | Design ground truth | Data flow, module boundaries, algorithms, invariants, the feature table and the constraints. | Design, data flow, algorithms, invariants, feature status |
+| [AGENTS.md](AGENTS.md) | an AI agent or a contributor | The working agreement | Authority, documentation rules, milestones, the review phase, testing rules, and the interaction boundary. | The working agreement and the documentation rules |
+| [PROBLEMS.md](PROBLEMS.md) | the implementer | Open problems for this milestone | One entry per confirmed problem: symptom, reproduction, mechanism, status, fix. | Open problems for the current milestone |
+
+A question that no row's `Owns` covers is a gap in this map — add the document
+or the row, not a paragraph in this file.

@@ -6,7 +6,7 @@
 //! this document, and the app only learns about an activated row or a
 //! dismissal.
 
-use crate::menu::{EntryStyle, MenuEntry, MenuNode};
+use crate::menu::{EntryImage, EntryStyle, MenuEntry, MenuNode};
 use crate::model::Span;
 use crate::plugin::Plugin;
 use crate::theme::Theme;
@@ -98,10 +98,20 @@ pub fn document(
     // Whether the panels cast a shadow: macOS's transparent windows render a
     // hairline at the edge of a faint one, so the caller can leave it out.
     shadow: bool,
+    // Whether a panel without checkmarks or icons hides their column
+    // (`hide_empty_icon_column`).
+    hide_empty_column: bool,
 ) -> String {
     let mut html = String::new();
     let mut counter = 0usize;
-    render_nodes(nodes, theme, scale, &mut counter, &mut html);
+    render_nodes(
+        nodes,
+        hide_empty_column,
+        theme,
+        scale,
+        &mut counter,
+        &mut html,
+    );
     format!(
         "<html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head>\
          <body class=\"{}\" style=\"{}\"><div class=\"shade\" id=\"menu-shade\">\
@@ -135,10 +145,17 @@ pub fn document(
 
 /// The rows only (the inner HTML of the root panel), for live updates of an
 /// open menu.
-pub fn body(nodes: &[MenuNode], theme: Theme, scale: f32) -> String {
+pub fn body(nodes: &[MenuNode], theme: Theme, scale: f32, hide_empty_column: bool) -> String {
     let mut html = String::new();
     let mut counter = 0usize;
-    render_nodes(nodes, theme, scale, &mut counter, &mut html);
+    render_nodes(
+        nodes,
+        hide_empty_column,
+        theme,
+        scale,
+        &mut counter,
+        &mut html,
+    );
     html
 }
 
@@ -157,8 +174,65 @@ pub fn anchor_attribute(anchor: MenuAnchor) -> String {
     }
 }
 
+/// Whether a panel needs a leading column.
+///
+/// A row's tick and a row's picture both live at the left edge, so a panel that
+/// has neither anywhere reclaims the space instead of indenting every label by
+/// a column nothing ever fills. A folded submenu draws its children inside this
+/// panel and counts with it; an ordinary submenu is a panel of its own. The
+/// count is over the rows the model holds — a row the plugin hid with
+/// `dropdown=false` is not part of the menu.
+fn panel_lead(nodes: &[MenuNode]) -> bool {
+    nodes.iter().any(|node| match node {
+        MenuNode::Entry(entry) => entry.checked || entry_picture_fits(entry),
+        MenuNode::Submenu(submenu) => {
+            submenu_picture_fits(submenu) || (submenu.style.fold && panel_lead(&submenu.children))
+        }
+        MenuNode::Separator => false,
+    })
+}
+
+/// Whether a row's picture is drawn at the leading column's own size.
+///
+/// The column is one glyph wide, so it holds the tray-sized pictures — an
+/// `image=` decoded at that size, or a symbol at its default size — and nothing
+/// the line enlarged: `width=`/`height=` gives a picture its own box, `sfsize`
+/// and `sfconfig`'s `scale` grow a symbol, and either would paint over its own
+/// label inside a one-glyph column.
+fn entry_picture_fits(entry: &MenuEntry) -> bool {
+    if entry.icon_box.is_some() {
+        return false;
+    }
+    if entry.style.symbol.is_some() {
+        return entry.style.icon_px.is_none()
+            && entry.style.symbol_scale.is_none_or(|factor| factor <= 1.0);
+    }
+    entry.icon.is_some()
+}
+
+/// The same for a submenu row, whose only picture is an image.
+fn submenu_picture_fits(submenu: &crate::menu::MenuSubmenu) -> bool {
+    submenu.icon_box.is_none() && submenu.icon.is_some()
+}
+
+/// Render one panel's rows. `lead` is the panel's column decision, which a
+/// folded group passes on to its children because they are drawn inside it.
 fn render_nodes(
     nodes: &[MenuNode],
+    hide_empty_column: bool,
+    theme: Theme,
+    scale: f32,
+    counter: &mut usize,
+    html: &mut String,
+) {
+    let lead = !hide_empty_column || panel_lead(nodes);
+    render_rows(nodes, lead, hide_empty_column, theme, scale, counter, html);
+}
+
+fn render_rows(
+    nodes: &[MenuNode],
+    lead: bool,
+    hide_empty_column: bool,
     theme: Theme,
     scale: f32,
     counter: &mut usize,
@@ -167,7 +241,7 @@ fn render_nodes(
     for node in nodes {
         match node {
             MenuNode::Separator => html.push_str("<div class=\"sep\"></div>"),
-            MenuNode::Entry(entry) => entry_html(entry, &entry.style, theme, scale, html),
+            MenuNode::Entry(entry) => entry_html(entry, &entry.style, theme, scale, lead, html),
             MenuNode::Submenu(submenu) => {
                 let id = format!("panel{}", *counter);
                 let fold = format!("fold{}", *counter);
@@ -203,9 +277,22 @@ fn render_nodes(
                     html.push_str(&format!(" style=\"{style}\""));
                 }
                 html.push('>');
-                html.push_str("<div class=\"check\"></div>");
-                if let Some(image) = &submenu.icon {
-                    push_icon(image, html);
+                // A submenu row is never checked, so its picture is the column's
+                // only occupant when the panel has one.
+                let in_column = submenu_picture_fits(submenu);
+                if lead {
+                    html.push_str("<div class=\"check\">");
+                    if in_column {
+                        if let Some(image) = &submenu.icon {
+                            push_icon(image, submenu.icon_box, scale, html);
+                        }
+                    }
+                    html.push_str("</div>");
+                }
+                if !in_column {
+                    if let Some(image) = &submenu.icon {
+                        push_icon(image, submenu.icon_box, scale, html);
+                    }
                 }
                 push_label(&submenu.text, &submenu.style, theme, scale, html);
                 html.push_str("<span class=\"arrow\"></span>");
@@ -220,14 +307,41 @@ fn render_nodes(
                     ("panel", id.as_str())
                 };
                 html.push_str(&format!("<div class=\"{class}\" id=\"{target}\" hidden>"));
-                render_nodes(&submenu.children, theme, scale, counter, html);
+                if submenu.style.fold {
+                    // Drawn inside this panel, so it shares this panel's column.
+                    render_rows(
+                        &submenu.children,
+                        lead,
+                        hide_empty_column,
+                        theme,
+                        scale,
+                        counter,
+                        html,
+                    );
+                } else {
+                    render_nodes(
+                        &submenu.children,
+                        hide_empty_column,
+                        theme,
+                        scale,
+                        counter,
+                        html,
+                    );
+                }
                 html.push_str("</div>");
             }
         }
     }
 }
 
-fn entry_html(entry: &MenuEntry, style: &EntryStyle, theme: Theme, scale: f32, html: &mut String) {
+fn entry_html(
+    entry: &MenuEntry,
+    style: &EntryStyle,
+    theme: Theme,
+    scale: f32,
+    lead: bool,
+    html: &mut String,
+) {
     html.push_str("<div class=\"row");
     if !entry.enabled {
         html.push_str(" disabled");
@@ -252,19 +366,66 @@ fn entry_html(entry: &MenuEntry, style: &EntryStyle, theme: Theme, scale: f32, h
         html.push_str(&format!(" style=\"{style_attribute}\""));
     }
     html.push('>');
-    html.push_str(&format!(
-        "<div class=\"check\">{}</div>",
-        if entry.checked { "\u{2713}" } else { "" }
-    ));
-    push_row_icon(entry, style, theme, scale, html);
-    push_label(&entry.text, style, theme, scale, html);
+    let mut picture = String::new();
+    push_row_icon(entry, style, theme, scale, &mut picture);
+    let in_column = entry_picture_fits(entry);
+    // A row that is only a picture the line sized spans the whole width: there
+    // is no label to line up with, and a chart belongs across the row rather
+    // than in a label's column.
+    let spanning = !in_column && !picture.is_empty() && entry.text.trim().is_empty();
+    if lead && !spanning {
+        html.push_str("<div class=\"check\">");
+        if entry.checked {
+            html.push('\u{2713}');
+        } else if in_column {
+            html.push_str(&picture);
+        }
+        html.push_str("</div>");
+        // A checked row keeps its picture after the column, where it has always
+        // been: the tick is what a state column is for. A picture the line sized
+        // stays there too, because the column is one glyph wide.
+        if entry.checked || !in_column {
+            html.push_str(&picture);
+        }
+    } else {
+        // The panel has no column to fill, or the picture is the row: either way
+        // it starts at the row's own edge.
+        html.push_str(&picture);
+    }
+    // A picture-only row is the picture: an empty label would only add the
+    // flex gap after it.
+    if !entry.text.is_empty() || !style.spans.is_empty() {
+        push_label(&entry.text, style, theme, scale, html);
+    }
     push_extras(style, html);
     html.push_str("</div>");
 }
 
-fn push_icon(image: &image::RgbaImage, html: &mut String) {
-    if let Some(uri) = png_data_uri(image) {
-        html.push_str(&format!("<img class=\"icon\" src=\"{uri}\">"));
+/// A row's picture: a raster re-encoded as PNG, or the SVG source itself, which
+/// the page scales. `icon_box` is the box the line asked for, in the page's own
+/// pixels: a plugin writes the size it wants on screen, and the page draws it
+/// there at any device scale.
+fn push_icon(image: &EntryImage, icon_box: Option<(u32, u32)>, _scale: f32, html: &mut String) {
+    let uri = match image {
+        EntryImage::Raster(image) => png_data_uri(image),
+        EntryImage::Svg { source, .. } => {
+            use base64::Engine;
+            Some(format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(source)
+            ))
+        }
+    };
+    let Some(uri) = uri else {
+        return;
+    };
+    match icon_box {
+        Some((width, height)) => html.push_str(&format!(
+            "<img class=\"icon\" src=\"{uri}\" style=\"width:{}px;height:{}px\">",
+            number(width as f32),
+            number(height as f32)
+        )),
+        None => html.push_str(&format!("<img class=\"icon\" src=\"{uri}\">")),
     }
 }
 
@@ -287,7 +448,7 @@ fn push_row_icon(
         return;
     }
     if let Some(image) = &entry.icon {
-        push_icon(image, html);
+        push_icon(image, entry.icon_box, scale, html);
     }
 }
 
@@ -381,15 +542,23 @@ fn push_symbol(
     scale: f32,
     html: &mut String,
 ) {
-    let Some(uri) = crate::icons::symbol_image_white(name, filled, 18.0 * scale)
-        .as_ref()
-        .and_then(png_data_uri)
+    // `sfsize` names the box in pixels, so the glyph is rasterised at that size
+    // and the mask is sized in the page's own pixels.
+    let Some(uri) =
+        crate::icons::symbol_image_white(name, filled, style.icon_px.unwrap_or(18.0 * scale))
+            .as_ref()
+            .and_then(png_data_uri)
     else {
         return;
     };
     let mut declarations = String::new();
     let mut size = String::new();
-    if let Some(factor) = style.symbol_scale {
+    if let Some(px) = style.icon_px {
+        // `sfsize` is the size the line asks for on screen, so it is the page's
+        // pixels and not the device's.
+        let edge = number(px);
+        size = format!("width:{edge}px;height:{edge}px;");
+    } else if let Some(factor) = style.symbol_scale {
         let edge = number(1.23 * factor);
         size = format!("width:{edge}em;height:{edge}em;");
     }
@@ -438,7 +607,7 @@ fn number(value: f32) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn png_data_uri(image: &image::RgbaImage) -> Option<String> {
+pub(crate) fn png_data_uri(image: &image::RgbaImage) -> Option<String> {
     use base64::Engine;
     let mut bytes = Vec::new();
     image::DynamicImage::ImageRgba8(image.clone())
@@ -606,7 +775,7 @@ fn css(font_px: f32, shadow: bool) -> String {
          body.option .row.alt{{display:flex}}\
          .folded{{margin-left:1.08em}}\
          .folded[hidden]{{display:none}}\
-         .check{{width:1.08em;flex:none}}\
+         .check{{width:1.23em;flex:none;display:flex;align-items:center}}\
          .icon{{width:1.23em;height:1.23em;flex:none;display:inline-block}}\
          .row .text{{overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}}\
          .badge{{margin-left:auto;padding:0 .46em;border-radius:.62em;\
@@ -785,6 +954,7 @@ mod tests {
             enabled,
             checked: false,
             icon: None,
+            icon_box: None,
             accelerator: None,
             style,
         })
@@ -796,6 +966,7 @@ mod tests {
             text: text.to_string(),
             enabled: true,
             icon: None,
+            icon_box: None,
             children,
             style: EntryStyle::default(),
         })
@@ -810,7 +981,13 @@ mod tests {
     }
 
     fn rendered(nodes: &[MenuNode]) -> String {
-        body(nodes, Theme::Light, 2.0)
+        body(nodes, Theme::Light, 2.0, false)
+    }
+
+    /// The same with `hide_empty_icon_column` on: a panel whose rows have no
+    /// tick and no column-sized picture drops the column.
+    fn rendered_compact(nodes: &[MenuNode]) -> String {
+        body(nodes, Theme::Light, 2.0, true)
     }
 
     #[test]
@@ -836,6 +1013,7 @@ mod tests {
             13.0,
             false,
             true,
+            false,
         );
         assert!(!without.contains("trayscripter-repaint"), "{without}");
         let with = document(
@@ -849,6 +1027,7 @@ mod tests {
             13.0,
             true,
             true,
+            false,
         );
         assert!(with.contains("trayscripter-repaint"), "{with}");
         // It fires when the hovered row changes, not on a clock.
@@ -870,6 +1049,7 @@ mod tests {
             13.0,
             false,
             true,
+            false,
         );
         assert!(!plain.contains("zoom:"), "{plain}");
         let scaled = document(
@@ -883,6 +1063,7 @@ mod tests {
             13.0,
             false,
             true,
+            false,
         );
         assert!(scaled.contains("zoom:1.5"), "{scaled}");
     }
@@ -901,6 +1082,7 @@ mod tests {
             13.0,
             false,
             true,
+            false,
         );
         assert!(
             transparent_page.contains("background:transparent"),
@@ -919,6 +1101,7 @@ mod tests {
             13.0,
             false,
             true,
+            false,
         );
         assert!(!opaque.contains("background:transparent"), "{opaque}");
         assert!(opaque.contains("background:var(--bg)"), "{opaque}");
@@ -946,6 +1129,7 @@ mod tests {
             1.0,
             false,
             13.0,
+            false,
             false,
             false,
         );
@@ -1068,7 +1252,7 @@ mod tests {
         }]);
         style.color = Some("red,blue".into());
         let nodes = [entry(None, "x", false, style)];
-        let dark = body(&nodes, Theme::Dark, 2.0);
+        let dark = body(&nodes, Theme::Dark, 2.0, false);
         assert!(dark.contains("color:blue"), "{dark}");
         assert!(dark.contains("color:#222222"), "{dark}");
         let light = rendered(&nodes);
@@ -1081,6 +1265,222 @@ mod tests {
         let html = rendered(&[entry(Some("a:1"), "x", false, EntryStyle::default())]);
         assert!(!html.contains("data-id"), "{html}");
         assert!(html.contains("row disabled"), "{html}");
+    }
+
+    /// A row with a picture: two pixels, encoded like any other raster.
+    fn picturing(mut node: MenuNode) -> MenuNode {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255]));
+        if let MenuNode::Entry(entry) = &mut node {
+            entry.icon = Some(crate::menu::EntryImage::Raster(image));
+        }
+        node
+    }
+
+    fn checking(mut node: MenuNode) -> MenuNode {
+        if let MenuNode::Entry(entry) = &mut node {
+            entry.checked = true;
+        }
+        node
+    }
+
+    /// A plain panel keeps its column by default: the setting that drops it is
+    /// off, because the column is what lines a plugin's labels up.
+    #[test]
+    fn a_panel_keeps_its_column_by_default() {
+        let html = rendered(&[
+            entry(Some("p:0"), "one", true, EntryStyle::default()),
+            entry(Some("p:1"), "two", true, EntryStyle::default()),
+        ]);
+        assert_eq!(html.matches("<div class=\"check\"").count(), 2, "{html}");
+        assert!(html.contains("<div class=\"check\"></div>"), "{html}");
+    }
+
+    /// With `hide_empty_icon_column` on, a panel whose rows have neither a tick
+    /// nor a column-sized picture emits no column at all.
+    #[test]
+    fn a_panel_without_ticks_or_pictures_drops_the_column_when_asked() {
+        let html = rendered_compact(&[
+            entry(Some("p:0"), "one", true, EntryStyle::default()),
+            entry(Some("p:1"), "two", true, EntryStyle::default()),
+        ]);
+        assert!(!html.contains("class=\"check\""), "{html}");
+    }
+
+    /// A picture is the column's occupant when the row is unchecked: one
+    /// leading slot, text right after it.
+    #[test]
+    fn an_unchecked_row_puts_its_picture_in_the_column() {
+        let html = rendered(&[picturing(entry(
+            Some("p:0"),
+            "x",
+            true,
+            EntryStyle::default(),
+        ))]);
+        assert!(
+            html.contains("class=\"check\"><img class=\"icon\""),
+            "{html}"
+        );
+        assert_eq!(html.matches("<img class=\"icon\"").count(), 1, "{html}");
+    }
+
+    /// A picture the line sized with `width=`/`height=` never fills the
+    /// one-glyph column: it keeps its own box, after the column when the panel
+    /// has one and at the row's edge when the setting drops it.
+    #[test]
+    fn a_sized_picture_stays_out_of_the_column() {
+        let mut sized = picturing(entry(Some("p:0"), "chart", true, EntryStyle::default()));
+        if let MenuNode::Entry(entry) = &mut sized {
+            entry.icon_box = Some((120, 40));
+        }
+        let compact = rendered_compact(std::slice::from_ref(&sized));
+        assert!(!compact.contains("class=\"check\""), "{compact}");
+        assert!(compact.contains("width:120px;height:40px"), "{compact}");
+
+        let with_check = rendered(&[
+            checking(entry(Some("p:1"), "plain", true, EntryStyle::default())),
+            sized,
+        ]);
+        assert!(
+            with_check.contains("<div class=\"check\"></div><img class=\"icon\""),
+            "{with_check}"
+        );
+        assert!(
+            with_check.contains("width:120px;height:40px"),
+            "{with_check}"
+        );
+    }
+
+    /// A row that is only a picture spans the whole width: no empty column, no
+    /// empty label, whichever way the setting is set.
+    #[test]
+    fn a_picture_only_row_spans_the_width() {
+        let mut sized = picturing(entry(Some("p:0"), "", true, EntryStyle::default()));
+        if let MenuNode::Entry(entry) = &mut sized {
+            entry.icon_box = Some((300, 110));
+        }
+        let alone = rendered_compact(std::slice::from_ref(&sized));
+        assert!(
+            alone.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
+            "{alone}"
+        );
+        assert!(!alone.contains("class=\"text\""), "no empty label: {alone}");
+
+        // In a panel that keeps its column (a checked sibling), the picture
+        // still spans rather than sitting after an empty slot.
+        let with_check = rendered(&[
+            checking(entry(Some("p:1"), "plain", true, EntryStyle::default())),
+            sized,
+        ]);
+        assert!(
+            with_check.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
+            "{with_check}"
+        );
+    }
+
+    /// A symbol the line enlarged with `sfsize` or `sfconfig` keeps its own size
+    /// and stays out of the one-glyph column, like any other sized picture.
+    #[test]
+    fn an_enlarged_symbol_stays_out_of_the_column() {
+        let mut style = EntryStyle {
+            symbol: Some(("thermometer".into(), false)),
+            rich: true,
+            ..EntryStyle::default()
+        };
+        style.icon_px = Some(24.0);
+        let compact = rendered_compact(&[entry(Some("p:0"), "warm", true, style.clone())]);
+        assert!(!compact.contains("class=\"check\""), "{compact}");
+
+        // With the column present, the enlarged mask sits after it, not in it.
+        let wide = rendered(&[entry(Some("p:1"), "warm", true, style.clone())]);
+        assert!(
+            wide.contains("<div class=\"check\"></div><span class=\"icon\""),
+            "{wide}"
+        );
+
+        style.icon_px = None;
+        style.symbol_scale = Some(1.0);
+        let html = rendered(&[entry(Some("p:2"), "warm", true, style)]);
+        assert!(
+            html.contains("class=\"check\"><span class=\"icon\""),
+            "{html}"
+        );
+    }
+
+    /// A checked row keeps its picture where it always was — after the tick —
+    /// so a state column is not asked to show two things at once.
+    #[test]
+    fn a_checked_row_keeps_its_picture_after_the_column() {
+        let html = rendered(&[checking(picturing(entry(
+            Some("p:0"),
+            "x",
+            true,
+            EntryStyle::default(),
+        )))]);
+        assert!(
+            html.contains("<div class=\"check\">\u{2713}</div><img class=\"icon\""),
+            "{html}"
+        );
+        assert_eq!(html.matches("<div class=\"check\"").count(), 1, "{html}");
+    }
+
+    /// One checked row gives the whole panel a column, so its plain neighbours
+    /// line up instead of starting further left.
+    #[test]
+    fn a_panel_column_aligns_every_row() {
+        let html = rendered_compact(&[
+            checking(entry(Some("p:0"), "checked", true, EntryStyle::default())),
+            entry(Some("p:1"), "plain", true, EntryStyle::default()),
+        ]);
+        assert_eq!(html.matches("<div class=\"check\"").count(), 2, "{html}");
+        assert!(html.contains("<div class=\"check\"></div>"), "{html}");
+    }
+
+    /// A submenu is a panel of its own: a tick inside it does not indent the
+    /// panel that opens it.
+    #[test]
+    fn a_submenu_decides_its_column_for_itself() {
+        let html = rendered_compact(&[
+            entry(Some("p:0"), "plain", true, EntryStyle::default()),
+            submenu(
+                "child",
+                vec![checking(entry(
+                    Some("p:0.0"),
+                    "inner",
+                    true,
+                    EntryStyle::default(),
+                ))],
+            ),
+        ]);
+        let root = html.split("class=\"panel\"").next().unwrap_or_default();
+        assert!(!root.contains("class=\"check\""), "root row: {html}");
+        assert_eq!(html.matches("<div class=\"check\"").count(), 1, "{html}");
+    }
+
+    /// A folded group draws its children inside the parent panel, so their
+    /// ticks belong to that panel's column and the parent's rows align with
+    /// them.
+    #[test]
+    fn a_folded_submenu_shares_its_parents_column() {
+        let mut folded = submenu(
+            "group",
+            vec![checking(entry(
+                Some("p:0.0"),
+                "inner",
+                true,
+                EntryStyle::default(),
+            ))],
+        );
+        if let MenuNode::Submenu(item) = &mut folded {
+            item.style.fold = true;
+        }
+        let html = rendered_compact(&[
+            entry(Some("p:0"), "plain", true, EntryStyle::default()),
+            folded,
+        ]);
+        // The plain row, the folded row, and the checked child: the first two
+        // slots are empty, which is what "the panel has a column" means.
+        assert_eq!(html.matches("<div class=\"check\"").count(), 3, "{html}");
+        assert!(html.contains("<div class=\"check\"></div>"), "{html}");
     }
 
     #[test]

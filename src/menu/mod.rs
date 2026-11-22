@@ -54,6 +54,10 @@ pub enum ClickAction {
     Diagnostics {
         plugin: usize,
     },
+    /// Open the configuration window on this plugin's page.
+    PluginSettings {
+        plugin: usize,
+    },
     Quit,
 }
 
@@ -101,10 +105,19 @@ impl MenuModel {
 
 fn nodes_need_rich(nodes: &[MenuNode]) -> bool {
     nodes.iter().any(|node| match node {
-        MenuNode::Entry(entry) => entry.style.rich,
-        MenuNode::Submenu(submenu) => submenu.style.rich || nodes_need_rich(&submenu.children),
+        MenuNode::Entry(entry) => entry.style.rich || is_svg(entry.icon.as_ref()),
+        MenuNode::Submenu(submenu) => {
+            submenu.style.rich
+                || is_svg(submenu.icon.as_ref())
+                || nodes_need_rich(&submenu.children)
+        }
         MenuNode::Separator => false,
     })
+}
+
+/// Whether a row's picture is SVG source, which only the rich renderer embeds.
+fn is_svg(icon: Option<&EntryImage>) -> bool {
+    matches!(icon, Some(EntryImage::Svg { .. }))
 }
 
 /// Which renderer draws a menu, and why.
@@ -183,6 +196,8 @@ pub struct EntryStyle {
     pub symbol_variable: Option<f32>,
     /// `sfconfig` `scale`: a multiplier for the symbol's size.
     pub symbol_scale: Option<f32>,
+    /// `sfsize`, in pixels: the size the line asked the leading symbol to be.
+    pub icon_px: Option<f32>,
     /// `alternate=true`: the row shows only while Option/Alt is held, and hides
     /// the row above it.
     pub alternate: bool,
@@ -287,9 +302,37 @@ pub struct MenuEntry {
     pub text: String,
     pub enabled: bool,
     pub checked: bool,
-    pub icon: Option<image::RgbaImage>,
+    pub icon: Option<EntryImage>,
+    /// The pixel box `width=`/`height=` asked for, when the line gave both.
+    pub icon_box: Option<(u32, u32)>,
     pub accelerator: Option<Accelerator>,
     pub style: EntryStyle,
+}
+
+/// A row's picture: a raster, or SVG source the rich renderer embeds itself.
+#[derive(Clone)]
+pub enum EntryImage {
+    Raster(image::RgbaImage),
+    Svg { source: Vec<u8>, size: (u32, u32) },
+}
+
+impl std::fmt::Debug for EntryImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raster(image) => write!(f, "Raster({:?})", image.dimensions()),
+            Self::Svg { source, size } => write!(f, "Svg({size:?}, {} bytes)", source.len()),
+        }
+    }
+}
+
+impl EntryImage {
+    /// The image a native menu can carry: an SVG has no bitmap form here.
+    pub fn raster(&self) -> Option<&image::RgbaImage> {
+        match self {
+            Self::Raster(image) => Some(image),
+            Self::Svg { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -297,7 +340,9 @@ pub struct MenuSubmenu {
     pub id: Option<String>,
     pub text: String,
     pub enabled: bool,
-    pub icon: Option<image::RgbaImage>,
+    pub icon: Option<EntryImage>,
+    /// The pixel box `width=`/`height=` asked for, when the line gave both.
+    pub icon_box: Option<(u32, u32)>,
     pub children: Vec<MenuNode>,
     pub style: EntryStyle,
 }
@@ -311,6 +356,7 @@ impl MenuEntry {
             enabled: false,
             checked: false,
             icon: None,
+            icon_box: None,
             accelerator: None,
             style: EntryStyle::default(),
         }
@@ -324,6 +370,7 @@ impl MenuEntry {
             enabled: true,
             checked: false,
             icon: None,
+            icon_box: None,
             accelerator: None,
             style: EntryStyle::default(),
         }
@@ -336,10 +383,31 @@ impl MenuEntry {
 /// The app tray shows them at the top level; every plugin menu nests them in a
 /// `trayscripter` submenu so the management actions are reachable from any
 /// tray icon.
+/// The glyph and colour of a plugin's state in the management menu: an error
+/// for a run that failed, a warning for output the parser had to correct.
+fn status_icon(state: &PluginState, icon_px: f32) -> Option<EntryImage> {
+    const ERROR: [u8; 3] = [0xe5, 0x48, 0x4d];
+    const WARNING: [u8; 3] = [0xd9, 0x9e, 0x2b];
+    let (name, colour) = if state.error.is_some() {
+        ("x-circle", ERROR)
+    } else if state
+        .output
+        .as_ref()
+        .is_some_and(|output| !output.diagnostics.is_empty())
+    {
+        ("warning-circle", WARNING)
+    } else {
+        return None;
+    };
+    let resolved = crate::icons::resolve(name)?;
+    crate::icons::resolved_image(resolved, icon_px, colour).map(EntryImage::Raster)
+}
+
 fn trayscripter_items(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
+    icon_px: f32,
     actions: &mut HashMap<String, ClickAction>,
 ) -> Vec<MenuNode> {
     let mut items = Vec::new();
@@ -366,6 +434,15 @@ fn trayscripter_items(
         actions.insert(refresh_id.clone(), ClickAction::Refresh { plugin: index });
         entries.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
 
+        if control_available {
+            let settings_id = format!("app:settings:{index}");
+            actions.insert(
+                settings_id.clone(),
+                ClickAction::PluginSettings { plugin: index },
+            );
+            entries.push(MenuNode::Entry(MenuEntry::action(settings_id, "Settings…")));
+        }
+
         if !state.plugin.metadata.hide_disable_plugin {
             let disable_id = format!("app:disable:{index}");
             actions.insert(
@@ -382,7 +459,8 @@ fn trayscripter_items(
             id: None,
             text: state.plugin.name.clone(),
             enabled: true,
-            icon: None,
+            icon: status_icon(state, icon_px),
+            icon_box: None,
             style: EntryStyle::default(),
             children: entries,
         }));
@@ -413,6 +491,7 @@ fn trayscripter_items(
         text: "Plugins".to_string(),
         enabled: true,
         icon: None,
+        icon_box: None,
         style: EntryStyle::default(),
         children: plugin_items,
     }));
@@ -433,6 +512,7 @@ pub fn app_model(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
+    scale: f32,
 ) -> MenuModel {
     let mut actions = HashMap::new();
     let mut nodes = vec![
@@ -443,6 +523,7 @@ pub fn app_model(
         states,
         disabled,
         control_available,
+        (18.0 * scale).round().max(1.0),
         &mut actions,
     ));
     MenuModel {
@@ -477,6 +558,7 @@ pub fn model(
         shortcuts: BTreeMap::new(),
         prefix: state.plugin.fnv8(),
         icon_size: (18.0 * scale).round().max(1.0) as u32,
+        asset_dir: Some(state.plugin.working_dir().to_path_buf()),
     };
     let mut nodes: Vec<MenuNode> = Vec::new();
 
@@ -590,6 +672,7 @@ pub fn model(
             text: "Variables".to_string(),
             enabled: true,
             icon: None,
+            icon_box: None,
             style: EntryStyle::default(),
             children,
         }));
@@ -653,12 +736,19 @@ pub fn model(
         ))));
     }
 
-    let app_items = trayscripter_items(states, disabled, control_available, &mut builder.actions);
+    let app_items = trayscripter_items(
+        states,
+        disabled,
+        control_available,
+        (18.0 * scale).round().max(1.0),
+        &mut builder.actions,
+    );
     nodes.push(MenuNode::Submenu(MenuSubmenu {
         id: None,
         text: "trayscripter".to_string(),
         enabled: true,
         icon: None,
+        icon_box: None,
         style: EntryStyle::default(),
         children: app_items,
     }));
@@ -773,7 +863,13 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
     match node {
         MenuNode::Separator => Ok(Box::new(PredefinedMenuItem::separator())),
         MenuNode::Entry(entry) => {
-            let icon = match &entry.icon {
+            // An SVG row has no bitmap form here, so the native menu shows no
+            // icon for it; the text still carries the row.
+            let icon = match entry
+                .icon
+                .as_ref()
+                .and_then(crate::menu::EntryImage::raster)
+            {
                 Some(image) => Some(native_icon(image)?),
                 None => None,
             };
@@ -825,7 +921,11 @@ fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem
                 None => Submenu::with_items(&text, submenu.enabled, &refs),
             }
             .map_err(|e| format!("submenu: {e}"))?;
-            if let Some(image) = &submenu.icon {
+            if let Some(image) = submenu
+                .icon
+                .as_ref()
+                .and_then(crate::menu::EntryImage::raster)
+            {
                 native.set_icon(Some(native_icon(image)?));
             }
             Ok(Box::new(native))
@@ -845,8 +945,9 @@ pub(crate) fn build_app_menu(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
+    scale: f32,
 ) -> Result<BuiltMenu, String> {
-    to_native(app_model(states, disabled, control_available))
+    to_native(app_model(states, disabled, control_available, scale))
 }
 
 fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
@@ -1001,6 +1102,9 @@ struct Builder {
     shortcuts: BTreeMap<String, crate::hotkey::Shortcut>,
     prefix: String,
     icon_size: u32,
+    /// The directory a relative `image=` resolves against: the plugin's working
+    /// directory.
+    asset_dir: Option<std::path::PathBuf>,
 }
 
 impl Builder {
@@ -1017,7 +1121,7 @@ impl Builder {
                 .join(".")
         );
         if !item.children.is_empty() {
-            let icon = self.icon(&item.line, &item.line.params);
+            let (icon, icon_box) = self.icon(&item.line, &item.line.params);
             let text = item.line.title.clone();
             let enabled = !item.line.params.bool("disabled", false);
             let mut children: Vec<MenuNode> = Vec::new();
@@ -1031,6 +1135,7 @@ impl Builder {
                 text,
                 enabled,
                 icon,
+                icon_box,
                 children,
                 style: self.style(&item.line),
             });
@@ -1080,13 +1185,14 @@ impl Builder {
 
     fn entry(&self, line: &MenuLine, id: &str) -> MenuEntry {
         let params = &line.params;
-        let icon = self.icon(line, params);
+        let (icon, icon_box) = self.icon(line, params);
         MenuEntry {
             id: Some(id.to_string()),
             text: line.title.clone(),
             enabled: !params.bool("disabled", false) && has_action(params),
             checked: params.bool("checked", false),
             icon,
+            icon_box,
             accelerator: accelerator(params),
             style: self.style(line),
         }
@@ -1118,11 +1224,17 @@ impl Builder {
             .map(str::to_string);
         let shortcut_chord = params.get("key").and_then(page_chord);
         let has_image = params.get("image").is_some() || params.get("templateimage").is_some();
+        // An `sfimage` name resolves to the bundled glyph the rich renderer
+        // masks, so `sfcolor` and the palette paint it like a `:symbol:` span.
         let symbol = if has_image {
             None
+        } else if let Some(value) = params.get("sfimage") {
+            crate::icons::sf_symbol(value)
+                .map(|resolved| (resolved.icon.to_string(), resolved.filled))
         } else {
             line.icon.clone().map(|name| (name, line.icon_filled))
         };
+        let icon_px = self.icon_px(params);
         let alternate = params.bool("alternate", false);
         let fold = params.bool("fold", false);
         let always_visible = params.bool("alwaysvisible", false);
@@ -1195,6 +1307,7 @@ impl Builder {
             symbol_palette,
             symbol_variable,
             symbol_scale,
+            icon_px,
             alternate,
             fold,
             always_visible,
@@ -1202,24 +1315,73 @@ impl Builder {
         }
     }
 
-    fn icon(&self, line: &MenuLine, params: &Params) -> Option<image::RgbaImage> {
+    /// The row's picture and the box it asked for.
+    ///
+    /// `templateimage` wins over `image`, which wins over `sfimage`, which wins
+    /// over the `:symbol:` span. `width=` and `height=` together name the box;
+    /// otherwise a raster is decoded at the tray's icon size and a symbol is
+    /// rasterised at `sfsize` or that size.
+    fn icon(&self, line: &MenuLine, params: &Params) -> (Option<EntryImage>, Option<(u32, u32)>) {
+        let icon_box = image_box(params);
         let template = params.get("templateimage");
         let image_value = template.or_else(|| params.get("image"));
         if let Some(value) = image_value {
-            match crate::icons::decode_image(
+            let size = icon_box.or(Some((self.icon_size, self.icon_size)));
+            match crate::icons::load_entry_image(
                 value,
+                self.asset_dir.as_deref(),
                 self.theme,
                 self.theme.text_color(),
                 template.is_some(),
-                Some((self.icon_size, self.icon_size)),
+                size,
             ) {
-                Ok(image) => return Some(image),
+                Ok(image) => return (Some(image), icon_box),
                 Err(e) => log::warn!("cannot decode menu image: {e}"),
             }
         }
-        let name = line.icon.as_deref()?;
-        crate::icons::symbol_image_filled(name, line.icon_filled, self.icon_size as f32, self.theme)
+        if let Some(value) = params.get("sfimage") {
+            let px = self.icon_px(params).unwrap_or(self.icon_size as f32);
+            if let Some(resolved) = crate::icons::sf_symbol(value) {
+                let colour = self.theme.text_color();
+                if let Some(image) = crate::icons::resolved_image(resolved, px, colour) {
+                    return (Some(EntryImage::Raster(image)), icon_box);
+                }
+            }
+        }
+        let Some(name) = line.icon.as_deref() else {
+            return (None, None);
+        };
+        let image = crate::icons::symbol_image_filled(
+            name,
+            line.icon_filled,
+            self.icon_size as f32,
+            self.theme,
+        );
+        (image.map(EntryImage::Raster), icon_box)
     }
+
+    /// `sfsize`, in pixels: a positive number, else nothing.
+    fn icon_px(&self, params: &Params) -> Option<f32> {
+        params
+            .get("sfsize")
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .filter(|px| px.is_finite() && *px > 0.0)
+    }
+}
+
+/// The pixel box a line asks for: `width` and `height` together, each a whole
+/// number of pixels from 1 to 1024.
+fn image_box(params: &Params) -> Option<(u32, u32)> {
+    let number = |key: &str| -> Option<u32> {
+        params
+            .get(key)?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 1.0 && *value <= 1024.0)
+            .map(|value| value.round() as u32)
+    };
+    Some((number("width")?, number("height")?))
 }
 
 /// The text as `muda` wants it: `&` doubled, and a space where a row would

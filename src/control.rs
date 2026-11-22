@@ -202,6 +202,9 @@ pub enum ControlRequest {
         name: String,
         #[serde(default)]
         ephemeral: bool,
+        /// The name is a package directory, so the installer's rule decides.
+        #[serde(default)]
+        package: bool,
     },
 }
 
@@ -2266,8 +2269,14 @@ mod tests {
             roundtrip(&ControlRequest::PluginName {
                 name: "x.1m.sh".into(),
                 ephemeral: false,
+                package: false,
             }),
-            serde_json::json!({"type": "plugin_name", "name": "x.1m.sh", "ephemeral": false})
+            serde_json::json!({
+                "type": "plugin_name",
+                "name": "x.1m.sh",
+                "ephemeral": false,
+                "package": false
+            })
         );
     }
 
@@ -2283,11 +2292,14 @@ mod tests {
             preparing: false,
             warnings: vec!["read it".into()],
             variables: BTreeMap::new(),
+            files: Vec::new(),
+            danger: false,
         };
         let response = ControlResponse::Confirmation {
             confirmation: Some(Box::new(crate::confirm::Confirmation {
                 summary,
                 body: "#!/bin/sh\necho hi\n".into(),
+                files: Vec::new(),
             })),
         };
         let json = serde_json::to_value(&response).unwrap();
@@ -2561,6 +2573,7 @@ mod tests {
             &ControlRequest::PluginName {
                 name: "x".into(),
                 ephemeral: false,
+                package: false,
             }
         ));
         assert!(!scope_allows(scope, &ControlRequest::Snapshot));

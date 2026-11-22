@@ -596,3 +596,100 @@ fn menu_shadow_is_normalised_and_has_a_platform_default() {
         "auto is off on macOS and on elsewhere"
     );
 }
+
+/// The rich menu's icon column is shown by default; hiding it is opt-in and
+/// survives the round trip.
+#[test]
+fn the_empty_icon_column_setting_round_trips() {
+    let default = Config::default();
+    assert!(
+        !default.hide_empty_icon_column,
+        "the column is shown by default"
+    );
+
+    let dir = common::temp_dir("config-icon-column");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "hide_empty_icon_column = true\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert!(config.hide_empty_icon_column);
+
+    let again = dir.join("again.toml");
+    config.write_to(&again).unwrap();
+    let reloaded = Config::load(Some(&again)).unwrap();
+    assert!(reloaded.hide_empty_icon_column);
+}
+
+/// The variables table is part of an environment, so it round-trips through the
+/// configuration file unchanged.
+#[test]
+fn environment_variables_round_trip() {
+    let dir = common::temp_dir("config-vars");
+    let path = dir.join("config.toml");
+    common::write_raw(
+        &path,
+        "[[environments]]\n\
+         name = \"Default\"\n\
+         vars = [{ name = \"FOO\", value = \"bar\" }, { name = \"SPACED\", value = \" a  b \" }]\n",
+    );
+    let config = Config::load(Some(&path)).unwrap();
+    let vars = &config.environments[0].vars;
+    assert_eq!(vars.len(), 2);
+    assert_eq!(vars[0].name, "FOO");
+    assert_eq!(vars[0].value, "bar");
+    // The value is used literally, so its spaces survive.
+    assert_eq!(vars[1].value, " a  b ");
+
+    let again = dir.join("again.toml");
+    config.write_to(&again).unwrap();
+    let reloaded = Config::load(Some(&again)).unwrap();
+    assert_eq!(reloaded.environments[0].vars, *vars);
+}
+
+/// A variable is a pair of strings and nothing else: a typo in a key is
+/// reported instead of being silently ignored.
+#[test]
+fn an_unknown_variable_field_is_rejected() {
+    let dir = common::temp_dir("config-vars-unknown");
+    let path = dir.join("config.toml");
+    common::write_raw(
+        &path,
+        "[[environments]]\nname = \"Default\"\nvars = [{ nmae = \"FOO\", value = \"bar\" }]\n",
+    );
+    let error = format!("{:#}", Config::load(Some(&path)).unwrap_err());
+    assert!(error.contains("nmae"), "{error}");
+}
+
+/// A page row whose name was never typed is dropped; a name the launch cannot
+/// export is kept so the launch reports it instead of the typo vanishing.
+#[test]
+fn normalise_drops_empty_variable_names_and_keeps_bad_ones() {
+    let mut config = Config {
+        environments: vec![Environment {
+            vars: vec![
+                trayscripter::config::EnvVar {
+                    name: "  ".into(),
+                    value: "dropped".into(),
+                },
+                trayscripter::config::EnvVar {
+                    name: " BAD-NAME ".into(),
+                    value: "kept".into(),
+                },
+                trayscripter::config::EnvVar {
+                    name: " GOOD ".into(),
+                    value: "kept".into(),
+                },
+            ],
+            ..Environment::default_entry()
+        }],
+        ..Config::default()
+    };
+    config.normalize();
+    let vars = &config.environments[0].vars;
+    assert_eq!(vars.len(), 2, "{vars:?}");
+    assert_eq!(vars[0].name, "BAD-NAME");
+    assert_eq!(vars[1].name, "GOOD");
+    assert!(!config::env_name_ok("BAD-NAME"));
+    assert!(config::env_name_ok("GOOD"));
+    assert!(!config::env_name_ok("1LEADING"));
+    assert!(!config::env_name_ok(""));
+}

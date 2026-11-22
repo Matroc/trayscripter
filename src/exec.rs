@@ -680,13 +680,28 @@ const SPAWN_BACKOFF: Duration = Duration::from_millis(5);
 ///
 /// The write descriptor is closed before the exec, but a `fork` in another
 /// thread — a plugin run, an action, a menu window — can still hold a copy of it
-/// for the moments until that child's own `exec`, and while any process has the
-/// file open for writing the kernel answers `execve` with `ETXTBSY`. Retrying is
+/// for the moments until that child's own `exec`, and while another process
+/// holds the file open for writing the kernel answers `execve` with `ETXTBSY`
+/// (Linux refuses while this process holds it too; macOS does not). Retrying is
 /// the remedy: the copy goes away as soon as the other child execs.
 pub fn spawn_launcher(command: &mut Command) -> std::io::Result<std::process::Child> {
+    retry_while_busy(|| command.spawn())
+}
+
+/// Run `spawn` until it stops answering `ETXTBSY`, or until `SPAWN_RETRY` has
+/// passed, and answer the last error then.
+///
+/// The loop takes the spawn as a closure so a test can drive it with the exact
+/// error the kernel produces without needing a kernel that produces it: Linux
+/// refuses an exec of a file open for writing by *any* process, while macOS
+/// refuses it only when another process holds the write descriptor, so a test
+/// that holds one in its own process proves nothing there.
+fn retry_while_busy(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+) -> std::io::Result<std::process::Child> {
     let started = std::time::Instant::now();
     loop {
-        match command.spawn() {
+        match spawn() {
             Err(e)
                 if e.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && started.elapsed() < SPAWN_RETRY =>
@@ -907,15 +922,14 @@ pub fn environment_line(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::spawn_launcher;
+    use super::{retry_while_busy, spawn_launcher, SPAWN_RETRY};
     use std::io::ErrorKind;
-    use std::process::Command;
-    use std::time::Duration;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    /// A launcher written for one run, plus a handle that keeps it busy: an
-    /// `exec` is refused with `ETXTBSY` while any process holds the file open
-    /// for writing.
-    fn busy_launcher(label: &str) -> (std::path::PathBuf, std::fs::File) {
+    /// A launcher written for one run: executable, and meant to be executed
+    /// while something else holds it open for writing.
+    fn launcher(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "trayscripter-exec-{label}-{}-{}",
             std::process::id(),
@@ -931,48 +945,118 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let held = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&script)
-            .unwrap();
-        (script, held)
+        (script, dir)
+    }
+
+    /// A process that holds `script` open for writing until its stdin closes,
+    /// and the handle that closes it.
+    ///
+    /// The holder is a process of its own because that is the case the retry
+    /// exists for, and the only one every kernel reports: a write descriptor in
+    /// the spawning process itself leaves the exec succeeding on macOS.
+    fn hold_open(script: &std::path::Path) -> (std::process::Child, std::process::ChildStdin) {
+        let mut holder = Command::new("sh")
+            .arg("-c")
+            // `>>` and not `>`: appending keeps the launcher's bytes, while a
+            // truncating open would leave an empty file to exec.
+            .arg("exec 3>>\"$1\" || exit 1; cat >/dev/null")
+            .arg("sh")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("a shell to hold the launcher open");
+        let stdin = holder.stdin.take().expect("the holder's stdin");
+        (holder, stdin)
+    }
+
+    /// Whether the kernel refuses an exec of `script` because a process holds it
+    /// open for writing: the premise, asked rather than assumed, and asked
+    /// repeatedly until the holder has taken the file (a shell needs a moment to
+    /// start, and a fixed sleep would call slow starts "not busy").
+    fn held_open(script: &std::path::Path) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match Command::new(script).spawn() {
+                Ok(mut child) => {
+                    let _ = child.wait();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => return true,
+                Err(e) => panic!("the launcher cannot run at all: {e}"),
+            }
+        }
+        false
     }
 
     /// The race this helper exists for: a launcher is written and executed at
-    /// once, and another thread's `fork` still holds the write descriptor for
+    /// once, and another process's `fork` still holds the write descriptor for
     /// the moments before its own `exec`. The first attempts are refused and the
     /// exec goes through as soon as the handle is gone.
+    ///
+    /// The kernel is probed first instead of assumed: a kernel that does not
+    /// report `ETXTBSY` for a file another process holds open has nothing to
+    /// retry, and the retry itself is covered by the synthetic test below.
     #[test]
-    fn a_launcher_open_for_writing_is_retried_until_it_runs() {
-        let (script, held) = busy_launcher("retry");
-        // The premise, without which this test would prove nothing.
-        assert_eq!(
-            Command::new(&script).spawn().unwrap_err().kind(),
-            ErrorKind::ExecutableFileBusy
-        );
+    fn a_launcher_held_by_another_process_is_retried() {
+        let (script, dir) = launcher("held");
+        let (mut holder, stdin) = hold_open(&script);
+        if !held_open(&script) {
+            eprintln!(
+                "this kernel does not report ExecutableFileBusy for a launcher another process holds open for writing; the retry is covered by a_busy_launcher_is_retried_until_it_runs"
+            );
+            drop(stdin);
+            let _ = holder.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // Released while the retry is running, so the spawn has to wait for the
+        // holder rather than fail once and give up.
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            drop(held);
+            std::thread::sleep(Duration::from_millis(15));
+            drop(stdin);
         });
-        let mut child = spawn_launcher(&mut Command::new(&script)).unwrap();
+        let mut child = spawn_launcher(&mut Command::new(&script)).expect("the launcher runs");
         assert!(child.wait().unwrap().success());
         releaser.join().unwrap();
-        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+        let _ = holder.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A busy answer is retried, and the run that finally works is the one
+    /// reported: this is the retry itself, without a kernel to produce the
+    /// error.
+    #[test]
+    fn a_busy_launcher_is_retried_until_it_runs() {
+        let attempts = std::cell::Cell::new(0);
+        let mut child = retry_while_busy(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                return Err(std::io::Error::from(ErrorKind::ExecutableFileBusy));
+            }
+            Command::new("true").spawn()
+        })
+        .expect("the third attempt runs");
+        assert!(child.wait().unwrap().success());
+        assert_eq!(attempts.get(), 3);
     }
 
     /// A file that stays busy is reported to the caller: the retry is bounded,
     /// and a real failure must not become a hang.
     #[test]
     fn a_launcher_that_stays_busy_is_reported() {
-        let (script, _held) = busy_launcher("busy");
-        let started = std::time::Instant::now();
-        let error = spawn_launcher(&mut Command::new(&script)).unwrap_err();
+        let started = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let error = retry_while_busy(|| {
+            attempts.set(attempts.get() + 1);
+            Err(std::io::Error::from(ErrorKind::ExecutableFileBusy))
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy);
         assert!(
-            started.elapsed() >= Duration::from_millis(50),
+            started.elapsed() >= SPAWN_RETRY,
             "it gave up after {:?}",
             started.elapsed()
         );
-        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+        assert!(attempts.get() > 1, "it tried {} times", attempts.get());
     }
 }

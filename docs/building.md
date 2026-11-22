@@ -1,0 +1,234 @@
+# Building trayscripter
+
+For someone compiling trayscripter from source: the prerequisites per platform,
+the build and run commands, the macOS app bundle, the test suites, the
+cross-target checks and the two packaging routes. To install a published build
+instead, read [the user guide](user-guide.md).
+
+## Requirements
+
+| Item | Requirement | Where it comes from |
+|---|---|---|
+| Rust | 1.95 or newer | `rust-version = "1.95"` in `Cargo.toml` |
+| Linux | GTK 3 development headers, `pkg-config`, WebKitGTK 4.1 | `tao`, `gtk` and `wry` build scripts; build inputs in `flake.nix` |
+| macOS | Xcode command-line tools (`clang`, `codesign`) | `cc` build dependency, `ring`, `scripts/bundle-macos.sh` |
+| Windows | MSVC build tools (Visual Studio's C++ workload) | `cc` build dependency; no clang needed |
+| Any target but Windows | `clang` | `ring` assembles its ARM64 code with `clang`; the `rustls` download client pulls it in (`Cargo.toml`) |
+
+The toolchain is pinned in every command below as `+1.99.1`, the toolchain
+[the development environment](development-environment.md) installs and tests
+with. On a machine whose default toolchain is 1.95 or newer, drop the
+`+1.99.1`. The release workflow builds on `stable` (`.github/workflows/release.yml`).
+
+### Linux
+
+GTK 3 headers and `pkg-config` are the baseline. The `webview` feature is on by
+default and links WebKitGTK 4.1 through `wry`; `cargo build --no-default-features`
+builds without it.
+
+Arch and Manjaro (the distribution in `docs/development-environment.md`):
+
+```sh
+pacman -S --noconfirm gtk3 pkgconf gcc webkit2gtk-4.1 libxkbcommon wayland
+```
+
+Debian and Ubuntu (the set the release workflow installs):
+
+```sh
+sudo apt-get update
+sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+```
+
+The Nix package lists the complete set in `buildInputs` in `flake.nix`; a
+Nix build needs none of the above installed system-wide. `pkg-config --modversion
+webkit2gtk-4.1` must answer with an installed version, or the Linux build stops
+in `webkit2gtk-sys`'s build script.
+
+### macOS
+
+```sh
+xcode-select --install
+```
+
+The command-line tools supply `clang` for the `cc` and `ring` build scripts and
+`codesign` for the bundle. `scripts/bundle-macos.sh` signs the bundle ad hoc
+when `/usr/bin/codesign` exists and prints a warning when it does not.
+
+### Windows
+
+Install Visual Studio Build Tools with the "Desktop development with C++"
+workload; `rustup` selects the host MSVC target. The Windows dependency block in
+`Cargo.toml` uses `ureq` with `native-tls` (Schannel), so `ring` and `clang` are
+not part of a Windows build.
+
+## Build and run
+
+The four checks a change has to pass, the same ones `.github/workflows/release.yml` runs in its `Format`, `Clippy`, `Test` and `Build` steps:
+
+```sh
+cargo +1.99.1 fmt --check
+cargo +1.99.1 clippy --all-targets -- -D warnings
+cargo +1.99.1 test
+cargo +1.99.1 run -- --plugin-dir testdata/plugins --log-level debug
+```
+
+A release binary:
+
+```sh
+cargo +1.99.1 build --release
+```
+
+The binary lands at `target/release/trayscripter` (`trayscripter.exe` on
+Windows). `--plugin-dir` adds a directory for one run; the persistent list is
+`plugin_dirs` in the configuration file (see [the user guide](user-guide.md)).
+
+## The macOS bundle
+
+macOS activates a `trayscripter://` URL through a bundle's `Info.plist` and
+sends the URL to the bundle's own executable, so a bare `cargo build` binary
+cannot receive one. `scripts/bundle-macos.sh` wraps a built binary in
+`Trayscripter.app`:
+
+```sh
+cargo build --release
+scripts/bundle-macos.sh target/release/trayscripter dist
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f dist/Trayscripter.app
+dist/Trayscripter.app/Contents/MacOS/trayscripter
+```
+
+With Nix the same script runs from the package, and the bundle is in the
+output:
+
+```sh
+nix build .#default
+open result/Applications/Trayscripter.app       # or run its Contents/MacOS/trayscripter
+```
+
+Run the copy inside the bundle, not `target/release/trayscripter`: macOS
+delivers a URL to the running app that owns the scheme, and a tray started from
+the bare binary is a different process, so a link starts a second instance.
+
+The bundle registers its scheme while `url_access` is `all` (the default);
+`--register-scheme` forces registration. LaunchServices' record of the bundle is
+visible with:
+
+```sh
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -c Trayscripter
+```
+
+A non-zero count means the bundle is registered. `codesign -dv <path to
+Trayscripter.app>` prints `Signature=adhoc` for this project's bundles; macOS
+refuses an unsigned bundle for notifications.
+
+## Tests and lints
+
+The three commands above are the gate: `fmt --check`, `clippy --all-targets`
+with warnings denied, and `test`. Integration suites live in `tests/`, one file
+per area:
+
+| File | Covers |
+|---|---|
+| `actions.rs` | Which action a row plans, including the `trayscripter://` href run inside the tray. |
+| `cli.rs` | The binary's command-line behaviour, end to end. |
+| `config.rs` | Defaults, TOML round-trip and validation, environments and their variables, overrides. |
+| `discovery.rs` | Which files and directories become plugins, including packaged directories. |
+| `dump.rs` | `--dump` output for a fixture (Unix only). |
+| `dump_windows.rs` | The failure a plugin hits on Windows when no POSIX shell runs it (Windows only). |
+| `ephemeral.rs` | The `setephemeralplugin` store: the script on disk, its mode, its lifetime. |
+| `exec.rs` | The placeholder engine: what a template renders to, quoting, where a launcher lands. |
+| `icons.rs` | Symbol aliases and SF names, image decoding for menu rows. |
+| `lifecycle.rs` | Enable/disable, renaming, and the rest of a plugin's life on disk. |
+| `logging.rs` | The log path and the logger. |
+| `menu.rs` | Menu construction, asserted on the pure model rather than native widgets. |
+| `metadata.rs` | Parsing of the `<xbar.*>` and `<swiftbar.*>` tags, variables and the environment block. |
+| `notify.rs` | Notifications against a fake service, including the default action (Linux with `webview`). |
+| `package.rs` | The install pipeline without a UI: a zip or a directory in, a discoverable plugin out. |
+| `params.rs` | Line-parameter parsing: quotes, escapes, numeric order. |
+| `parse.rs` | Output grammar: separators, nesting, submenus. |
+| `portal.rs` | The screenshot-portal round trip against a stand-in service (Linux with `webview`). |
+| `runner.rs` | Running a plugin: environment, timeout, output capture, refresh reasons. |
+| `scheduler.rs` | Intervals, cron schedules and when a plugin refreshes. |
+| `scheme.rs` | `--register-scheme` on Linux: the desktop entry and where it is written. |
+| `stream.rs` | Streamable plugins: `~~~`, partial frames, the final frame. |
+| `terminal.rs` | Presentation → environment → script, in that order. |
+| `tray_render.rs` | Rasterising the menu-bar line, including symbols and text. |
+| `url.rs` | The `trayscripter://` grammar and the downloads the `src=` forms use, against a loopback listener. |
+| `common/mod.rs` | Helpers the suites share: temporary directories and fixtures. |
+
+`tests/notify.rs`, `tests/portal.rs` and `tests/dump.rs` are gated by `cfg`
+attributes in the file, so they disappear on a platform where they cannot run
+rather than fail. `tests/tray_render.rs` fails instead of passing when the
+machine has no usable system font.
+
+The suites spawn `/bin/sh` and assert its stderr, so a container whose locale
+set lacks `C.UTF-8` prints a `setlocale` warning into those assertions; run them
+with `LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 cargo +1.99.1 test`. The harness on the
+VM and the reasons behind these conditions are in
+[the development environment](development-environment.md).
+
+## Cross-checks
+
+Compile-check the other platforms' `cfg` paths without a full cross build:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo +1.99.1 check --target x86_64-pc-windows-msvc
+
+rustup target add aarch64-apple-darwin
+cargo +1.99.1 check --target aarch64-apple-darwin
+```
+
+The Windows check needs the target's standard library and nothing else, because
+`cargo check` does not link. The macOS check is limited: without the target it
+stops with `E0463 … target may not be installed`, and even with it a Linux host
+has no SDK or `xcrun`, so the `cc` the build would use rejects
+`-arch`/`-mmacosx-version-min` for a target that links. A macOS build is checked
+on macOS (the release workflow's `macos-14` runner).
+
+## Packaging
+
+Three routes, one per distribution shape.
+
+**Release archives.** `.github/workflows/release.yml` runs on a `v*` tag. Its
+`build` job has three matrix entries — `linux-x86_64` (`ubuntu-24.04`,
+`x86_64-unknown-linux-gnu`), `macos-aarch64` (`macos-14`,
+`aarch64-apple-darwin`) and `windows-x86_64` (`windows-2022`,
+`x86_64-pc-windows-msvc`). Each entry runs `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test --target <target>` and `cargo build
+--release --target <target>`, then packages `LICENSE`, `NOTICE` and
+`THIRD_PARTY.md` beside the binary — as `Trayscripter.app` on macOS — into
+`trayscripter-<target>.tar.gz`.
+
+**The Nix flake.** `flake.nix` exposes `packages.<system>.default` and
+`packages.<system>.trayscripter` for `aarch64-linux`, `x86_64-linux`,
+`aarch64-darwin` and `x86_64-darwin`:
+
+```sh
+nix build .#default
+./result/bin/trayscripter
+```
+
+On Linux the derivation supplies GTK 3, WebKitGTK 4.1, libsoup 3, `libxkbcommon`,
+X11, GL and Wayland as `buildInputs`, and `wrapGAppsHook3` plus `pkg-config` as
+native inputs. On macOS `postInstall` runs `scripts/bundle-macos.sh` into
+`$out/Applications`, and `postFixup` signs the assembled bundle, because Nix's
+fixup rewrites the binary after installation and invalidates an earlier
+signature.
+
+**The Home Manager module.** `modules/home-manager.nix` is exported as
+`homeManagerModules.default` and the `homeModules.default` alias:
+
+```nix
+{
+  imports = [ inputs.trayscripter.homeManagerModules.default ];
+  programs.trayscripter.enable = true;
+}
+```
+
+The module declares `programs.trayscripter.{enable,package,settings,pluginDirs}`,
+writes `settings` (plus `pluginDirs`) as `config.toml` at the platform's path,
+and starts the tray. On Linux it installs a systemd user service, the
+`trayscripter-url.desktop` handler and the `x-scheme-handler/trayscripter`
+association. On macOS it copies `Trayscripter.app` into `~/Applications`,
+registers it with `lsregister`, and runs the bundle's own executable from a
+launchd agent.

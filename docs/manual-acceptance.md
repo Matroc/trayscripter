@@ -62,14 +62,17 @@ happen). Anything else is a defect; note the checkpoint number with it.
    install's `bash` and its `usr/bin`, so their `grep`/`sed`/`printf` resolve.
    Those directories must stay off the tray's own `PATH` — they shadow
    `find.exe` and `sort.exe`.
-4. Copy the demo plugins into your plugin directory
+4. Copy the whole demo tree into your plugin directory
    (`$XDG_DATA_HOME/trayscripter/Plugins` on Linux,
    `~/Library/Application Support/trayscripter/Plugins` on macOS,
    `%LOCALAPPDATA%\trayscripter\Plugins` on Windows):
-   `cp testdata/manual/*.sh <plugin dir>/` and make sure they are executable
-   (`chmod +x <plugin dir>/*.sh`). Every file discovery sees becomes a plugin,
-   so `testdata/manual/tools/` is kept out of that copy: `tools/ephemeral-life.sh`
-   is a helper to run by hand, not a plugin.
+   `cp -r testdata/manual/* <plugin dir>/`. The copy is deliberate: `images.1m.sh`
+   reads `assets/line-chart.svg` and `assets/dot.png` from beside itself. Only
+   the eleven `*.sh` files at the top become tray items — `assets/`, `tools/` and
+   `url-links.html` are assets and are not read by discovery
+   ([the plugin reference](plugin-reference.md#where-a-plugin-lives));
+   `tools/ephemeral-life.sh` is a helper to run by hand, and
+   `tools/add-me.1m.sh` is the file the window's `Add plugin…` checkpoint picks.
 5. Start the tray and leave it running: `trayscripter`. On macOS this must be
    the copy inside the bundle — macOS delivers a scheme URL to the running
    *app*, and a tray started from `target/release/trayscripter` is a different
@@ -95,8 +98,8 @@ appear and vanish.
 ## M1 — tray and icons
 
 The first line of a plugin is its menu-bar/tray item. Its symbol and its text
-are both drawn, so a demo header is a symbol alone or one short word: ten
-items with text overflow a Mac's status bar (ten demos are installed). `length=` cuts a title and keeps
+are both drawn, so a demo header is a symbol alone or one short word: eleven
+items with text overflow a Mac's status bar. `length=` cuts a title and keeps
 the full text as a tooltip (`styled.5m.sh` shows it on one row); `overview` is
 deliberately plain, so `auto` draws it natively.
 
@@ -118,20 +121,27 @@ deliberately plain, so `auto` draws it natively.
 3. `Do:` open `overview.1m.sh`'s menu with `menu_renderer = "auto"`.
    `Expect:` a native menu: the plugin carries no styling, so the rich renderer
    is not used.
-4. `Do:` open `error.1m.sh`'s menu.
-   `Expect:` it starts with `2 problems with this plugin`; clicking that row
-   opens the configuration window on that plugin's `Output & logs`, where the
-   diagnostics are listed under the shaded output lines (`error.1m.sh` exits 0;
-   its three problems are the parse and render-hint warnings). The icon carries
-   the plugin's symbol, not an error glyph. With the window already open the
-   row takes it to that view (on Linux the window is only raised).
-5. `Do:` open `failing.1m.sh`'s menu.
-   `Expect:` the icon shows the error glyph, and the tooltip (Linux/Windows)
-   says `failing: error`; the menu names the failure (`Plugin exited with
-   status 3`) instead of rows, because a failed run has no output.
+4. `Do:` open `error.1m.sh`'s menu, then `trayscripter` → `Plugins`.
+   `Expect:` the menu starts with `2 problems with this plugin`; clicking that
+   row opens the configuration window on that plugin's `Output & logs`, where
+   the diagnostics are listed under the shaded output lines (`error.1m.sh`
+   exits 0; its three problems are the parse and render-hint warnings). The
+   plugin's own submenu row under `Plugins` carries an amber warning icon and
+   the configuration window's plugin list marks the same plugin with `⚠`. The
+   tray item itself carries the plugin's symbol, not a warning glyph. With the
+   window already open the row takes it to that view (on Linux the window is
+   only raised).
+5. `Do:` look at the tray while `failing.1m.sh` fails.
+   `Expect:` there is no item for it at all — a failed plugin is hidden, not
+   drawn as an error glyph — and the app tray is present whenever it was the
+   last plugin still showing. `trayscripter` → `Plugins` → `failing` carries a
+   red error icon and its menu names the failure (`Plugin exited with status 3`)
+   instead of rows, because a failed run has no output. `Settings…` in that
+   submenu opens the configuration window on `failing`'s page.
 6. `Do:` disable every plugin (tray menu → `Plugins` → the plugin → `Disable`).
-   `Expect:` the app-level sentinel icon remains, so `Settings` and `Quit` stay
-   reachable; re-enable from the same place.
+   `Expect:` the app-level tray remains, so `Settings` and `Quit` stay
+   reachable; re-enable from the same place. Its `Settings` entry opens the
+   configuration window on the `Settings` tab, not on the plugin list.
 
 ## M1/M4 — native and rich renderers
 

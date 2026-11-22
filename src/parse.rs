@@ -175,6 +175,51 @@ fn parse_line_with_diagnostics(line: &str, line_number: usize) -> (MenuLine, Vec
             ));
         }
     }
+    if let Some(value) = params.get("sfimage") {
+        if crate::icons::sf_symbol(value).is_none() {
+            diagnostics.push(warning(
+                line_number,
+                format!("sfimage: {value:?} has no glyph"),
+            ));
+        }
+    }
+    // A picture box needs both edges, and each is a whole number of pixels.
+    let pixel_count = |key: &str| -> Option<bool> {
+        let value = params.get(key)?;
+        let valid = value
+            .trim()
+            .parse::<f32>()
+            .is_ok_and(|px| px.is_finite() && (1.0..=1024.0).contains(&px));
+        Some(valid)
+    };
+    match (pixel_count("width"), pixel_count("height")) {
+        (Some(_), None) | (None, Some(_)) => diagnostics.push(warning(
+            line_number,
+            "width and height size an image together",
+        )),
+        (width, height) => {
+            for (key, valid) in [("width", width), ("height", height)] {
+                if valid == Some(false) {
+                    diagnostics.push(warning(
+                        line_number,
+                        format!("{key} is not a pixel count from 1 to 1024"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(value) = params.get("sfsize") {
+        if !value
+            .trim()
+            .parse::<f32>()
+            .is_ok_and(|px| px.is_finite() && px > 0.0)
+        {
+            diagnostics.push(warning(
+                line_number,
+                "sfsize is not a positive number of pixels".to_string(),
+            ));
+        }
+    }
     (render_line(title, params), diagnostics)
 }
 

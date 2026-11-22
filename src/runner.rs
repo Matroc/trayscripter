@@ -264,6 +264,24 @@ pub(crate) fn prepared_command(
     ) {
         command.env(key, value);
     }
+    // The environment's own table sits above the built-in set and below what
+    // the refresh URL passed and what the plugin declared.
+    let spec = req.cfg.environment(
+        req.cfg
+            .plugin_environment(&crate::plugin::environment_key(&req.plugin.display_path)),
+    );
+    for var in spec.vars {
+        let name = var.name.trim();
+        if !crate::config::env_name_ok(name) {
+            crate::logging::plugin_log(
+                &req.plugin.id,
+                log::Level::Warn,
+                format_args!("ignoring unusable variable name {name:?}"),
+            );
+            continue;
+        }
+        command.env(name, &var.value);
+    }
     for (key, value) in &req.url_env {
         command.env(key, value);
     }
@@ -459,8 +477,6 @@ fn build_env_with_paths(
     let mut env = BTreeMap::new();
     let (major, minor, patch) = *OS_VERSION;
     env.insert("SWIFTBAR".into(), "1".into());
-    env.insert("SWIFTBAR_VERSION".into(), env!("CARGO_PKG_VERSION").into());
-    env.insert("SWIFTBAR_BUILD".into(), env!("CARGO_PKG_VERSION").into());
     env.insert(
         "SWIFTBAR_PLUGINS_PATH".into(),
         plugin.root.to_string_lossy().into_owned(),
@@ -498,6 +514,16 @@ fn build_env_with_paths(
     env.insert(
         "XBARDarkMode".into(),
         if theme.is_dark() { "true" } else { "false" }.into(),
+    );
+    env.insert("BitBar".into(), "1".into());
+    env.insert(
+        "BitBarDarkMode".into(),
+        if theme.is_dark() { "true" } else { "false" }.into(),
+    );
+    env.insert("XBAR".into(), "1".into());
+    env.insert(
+        "XBAR_PLUGINS_DIR".into(),
+        plugin.root.to_string_lossy().into_owned(),
     );
     env.insert("TRAYSCRIPTER".into(), "1".into());
     env.insert(

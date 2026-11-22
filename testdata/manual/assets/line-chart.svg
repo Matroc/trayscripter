@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120" viewBox="0 0 320 120">
+  <rect x="0" y="0" width="320" height="120" rx="6" fill="#1f2430"/>
+  <g stroke="#3b4252" stroke-width="1">
+    <line x1="0" y1="30" x2="320" y2="30"/>
+    <line x1="0" y1="60" x2="320" y2="60"/>
+    <line x1="0" y1="90" x2="320" y2="90"/>
+  </g>
+  <polyline points="0,96 45,72 90,80 135,44 180,52 225,28 270,36 315,18"
+            fill="none" stroke="#4cc2ff" stroke-width="3"/>
+  <polyline points="0,104 45,96 90,98 135,86 180,90 225,74 270,80 315,66"
+            fill="none" stroke="#f2a65a" stroke-width="2" stroke-dasharray="6 4"/>
+  <g font-family="sans-serif" font-size="11" fill="#cbd5e1">
+    <rect x="8" y="6" width="10" height="3" fill="#4cc2ff"/>
+    <text x="22" y="12">requests</text>
+    <rect x="88" y="6" width="10" height="3" fill="#f2a65a"/>
+    <text x="102" y="12">errors</text>
+  </g>
+</svg>

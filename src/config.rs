@@ -59,6 +59,11 @@ pub struct Config {
     /// except macOS, whose transparent windows render a hairline at the edge of
     /// a faint shadow; `on` and `off` force one.
     pub menu_shadow: String,
+    /// Hide the column a rich menu keeps for checkmarks and icons when nothing
+    /// in that panel uses it. Off by default: the column is what lines a
+    /// plugin's labels up with each other, and a menu that loses it looks
+    /// flush against the panel edge.
+    pub hide_empty_icon_column: bool,
     /// Open the webview developer tools in embedded webviews.
     pub webview_devtools: bool,
     /// Plugin names allowed to run `refreshplugin` variables from a URL without
@@ -91,6 +96,9 @@ pub struct Environment {
     /// it would shadow Windows' `find.exe` and `sort.exe`.
     #[serde(default)]
     pub path: String,
+    /// Variables exported on top of the built-in set.
+    #[serde(default)]
+    pub vars: Vec<EnvVar>,
     /// `bash=` actions reuse this environment's pair unless this is false.
     #[serde(default = "default_true")]
     pub action_uses_environment: bool,
@@ -102,6 +110,16 @@ pub struct Environment {
     /// Empty inherits `script`.
     #[serde(default)]
     pub action_script: String,
+}
+
+/// One variable an environment exports to every script it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvVar {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 /// The name the default environment carries, as `is_default` compares it.
@@ -125,6 +143,7 @@ impl Environment {
             command: crate::platform::default_environment_command(),
             script: crate::platform::default_environment_script(),
             path: String::new(),
+            vars: Vec::new(),
             action_uses_environment: true,
             action_command: String::new(),
             action_script: String::new(),
@@ -176,6 +195,8 @@ impl LaunchSpec<'_> {
 pub struct EnvironmentSpec<'a> {
     pub script: LaunchSpec<'a>,
     pub action: LaunchSpec<'a>,
+    /// Variables exported on top of the built-in set, in table order.
+    pub vars: &'a [EnvVar],
 }
 
 impl Config {
@@ -232,7 +253,11 @@ impl Config {
                 path: script.path,
             }
         };
-        EnvironmentSpec { script, action }
+        EnvironmentSpec {
+            script,
+            action,
+            vars: &entry.vars,
+        }
     }
 
     /// The environment name a plugin's key was mapped to.
@@ -426,6 +451,7 @@ impl Default for Config {
             menu_backdrop: "auto".to_string(),
             menu_surface: "auto".to_string(),
             menu_shadow: "auto".to_string(),
+            hide_empty_icon_column: false,
             webview_devtools: false,
             refresh_env_allowed: Vec::new(),
             overrides: Vec::new(),
@@ -594,6 +620,20 @@ impl Config {
                 entry.name = DEFAULT_ENVIRONMENT_NAME.to_string();
             }
         }
+        // A variable with no name is a page row that was never filled in, so it
+        // is dropped; a name that cannot be exported is kept so the launch
+        // reports it instead of the typo disappearing from the table.
+        for entry in &mut kept {
+            let mut vars = Vec::with_capacity(entry.vars.len());
+            for mut var in std::mem::take(&mut entry.vars) {
+                var.name = var.name.trim().to_string();
+                if var.name.is_empty() {
+                    continue;
+                }
+                vars.push(var);
+            }
+            entry.vars = vars;
+        }
         if !kept.iter().any(Environment::is_default) {
             kept.insert(0, Environment::default_entry());
             log::warn!("no Default environment; added one");
@@ -713,6 +753,20 @@ impl Config {
             self.plugin_dirs = dirs.into_iter().map(|p| expand_path(&p)).collect();
         }
     }
+}
+
+/// Whether `name` can be exported as an environment variable name: 1..=64
+/// characters, an ASCII letter or `_` first, then letters, digits and `_`.
+pub fn env_name_ok(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub fn valid_log_level(level: &str) -> bool {

@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use base64::Engine;
@@ -197,6 +198,53 @@ pub fn resolve(name: &str) -> Option<Resolved> {
     lookup(&normalized, false)
 }
 
+/// An SF Symbol name as the devices that name symbols spell it, and the
+/// bundled Phosphor glyph it stands for.
+const SF_ALIASES: &[(&str, &str, bool)] = &[
+    ("thermometer.high", "thermometer", false),
+    ("thermometer.medium", "thermometer", false),
+    ("thermometer.low", "thermometer", false),
+    ("wifi", "wifi-high", false),
+    ("wifi.slash", "wifi-slash", false),
+    ("wifi.exclamationmark", "wifi-high", false),
+    ("arrow.triangle.branch", "git-branch", false),
+    ("arrow.clockwise", "arrows-clockwise", false),
+    ("gauge.with.needle", "gauge", false),
+    ("square.grid.2x2", "squares-four", false),
+    ("person.crop.circle", "user-circle", false),
+    ("magnifyingglass", "magnifying-glass", false),
+    ("cable.connector", "plug", false),
+    ("externaldrive", "hard-drives", false),
+    ("externaldrive.fill", "hard-drives", true),
+    ("externaldrive.badge.xmark", "hard-drives", false),
+    ("externaldrive.badge.questionmark", "hard-drives", false),
+    ("exclamationmark.triangle", "warning", false),
+    ("circle", "circle", false),
+    ("circle.fill", "circle", true),
+    ("number", "hash", false),
+    ("timer", "timer", false),
+    ("stop.fill", "stop", true),
+    ("checkmark", "check", false),
+    ("checklist", "list-checks", false),
+    ("key", "key", false),
+    ("gear", "gear", false),
+    ("pencil", "pencil", false),
+];
+
+/// The glyph an `sfimage=` name asks for: the SF table first, then the
+/// SwiftUI-style lookup the rest of the module uses.
+pub fn sf_symbol(name: &str) -> Option<Resolved> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lowered = name.to_ascii_lowercase();
+    if let Some((_, icon, filled)) = SF_ALIASES.iter().find(|(alias, _, _)| *alias == lowered) {
+        return lookup(icon, *filled);
+    }
+    resolve(name)
+}
+
 fn lookup(icon: &str, filled: bool) -> Option<Resolved> {
     let (key, ch) = PHOSPHOR.iter().find(|(name, _)| *name == icon)?;
     Some(Resolved {
@@ -259,6 +307,11 @@ pub fn symbol_image_white(name: &str, filled: bool, px: f32) -> Option<RgbaImage
     )
 }
 
+/// Rasterise an already resolved glyph with an explicit colour.
+pub fn resolved_image(resolved: Resolved, px: f32, color: [u8; 3]) -> Option<RgbaImage> {
+    symbol_image_resolved(resolved.icon, resolved.filled, px, color)
+}
+
 fn symbol_image_resolved(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> Option<RgbaImage> {
     let resolved = lookup(icon, filled)?;
     let font = phosphor_font(filled);
@@ -298,15 +351,159 @@ pub fn decode_image(
 ) -> Result<RgbaImage, String> {
     let selected = select_theme_value(value, theme);
     let bytes = decode_data_uri(&selected)?;
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    decode_bytes(&bytes, theme_color, template, size)
+}
+
+/// Largest image file read from disk.
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read an image for a menu row.
+///
+/// `value` is what a plugin wrote: a `data:` URI, bare base64, a `file://` URI,
+/// an absolute path, or a path relative to `base` — the plugin's working
+/// directory. SVG is recognised by content, not by extension.
+pub fn load_entry_image(
+    value: &str,
+    base: Option<&Path>,
+    theme: Theme,
+    theme_color: [u8; 3],
+    template: bool,
+    size: Option<(u32, u32)>,
+) -> Result<crate::menu::EntryImage, String> {
+    let selected = select_theme_value(value, theme);
+    let inline = selected.trim_start().starts_with("data:") || selected.contains(";base64,");
+    if !inline {
+        if let Some(path) = file_path(&selected, base).filter(|path| path.is_file()) {
+            let bytes = read_capped(&path)?;
+            if is_svg(&bytes) {
+                let size = svg_size(&bytes);
+                return Ok(crate::menu::EntryImage::Svg {
+                    source: bytes,
+                    size,
+                });
+            }
+            return decode_bytes(&bytes, theme_color, template, size)
+                .map(crate::menu::EntryImage::Raster);
+        }
+    }
+    decode_image(&selected, Theme::Light, theme_color, template, size)
+        .map(crate::menu::EntryImage::Raster)
+}
+
+/// The path `value` names, relative to `base` when it is relative.
+///
+/// A `file:` value is a URL, so the URL parser answers what it names: a
+/// percent-decoded path everywhere, a drive path for a Windows `file:///C:/…`,
+/// a UNC share for `file://server/share/…`, and nothing when the value cannot
+/// become a path this platform reads (the host form on Unix, for instance).
+/// Handing that to `Path` directly is what broke a `file://` value on Windows,
+/// where the drive letter read as a host and the path was dropped.
+fn file_path(value: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() || value.trim_start().starts_with("data:") {
+        return None;
+    }
+    let is_url = value
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    if is_url {
+        return url::Url::parse(value).ok()?.to_file_path().ok();
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(base?.join(path))
+    }
+}
+
+/// Read at most `MAX_IMAGE_BYTES` from `path`.
+fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image is larger than {} MiB: {}",
+            MAX_IMAGE_BYTES / (1024 * 1024),
+            path.display()
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// Whether the bytes are an SVG document rather than a raster.
+fn is_svg(bytes: &[u8]) -> bool {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let head = &bytes[start..];
+    head.starts_with(b"<svg") || head.starts_with(b"<?xml")
+}
+
+/// The size an SVG document asks for: its `width`/`height` attributes, else
+/// its `viewBox`, else a square large enough for a menu row.
+fn svg_size(bytes: &[u8]) -> (u32, u32) {
+    let text = String::from_utf8_lossy(bytes);
+    let head = text.split('>').next().unwrap_or_default();
+    let attribute = |name: &str| -> Option<&str> {
+        let pattern = format!("{name}=");
+        let mut rest = &head[head.find(&pattern)? + pattern.len()..];
+        rest = rest.trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        rest = &rest[1..];
+        Some(&rest[..rest.find(quote)?])
+    };
+    let clamp = |value: f32| -> u32 { value.round().clamp(1.0, 1024.0) as u32 };
+    let length = |value: &str| -> Option<f32> {
+        let number: String = value
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        number
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
+    };
+    if let (Some(width), Some(height)) = (
+        attribute("width").and_then(length),
+        attribute("height").and_then(length),
+    ) {
+        return (clamp(width), clamp(height));
+    }
+    if let Some(view_box) = attribute("viewBox") {
+        let numbers: Vec<f32> = view_box
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter_map(|piece| piece.parse::<f32>().ok())
+            .collect();
+        if numbers.len() == 4 {
+            return (clamp(numbers[2]), clamp(numbers[3]));
+        }
+    }
+    (512, 512)
+}
+
+/// Decode raster bytes at `min(size)`, themed and possibly tinted.
+///
+/// A menu icon is drawn at 18-22 px, so a huge source image is only a way to
+/// make the tray process allocate and decode for seconds. The cap is well above
+/// what a retina asset needs.
+fn decode_bytes(
+    bytes: &[u8],
+    theme_color: [u8; 3],
+    template: bool,
+    size: Option<(u32, u32)>,
+) -> Result<RgbaImage, String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("cannot read image: {e}"))?;
     let (source_width, source_height) = reader
         .into_dimensions()
         .map_err(|e| format!("cannot read image dimensions: {e}"))?;
-    // A menu icon is drawn at 18-22 px, so a huge source image is only a way
-    // to make the tray process allocate and decode for seconds. The cap is well
-    // above what a retina asset needs.
     const MAX_DIMENSION: u32 = 1024;
     const MAX_PIXELS: u64 = 4 * 1024 * 1024;
     if source_width > MAX_DIMENSION
@@ -318,7 +515,7 @@ pub fn decode_image(
         ));
     }
     let mut image =
-        image::load_from_memory(&bytes).map_err(|e| format!("cannot decode image: {e}"))?;
+        image::load_from_memory(bytes).map_err(|e| format!("cannot decode image: {e}"))?;
     if let Some((w, h)) = size {
         if w > 0 && h > 0 {
             image = image.resize_exact(w, h, FilterType::Triangle);

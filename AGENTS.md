@@ -20,6 +20,33 @@
 - `PROBLEMS.md` contains only known problems for the current milestone. It is empty at milestone completion.
 - Reviews are a process step, not a repository artifact. Do not write milestone review reports into the tree, and do not keep an old one as history: a review report found in the tree is removed, because its findings belong in `PROBLEMS.md` while open and in `ARCHITECTURE.md` once they become constraints.
 
+### Audience and depth
+
+Each document has one audience, and its depth follows that audience.
+
+- `README.md` is the front page and quick start for someone evaluating or installing the program: it advertises what the program does and hands the reader to the documents that own the details, and its install section is step-by-step for a reader who is not technical at all.
+- `docs/user-guide.md` explains each setting to someone who runs the program.
+- `docs/plugin-reference.md` is written for a programmer: technical terms, no programming basics, APIs, semantics and algorithms where they decide the result.
+- `docs/feature-matrix.md` answers "does this work here" in a table.
+- `docs/environments.md` is a recipe book.
+- `docs/building.md` is for someone compiling it.
+- `ARCHITECTURE.md` is for a developer changing the code: exact data flow, module boundaries, algorithms, invariants, and where a new feature belongs.
+
+### Rules
+
+- Every document names its audience in its first lines.
+- Write tables, numbered steps and snippets instead of prose.
+- Be honest: a limit is stated where the feature is described, and a document that oversells is a defect.
+- Link instead of restating, so a fact has one owner.
+- Every new, renamed or removed document updates `ARCHITECTURE.md`'s documentation map (section 19) in the same change.
+- A document that contradicts the code is a defect on a par with a failing test.
+
+### Present tense only
+
+A document describes the program as it is now, or as it is planned to be. Where the reason for a design matters, give it in one clause — usually the failure it prevents ("the flag is released after 15 s because a grab that never returns must not close every later menu"). Never narrate how it used to work, when it changed, what it replaced, or which round of review asked for it: `used to`, `previously`, `carried over from`, `went with it`, dated change logs and "the old window" are defects, not history worth keeping.
+
+The one exception is a migration path a reader must follow for an existing configuration or plugin layout (an older `state.json`, a renamed setting); that belongs in the user guide under its own heading with the steps, not as narration elsewhere. `docs/plugin-compatibility.md` is a dated measurement and says so in its first lines; it is not the current state of the program.
+
 ## Milestones
 
 - Work proceeds milestone by milestone in the order in `ARCHITECTURE.md`.

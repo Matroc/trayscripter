@@ -447,3 +447,90 @@ fn missing_plugin_is_an_error() {
     )
     .is_err());
 }
+
+/// The BitBar-era markers say which surface the host speaks; none of them is a
+/// version claim, and none invents a SwiftBar release number.
+#[test]
+fn the_bitbar_markers_are_set_and_no_version_is_invented() {
+    let root = common::temp_dir("runner-markers");
+    common::write(
+        &root.join("markers.sh"),
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n' \"$BitBar\" \"$BitBarDarkMode\" \"$XBAR\" \"$XBAR_PLUGINS_DIR\" \"${SWIFTBAR_VERSION-unset}\"\n",
+    );
+    let result = run(
+        &common::load(&root, "markers.sh"),
+        &common::config_for(&root),
+        RefreshReason::Manual,
+    );
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(
+        result.stdout.trim(),
+        format!("1|false|1|{}|unset", root.display())
+    );
+}
+
+/// The variables table of the environment a plugin runs in is exported on top
+/// of the built-in set.
+#[test]
+fn an_environment_variable_reaches_the_script() {
+    let root = common::temp_dir("runner-env-vars");
+    common::write(&root.join("v.sh"), "#!/bin/sh\nprintf '%s\\n' \"$DEMO\"\n");
+    let config = Config {
+        environments: vec![Environment {
+            vars: vec![trayscripter::config::EnvVar {
+                name: "DEMO".into(),
+                value: "1".into(),
+            }],
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let result = run(&common::load(&root, "v.sh"), &config, RefreshReason::Manual);
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout.trim(), "1");
+}
+
+/// A `refreshplugin` URL outranks the environment table, and the plugin's own
+/// declared values fill only what neither layer set.
+#[test]
+fn a_refresh_url_variable_wins_over_the_environment_table() {
+    let root = common::temp_dir("runner-env-precedence");
+    common::write(
+        &root.join("v.sh"),
+        "#!/bin/sh\n# <xbar.var>string(DECLARED=\"\"): d</xbar.var>\nprintf '%s|%s\\n' \"$DEMO\" \"$DECLARED\"\n",
+    );
+    let plugin = common::load(&root, "v.sh");
+    let config = Config {
+        environments: vec![Environment {
+            vars: vec![
+                trayscripter::config::EnvVar {
+                    name: "DEMO".into(),
+                    value: "table".into(),
+                },
+                trayscripter::config::EnvVar {
+                    name: "DECLARED".into(),
+                    value: "table".into(),
+                },
+            ],
+            ..Environment::default_entry()
+        }],
+        ..common::config_for(&root)
+    };
+    let request = RunRequest {
+        plugin: &plugin,
+        reason: RefreshReason::Manual,
+        cfg: &config,
+        theme: Theme::Light,
+        item_args: Vec::new(),
+        seq: 0,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        data_root: Some(root.join("data")),
+        cache_root: Some(root.join("cache")),
+        url_env: [("DEMO".to_string(), "url".to_string())]
+            .into_iter()
+            .collect(),
+    };
+    let result = runner::run(&request, &Arc::new(Mutex::new(None)));
+    assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+    assert_eq!(result.stdout.trim(), "url|table");
+}

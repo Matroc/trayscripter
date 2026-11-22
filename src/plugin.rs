@@ -71,8 +71,16 @@ pub fn ensure_plugin_dirs(config: &Config) {
     }
 }
 
-/// Deepest directory nesting followed during discovery.
-const MAX_WALK_DEPTH: usize = 64;
+/// The extension a plugin may carry instead of declaring itself with a shebang.
+///
+/// Anything else in a plugin directory is an asset: a picture a row draws, a
+/// document, a lockfile. The list is one entry on purpose — every other
+/// language declares its interpreter in a shebang, which is also what makes it
+/// runnable, and a longer list adds nothing but false positives (`graph.js`,
+/// `notes.md`). AppleScript is no exception: an `osascript` script starts with
+/// `#!/usr/bin/osascript` and is found that way, so no macOS-only extension is
+/// needed to recognise it.
+const PLUGIN_EXTENSIONS: &[&str] = &["sh"];
 /// Bytes read from a plugin file to parse its metadata tags. Tags live in the
 /// header comments; the rest of the file is never needed.
 const MAX_PLUGIN_READ: usize = 256 * 1024;
@@ -98,6 +106,78 @@ fn read_capped(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
     Some((buffer, length as usize > limit))
 }
 
+/// The bytes read from a file to see whether it starts with `#!`.
+const SHEBANG_BYTES: u64 = 3;
+
+/// Whether `contents` starts with a shebang, so its first line names the
+/// interpreter that runs it.
+///
+/// Three bytes, not a line: what a plugin's first line says is read where it is
+/// needed (`runner.rs`), and discovery only has to tell a script from a PNG.
+fn has_shebang(contents: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(contents) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if file.take(SHEBANG_BYTES).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    head.starts_with(b"#!")
+}
+
+/// Whether `path` carries an executable bit, which is what a plugin with no
+/// extension has to rely on. Windows has no such bit, so nothing is inferred
+/// there.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    let _ = path;
+    false
+}
+
+/// The extension of `name`, lower-cased.
+fn extension_of(name: &Path) -> Option<String> {
+    name.extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .filter(|extension| !extension.is_empty())
+}
+
+/// Whether a file with the name `name` and the contents at `contents` is a
+/// plugin rather than an asset.
+///
+/// Three declarations count, and they are the ones a host can act on: a shell
+/// or AppleScript extension, a shebang naming the interpreter, and — for a
+/// compiled plugin or one named without an extension — the executable bit.
+/// `name` and `contents` differ only for a `.disabled` file, whose real name is
+/// the stripped one.
+fn is_plugin_file(name: &Path, contents: &Path) -> bool {
+    match extension_of(name) {
+        Some(extension) => PLUGIN_EXTENSIONS.contains(&extension.as_str()) || has_shebang(contents),
+        None => has_shebang(contents) || is_executable(contents),
+    }
+}
+
+/// Whether an install would be discovered, from the name and bytes that are not
+/// on disk yet.
+///
+/// The same rule as `is_plugin_file`, with one difference: the installer always
+/// writes an executable file, so a name without an extension is accepted here
+/// where discovery would have to read the bit.
+pub fn staged_is_plugin(name: &str, bytes: &[u8]) -> bool {
+    match extension_of(Path::new(name)) {
+        Some(extension) => {
+            PLUGIN_EXTENSIONS.contains(&extension.as_str()) || bytes.starts_with(b"#!")
+        }
+        None => true,
+    }
+}
+
 pub fn discover(config: &Config) -> Vec<Plugin> {
     let mut plugins = Vec::new();
     let mut seen = HashSet::new();
@@ -114,7 +194,7 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
             config,
             overrides: &crate::config::Overrides::new(&config.overrides),
         };
-        walk(&discovery, &root, 0, &mut seen, &mut plugins);
+        scan_root(&discovery, &root, &mut seen, &mut plugins);
     }
     plugins.sort_by(|a, b| {
         a.name
@@ -170,28 +250,27 @@ struct Discovery<'a> {
     overrides: &'a crate::config::Overrides,
 }
 
-fn walk(
+/// Scan one plugin directory.
+///
+/// The directory holds plugins and nothing else: a package directory (one with
+/// `plugin.*`) is a plugin, a file whose name declares it (see
+/// `is_plugin_file`) is a plugin, and everything else — a picture a row draws, a
+/// helper script, a folder of assets, a document — is left alone. Walking into
+/// plain directories is what turned an `assets/` folder and a `tools/` folder
+/// into a tray full of failing items, and no reference host scans deeper than
+/// the folder it was pointed at.
+fn scan_root(
     discovery: &Discovery<'_>,
-    dir: &Path,
-    depth: usize,
+    root: &Path,
     seen: &mut HashSet<PathBuf>,
     plugins: &mut Vec<Plugin>,
 ) {
-    let root = discovery.root;
-    let ignore = discovery.ignore;
-    if depth >= MAX_WALK_DEPTH {
-        log::warn!(
-            "{}: directory nesting too deep; not descending",
-            dir.display()
-        );
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        log::warn!("cannot read directory {}", dir.display());
+    let Ok(entries) = fs::read_dir(root) else {
+        log::warn!("cannot read directory {}", root.display());
         return;
     };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -202,43 +281,44 @@ fn walk(
             continue;
         }
         let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let relative_match = relative.to_string_lossy().replace('\\', "/");
-        if ignore.iter().any(|glob| glob.is_match(&relative_match)) {
+        let relative_match = name_str.replace('\\', "/");
+        if discovery
+            .ignore
+            .iter()
+            .any(|glob| glob.is_match(&relative_match))
+        {
             continue;
         }
-        let is_dir = path.is_dir();
-        if is_dir {
-            if name_str.ends_with(".swiftbar") {
+        if path.is_dir() {
+            if name_str.ends_with(".swiftbar") || is_bundle_dir(&path) {
                 if let Some(plugin) = load_bundle(&path, discovery) {
                     if seen.insert(PathBuf::from(&plugin.id)) {
                         plugins.push(plugin);
                     }
                 }
-                continue;
+            } else {
+                log::debug!(
+                    "{}: a directory without a plugin.* entry; kept as assets",
+                    path.display()
+                );
             }
-            let canonical = match path.canonicalize() {
-                Ok(path) => path,
-                Err(e) => {
-                    log::warn!("cannot resolve {}: {e}", path.display());
-                    continue;
-                }
-            };
-            if !seen.insert(canonical.clone()) {
-                continue;
-            }
-            walk(discovery, &canonical, depth + 1, seen, plugins);
             continue;
         }
         if name_str.ends_with(".vars.json") || name_str.ends_with(".off") {
             continue;
         }
-        // Only a regular file is a plugin. A FIFO would block `open` until a
-        // writer appears — discovery runs on the UI thread — a socket never holds
-        // output, and a device file has no business here.
-        let regular = std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file());
-        if !regular {
+        // A FIFO would block `open` until a writer appears — discovery runs on
+        // the UI thread — a socket never holds output, and a device file has no
+        // business here. `is_file` follows symlinks, as discovery does.
+        if !path.is_file() {
             log::warn!("{}: not a regular file; skipped", path.display());
+            continue;
+        }
+        if !is_plugin_file(&path, &path) {
+            log::debug!(
+                "{}: not a plugin; kept as an asset outside the tray",
+                path.display()
+            );
             continue;
         }
         if let Some(plugin) = load_file(&path, discovery) {
@@ -276,34 +356,48 @@ fn load_bundle(path: &Path, discovery: &Discovery<'_>) -> Option<Plugin> {
     {
         return None;
     }
-    let mut candidates: Vec<PathBuf> = fs::read_dir(&canonical)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !n.starts_with('.') && n.starts_with("plugin.") && p.is_file())
-        })
-        .collect();
-    candidates.sort();
-    let Some(entry) = candidates.first() else {
+    let Some(entry) = bundle_entry(&canonical) else {
         log::warn!("{}: bundle has no plugin.* entry", canonical.display());
         return None;
     };
-    let is_symlink = fs::symlink_metadata(entry)
+    let is_symlink = fs::symlink_metadata(&entry)
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false);
     if !is_symlink {
-        prepare_executable(entry, discovery.config.auto_chmod);
+        prepare_executable(&entry, discovery.config.auto_chmod);
     }
     build_plugin(
         canonical.clone(),
         Some(canonical),
         root.to_path_buf(),
-        entry.clone(),
+        entry,
         path,
     )
+}
+
+/// The script a package directory runs: its lexicographically first non-hidden
+/// `plugin.*` regular file.
+pub(crate) fn bundle_entry(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.starts_with('.') && name.starts_with("plugin."))
+                && path.is_file()
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// Whether `path` is a package directory: a directory holding a `plugin.*`
+/// entry. The `.swiftbar` suffix is optional, so a directory SwiftBar would
+/// call a package is one here with or without it.
+pub(crate) fn is_bundle_dir(path: &Path) -> bool {
+    path.is_dir() && bundle_entry(path).is_some()
 }
 
 fn build_plugin(
@@ -348,7 +442,7 @@ fn build_plugin(
 }
 
 #[cfg(unix)]
-fn prepare_executable(path: &Path, auto_chmod: bool) {
+pub(crate) fn prepare_executable(path: &Path, auto_chmod: bool) {
     use std::os::unix::fs::PermissionsExt;
     if !auto_chmod {
         return;
@@ -372,7 +466,7 @@ fn prepare_executable(path: &Path, auto_chmod: bool) {
 /// Marking a plugin executable is a Unix concern: elsewhere the platform
 /// decides how a script runs, so the flag is accepted and ignored.
 #[cfg(not(unix))]
-fn prepare_executable(path: &Path, auto_chmod: bool) {
+pub(crate) fn prepare_executable(path: &Path, auto_chmod: bool) {
     let _ = (path, auto_chmod);
 }
 
@@ -483,6 +577,23 @@ pub fn environment_key(display_path: &Path) -> String {
     name_parts(display_path).0
 }
 
+/// The directory name a package carries: the name, its interval, an optional
+/// `.swiftbar` suffix, and `.disabled` when it is switched off.
+fn package_name(name: &str, interval: &str, swiftbar: bool, enabled: bool) -> String {
+    let mut target = name.to_string();
+    if !interval.is_empty() {
+        target.push('.');
+        target.push_str(interval);
+    }
+    if swiftbar {
+        target.push_str(".swiftbar");
+    }
+    if !enabled {
+        target.push_str(".disabled");
+    }
+    target
+}
+
 /// The file-name spelling of an interval, as `parse_interval_component` reads it.
 fn format_interval_component(duration: Duration) -> String {
     let millis = duration.as_millis().max(1) as u64;
@@ -538,20 +649,27 @@ pub fn apply_edit(
     if let Some(stripped) = stem.strip_suffix(".disabled") {
         stem = stripped.to_string();
     }
-    let extension = match stem.rfind('.') {
-        Some(index) if index > 0 && parse_interval_component(&stem[index + 1..]).is_none() => {
-            stem[index..].to_string()
-        }
-        _ => String::new(),
-    };
-    let mut target_name = if interval.is_empty() {
-        format!("{name}{extension}")
+    let target_name = if path.is_dir() {
+        // A package's name is its directory name: the interval lives in the
+        // name, and the `.swiftbar` suffix stays only where it already was.
+        package_name(name, interval, stem.ends_with(".swiftbar"), enabled)
     } else {
-        format!("{name}.{interval}{extension}")
+        let extension = match stem.rfind('.') {
+            Some(index) if index > 0 && parse_interval_component(&stem[index + 1..]).is_none() => {
+                stem[index..].to_string()
+            }
+            _ => String::new(),
+        };
+        let mut target_name = if interval.is_empty() {
+            format!("{name}{extension}")
+        } else {
+            format!("{name}.{interval}{extension}")
+        };
+        if !enabled {
+            target_name.push_str(".disabled");
+        }
+        target_name
     };
-    if !enabled {
-        target_name.push_str(".disabled");
-    }
     let target = path.with_file_name(&target_name);
     if target == path {
         return Ok(path.to_path_buf());
@@ -592,12 +710,8 @@ pub fn load_one(path: &Path, config: &Config) -> Result<Plugin> {
         bail!("{}: disabled by configuration override", path.display());
     }
     if metadata.is_dir() {
-        if !canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".swiftbar"))
-        {
-            bail!("{}: not a .swiftbar bundle", canonical.display());
+        if !is_bundle_dir(&canonical) {
+            bail!("{}: not a plugin directory", canonical.display());
         }
         load_bundle(path, &discovery)
             .ok_or_else(|| anyhow::anyhow!("{}: cannot load bundle", canonical.display()))
@@ -649,49 +763,6 @@ pub struct DisabledPlugin {
     /// mapping uses.
     pub name_part: String,
     pub path: PathBuf,
-}
-
-/// Add a plugin file to the managed plugin directory (the first configured
-/// root). A file already inside a configured root is returned unchanged.
-pub fn add_plugin(path: &Path, plugin_dirs: &[PathBuf], auto_chmod: bool) -> Result<PathBuf> {
-    // Keep the name the user picked: the interval lives in it. Canonicalising
-    // first would copy a symlink's target name and silently drop the timer.
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if file_name.is_empty() {
-        bail!("{}: not a plugin path", path.display());
-    }
-    let source = path
-        .canonicalize()
-        .with_context(|| format!("cannot resolve {}", path.display()))?;
-    if !source.is_file() {
-        bail!("{}: not a plugin file", path.display());
-    }
-    if file_name.ends_with(".vars.json")
-        || file_name.ends_with(".off")
-        || file_name.ends_with(".disabled")
-    {
-        bail!("{}: not a plugin file name", path.display());
-    }
-    if is_inside(&source, plugin_dirs) {
-        return Ok(source);
-    }
-    let target_dir = plugin_dirs
-        .first()
-        .cloned()
-        .unwrap_or_else(crate::platform::default_plugin_dir);
-    crate::fsutil::create_private_dir(&target_dir)
-        .with_context(|| format!("cannot create {}", target_dir.display()))?;
-    let target = target_dir.join(&file_name);
-    if target.exists() {
-        bail!("plugin already exists: {}", target.display());
-    }
-    fs::copy(&source, &target)
-        .with_context(|| format!("cannot copy {} to {}", source.display(), target.display()))?;
-    prepare_executable(&target, auto_chmod);
-    Ok(target)
 }
 
 /// Delete a plugin file or bundle. Refuses paths outside the configured roots.
@@ -752,7 +823,7 @@ pub fn enable_plugin(path: &Path, plugin_dirs: &[PathBuf]) -> Result<PathBuf> {
 }
 
 /// True when `path` is inside one of the configured plugin roots.
-fn is_inside(path: &Path, plugin_dirs: &[PathBuf]) -> bool {
+pub(crate) fn is_inside(path: &Path, plugin_dirs: &[PathBuf]) -> bool {
     plugin_dirs.iter().any(|dir| {
         dir.canonicalize()
             .map(|root| path.starts_with(root))
@@ -802,18 +873,15 @@ fn ensure_inside(path: &Path, plugin_dirs: &[PathBuf], action: &str) -> Result<(
 /// Disabled plugins: files and bundles renamed with a `.disabled` suffix.
 pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
     let mut disabled = Vec::new();
-    let mut visited = HashSet::new();
     for root in &config.plugin_dirs {
-        let root = match canonical_root(root) {
-            Some(path) => path,
-            None => continue,
+        let Some(root) = canonical_root(root) else {
+            continue;
         };
-        visited.insert(root.clone());
-        // A nested root is walked too: it has its own `.swiftbarignore`, so the
-        // outer pass may have filtered entries it allows. Duplicates are
-        // removed below.
+        // The same one level `discover` reads, so the two lists agree: a file is
+        // listed when its name (with the suffix removed) is a plugin name, and a
+        // directory only when it is a package.
         let ignore = load_ignore(&root);
-        walk_disabled(&root, &root, &ignore, 0, &mut visited, &mut disabled);
+        scan_disabled(&root, &ignore, &mut disabled);
     }
     let mut seen_paths = HashSet::new();
     disabled.retain(|entry| seen_paths.insert(entry.path.clone()));
@@ -826,25 +894,10 @@ pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
     disabled
 }
 
-/// Walking follows symlinks, so visited canonical directories and a depth cap
-/// stop a directory loop from recursing until the stack overflows.
-fn walk_disabled(
-    root: &Path,
-    dir: &Path,
-    ignore: &[globset::GlobMatcher],
-    depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    disabled: &mut Vec<DisabledPlugin>,
-) {
-    if depth >= MAX_WALK_DEPTH {
-        log::warn!(
-            "{}: directory nesting too deep; not descending",
-            dir.display()
-        );
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        log::warn!("cannot read directory {}", dir.display());
+/// Collect the `.disabled` entries of one plugin directory.
+fn scan_disabled(root: &Path, ignore: &[globset::GlobMatcher], disabled: &mut Vec<DisabledPlugin>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        log::warn!("cannot read directory {}", root.display());
         return;
     };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
@@ -855,29 +908,34 @@ fn walk_disabled(
         if name_str.starts_with('.') {
             continue;
         }
-        let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let relative_match = relative.to_string_lossy().replace('\\', "/");
+        let relative_match = name_str.replace('\\', "/");
         if ignore.iter().any(|glob| glob.is_match(&relative_match)) {
             continue;
         }
-        if let Some(stripped) = name_str.strip_suffix(".disabled") {
-            let name = stripped.split('.').next().unwrap_or_default().to_string();
-            let name_part = environment_key(&path);
-            disabled.push(DisabledPlugin {
-                name,
-                name_part,
-                path,
-            });
+        let Some(stripped) = name_str.strip_suffix(".disabled") else {
+            continue;
+        };
+        let path = entry.path();
+        // A disabled directory is a plugin only when it carries a package entry,
+        // and a disabled file only when the name it would have back is a plugin
+        // name: an asset renamed by accident is not a plugin waiting to return.
+        let named = Path::new(stripped);
+        let is_plugin = if path.is_dir() {
+            is_bundle_dir(&path)
+        } else {
+            is_plugin_file(named, &path)
+        };
+        if !is_plugin {
+            log::debug!("{}: not a disabled plugin", path.display());
             continue;
         }
-        if path.is_dir() {
-            if let Ok(canonical) = path.canonicalize() {
-                if visited.insert(canonical.clone()) {
-                    walk_disabled(root, &canonical, ignore, depth + 1, visited, disabled);
-                }
-            }
-        }
+        let name = stripped.split('.').next().unwrap_or_default().to_string();
+        let name_part = environment_key(named);
+        disabled.push(DisabledPlugin {
+            name,
+            name_part,
+            path,
+        });
     }
 }
 
@@ -980,6 +1038,25 @@ pub fn effective_variables(plugin: &Plugin) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::staged_is_plugin;
+
+    /// An install that discovery would ignore must be refused rather than
+    /// reported as added: a `.md` or a shebang-less `.js` is an asset, and the
+    /// window would show a success line for a plugin that never appears.
+    #[test]
+    fn an_install_is_a_plugin_only_when_its_name_says_so() {
+        assert!(staged_is_plugin("status.1m.sh", b"echo hi\n"));
+        assert!(staged_is_plugin(
+            "talk.applescript",
+            b"#!/usr/bin/osascript\ndisplay dialog\n"
+        ));
+        assert!(!staged_is_plugin("bare.applescript", b"display dialog\n"));
+        assert!(staged_is_plugin("status.py", b"#!/usr/bin/env python3\n"));
+        assert!(staged_is_plugin("compiled", b"\x7fELF"));
+        assert!(!staged_is_plugin("notes.md", b"# notes\n"));
+        assert!(!staged_is_plugin("quiet.js", b"console.log(1)\n"));
+    }
+
     use super::*;
 
     #[test]

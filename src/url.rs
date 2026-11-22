@@ -36,9 +36,10 @@ pub enum Command {
         state: Option<bool>,
     },
     AddPlugin {
-        /// The file name for inline content; `None` derives it from the URL.
+        /// The name for inline content or a package; `None` derives it from the
+        /// source.
         name: Option<String>,
-        source: PluginSource,
+        sources: PluginSources,
     },
     Notify(Notification),
     SetEphemeralPlugin {
@@ -55,6 +56,44 @@ pub enum PluginSource {
     Url(String),
     /// The script itself, in the URL's `content` parameter.
     Content(String),
+}
+
+/// What an `addplugin` command installs: one thing, or several files that
+/// together form a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginSources {
+    Single(PluginSource),
+    /// `src1`, `src2`, … in the order they were written.
+    Files(Vec<String>),
+}
+
+impl PluginSources {
+    /// The inline body, when the command carried one.
+    pub fn content(&self) -> Option<&str> {
+        match self {
+            Self::Single(PluginSource::Content(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The first http(s) source: the one whose URL names the package when the
+    /// command names no other.
+    pub fn first_url(&self) -> Option<&str> {
+        match self {
+            Self::Single(PluginSource::Url(src)) => Some(src),
+            Self::Single(PluginSource::Content(_)) => None,
+            Self::Files(sources) => sources.first().map(String::as_str),
+        }
+    }
+
+    /// Every http(s) source, in order.
+    pub fn urls(&self) -> Vec<&str> {
+        match self {
+            Self::Single(PluginSource::Url(src)) => vec![src.as_str()],
+            Self::Single(PluginSource::Content(_)) => Vec::new(),
+            Self::Files(sources) => sources.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 /// The script of an ephemeral plugin, inline or downloaded.
@@ -138,19 +177,66 @@ fn set_plugin_enabled(params: &Params, verb: &str, state: Option<bool>) -> Resul
     Ok(Command::SetPluginEnabled { name, state })
 }
 
+/// Most files one `addplugin` URL may name.
+const MAX_SOURCES: usize = 32;
+
 fn add_plugin(params: &Params) -> Result<Command, String> {
     let src = params.non_empty("src");
     let content = params.non_empty("content");
     if src.is_some() && content.is_some() {
-        return Err("addplugin takes ?src= or ?content=, not both".to_string());
+        return Err("addplugin takes ?src= or ?name=&content=, not both".to_string());
+    }
+    // `src1`, `src2`, … are the files of one package, ordered by their number
+    // and not by the order the query string happens to carry them.
+    let mut numbered: Vec<(u64, &String)> = params
+        .map
+        .iter()
+        .filter_map(|(key, value)| {
+            let digits = key.strip_prefix("src")?;
+            if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+                return None;
+            }
+            Some((digits.parse::<u64>().ok()?, value))
+        })
+        .collect();
+    numbered.sort_by_key(|(number, _)| *number);
+
+    if src.is_some() && !numbered.is_empty() {
+        return Err("addplugin takes ?src= or ?src1…?srcN=, not all".to_string());
+    }
+    if !numbered.is_empty() {
+        if content.is_some() {
+            return Err("addplugin takes ?content= or ?src1…?srcN=, not all".to_string());
+        }
+        if numbered.len() > MAX_SOURCES {
+            return Err(format!("addplugin takes at most {MAX_SOURCES} sources"));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut sources = Vec::with_capacity(numbered.len());
+        for (_, raw) in numbered {
+            let raw = raw.trim().to_string();
+            if !is_http_url(&raw) {
+                return Err("addplugin needs ?src=http(s)://…".to_string());
+            }
+            let name = name_from_url(&raw);
+            if seen.contains(&name) {
+                return Err("two sources name the same file".to_string());
+            }
+            seen.push(name);
+            sources.push(raw);
+        }
+        return Ok(Command::AddPlugin {
+            name: params.non_empty("name"),
+            sources: PluginSources::Files(sources),
+        });
     }
     if let Some(src) = src {
         if !is_http_url(&src) {
             return Err("addplugin needs ?src=http(s)://…".to_string());
         }
         return Ok(Command::AddPlugin {
-            name: None,
-            source: PluginSource::Url(src),
+            name: params.non_empty("name"),
+            sources: PluginSources::Single(PluginSource::Url(src)),
         });
     }
     if let Some(content) = content {
@@ -165,7 +251,7 @@ fn add_plugin(params: &Params) -> Result<Command, String> {
         }
         return Ok(Command::AddPlugin {
             name: Some(name),
-            source: PluginSource::Content(content),
+            sources: PluginSources::Single(PluginSource::Content(content)),
         });
     }
     Err("addplugin needs ?src=http(s)://… or ?name=&content=".to_string())
@@ -211,6 +297,11 @@ fn set_ephemeral_plugin(params: &Params) -> Result<Command, String> {
         Some(src) => {
             if !is_http_url(src.trim()) {
                 return Err("setephemeralplugin needs ?src=http(s)://…".to_string());
+            }
+            // An ephemeral plugin is written as one file and removed when the
+            // tray stops, so a package has nowhere to live.
+            if crate::package::is_zip_source(src.trim()) {
+                return Err("an ephemeral plugin is one file".to_string());
             }
             EphemeralBody::Url(src.trim().to_string())
         }
@@ -396,6 +487,12 @@ fn clamp(value: &str, limit: usize) -> String {
 /// One agent per call, so a hung server cannot hold a pooled connection open
 /// behind a later command, and one global deadline bounds the whole exchange.
 pub fn download(src: &str) -> Result<Vec<u8>, String> {
+    download_with_limit(src, MAX_PLUGIN_BYTES)
+}
+
+/// `download` with a caller's own cap: a package archive, or one file of a
+/// package, is allowed to be larger than a single script.
+pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build();
@@ -407,29 +504,29 @@ pub fn download(src: &str) -> Result<Vec<u8>, String> {
     if response
         .body()
         .content_length()
-        .is_some_and(|len| len > MAX_PLUGIN_BYTES as u64)
+        .is_some_and(|len| len > limit as u64)
     {
-        return Err(format!("plugin is larger than {MAX_PLUGIN_BYTES} bytes"));
+        return Err(format!("the download is larger than {limit} bytes"));
     }
     // One byte past the limit, so a body that did not announce its size is
     // caught as well.
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(MAX_PLUGIN_BYTES as u64 + 1)
+        .limit(limit as u64 + 1)
         .read_to_vec()
         .map_err(|e| match e {
             // The reader stops with its own error at the limit, which is not a
             // read failure: say what actually happened.
             ureq::Error::BodyExceedsLimit(_) => {
-                format!("plugin is larger than {MAX_PLUGIN_BYTES} bytes")
+                format!("the download is larger than {limit} bytes")
             }
             other => format!("cannot read {src}: {other}"),
         })?;
     // A body of exactly one byte past the limit reads to the end without an
     // error, so its length is still checked.
-    if bytes.len() > MAX_PLUGIN_BYTES {
-        return Err(format!("plugin is larger than {MAX_PLUGIN_BYTES} bytes"));
+    if bytes.len() > limit {
+        return Err(format!("the download is larger than {limit} bytes"));
     }
     Ok(bytes)
 }
@@ -1008,7 +1105,9 @@ mod tests {
             parse("trayscripter://addplugin/?name=inline.5m.sh&content=%23!%2Fbin%2Fsh%0Aecho%20Inline"),
             Ok(Command::AddPlugin {
                 name: Some("inline.5m.sh".into()),
-                source: crate::url::PluginSource::Content("#!/bin/sh\necho Inline".into()),
+                sources: crate::url::PluginSources::Single(crate::url::PluginSource::Content(
+                    "#!/bin/sh\necho Inline".into()
+                )),
             })
         );
         // A path is not a verb, and neither is a verb with something after it.

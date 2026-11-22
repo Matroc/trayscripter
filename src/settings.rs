@@ -94,6 +94,10 @@ text-overflow:ellipsis}
 aside .item:hover{background:var(--panel)}
 aside .item[aria-selected=true]{background:var(--accent);color:#fff}
 aside .item .marker{display:inline-block;width:1em;color:var(--muted)}
+/* A failing plugin and a plugin whose output the parser had to correct are
+   told apart at a glance, the same way the management menu draws them. */
+aside .item .marker.error{color:var(--error)}
+aside .item .marker.warning{color:var(--warn)}
 aside .item[aria-selected=true] .marker{color:#fff}
 aside .item .interval{color:var(--muted);font-size:calc(11 * var(--u))}
 aside .item[aria-selected=true] .interval{color:#eef}
@@ -144,6 +148,14 @@ pre.fill{flex:1;max-height:none;min-height:calc(120 * var(--u))}
 border-radius:calc(6 * var(--u));padding:calc(8 * var(--u));margin:0 0 calc(10 * var(--u));
 font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));white-space:pre-wrap;
 overflow-wrap:anywhere}
+table.vars{width:100%;border-collapse:collapse}
+table.vars td{padding:calc(3 * var(--u)) 0}
+.confirm-danger{border:calc(2 * var(--u)) solid var(--error);background:color-mix(in srgb, var(--error) 12%, transparent);
+padding:calc(8 * var(--u));border-radius:calc(4 * var(--u));font-weight:600;margin:0 0 calc(10 * var(--u))}
+.file-list{width:100%;border-collapse:collapse;margin:0 0 calc(10 * var(--u))}
+.file-list td,.file-list th{padding:calc(4 * var(--u)) calc(8 * var(--u)) calc(4 * var(--u)) 0;
+border-bottom:calc(1 * var(--u)) solid var(--line);text-align:left}
+.file-list td:first-child{font-family:ui-monospace,monospace}
 .logs-view{display:flex;flex-direction:column;gap:calc(6 * var(--u));flex:1;min-height:0;padding:calc(12 * var(--u)) calc(16 * var(--u))}
 .logs-view pre{flex:1;min-height:calc(120 * var(--u));max-height:none;overflow:auto;margin:0}
 /* The tray icon is a transparent PNG in the theme's text colour, so it needs a
@@ -275,6 +287,9 @@ const state = {
   // The prompt an external URL is waiting on. A window gets it from the
   // snapshot; a browser page gets it from the URL and asks for it directly.
   confirmId: confirmParam,
+  // The prompt was opened from this page (`Add plugin…`/`Add package…`), so
+  // answering it returns here instead of showing a tab's "done" card.
+  confirmInPage: false,
   confirmSummary: null,
   confirmBody: null,        // {id, text} once the code arrived
   confirmName: null,        // {id, value, valid, taken, checking, timer}
@@ -294,7 +309,7 @@ const SETTINGS_FIELDS = [
   ["timeout_secs", "Timeout", "narrow", "seconds a plugin run may take", null, null],
   ["auto_chmod", "Executable bit", "toggle", "set it on plugin files that lack it", null, ["linux", "macos"]],
   ["log_level", "Log level", "choice", "detail kept in the session log", LEVELS, null],
-  ["always_show_app_tray", "App tray icon", "toggle", "always show the gear icon", null, null],
+  ["always_show_app_tray", "App tray icon", "toggle", "always show the trayscripter icon", null, null],
   ["run_at_startup", "Run at startup", "toggle",
     "start trayscripter when the desktop session starts; leave it off when a service manager already starts the tray", null, null],
   ["url_access", "URL access", "choice",
@@ -309,6 +324,8 @@ const SETTINGS_FIELDS = [
     ["auto", "layer-shell", "fullscreen", "x11"], ["linux"]],
   ["menu_shadow", "Menu shadow", "choice", "auto gives the panels a shadow everywhere except macOS, whose transparent windows draw a hairline at a faint shadow's edge; on always, off never",
     ["auto", "on", "off"], null],
+  ["hide_empty_icon_column", "Hide empty icon column", "toggle",
+    "let a rich menu drop the column it keeps for checkmarks and icons when a panel has neither", null, null],
   ["webview_devtools", "Developer tools", "toggle", "open the web engine's inspector", null, null]
 ];
 
@@ -813,7 +830,7 @@ function loadConfirmation(id) {
     state.confirmLoading = null;
     if (!body.confirmation) return;   // still being fetched
     state.confirmSummary = body.confirmation.summary;
-    state.confirmBody = { id, text: body.confirmation.body };
+    state.confirmBody = { id, text: body.confirmation.body, files: body.confirmation.files || [] };
     seedConfirmName(body.confirmation.summary);
     // The pane is being built when this was asked for from one, so it is
     // rebuilt after the build returns.
@@ -843,7 +860,7 @@ async function pollConfirm() {
     && state.confirmBody.text === confirmation.body
     && state.confirmSummary && state.confirmSummary.id === confirmation.summary.id;
   state.confirmSummary = confirmation.summary;
-  state.confirmBody = { id: state.confirmId, text: confirmation.body };
+  state.confirmBody = { id: state.confirmId, text: confirmation.body, files: confirmation.files || [] };
   seedConfirmName(confirmation.summary);
   // A poll every half second must not take the caret out of the name field.
   if (!same) render(true);
@@ -863,6 +880,12 @@ function seedConfirmName(summary) {
   };
 }
 
+/* The extensions a single-file plugin is written with. A name without one is a
+   package, which is a directory (src/package.rs, SCRIPT_EXTENSIONS). */
+function isScriptName(name) {
+  return /\.(sh|bash|zsh|py|rb|js|ts|mjs|pl|php|swift)$/i.test(String(name || ""));
+}
+
 /* Ask whether the typed name is one the writer would take, and whether a
    plugin already sits there. The verdict is written into the pane in place: a
    re-render would take the caret out of the field being typed in. */
@@ -875,7 +898,10 @@ function checkConfirmName() {
   send({
     type: "plugin_name",
     name: name.value,
-    ephemeral: Boolean(summary && summary.kind === "ephemeral")
+    ephemeral: Boolean(summary && summary.kind === "ephemeral"),
+    // A package is a directory, whose name rule is the installer's, not a
+    // script's: spaces and parentheses are fine there and refused here.
+    package: Boolean(summary) && !isScriptName(name.value)
   }).then((body) => {
     name.checking = false;
     name.valid = Boolean(body.valid);
@@ -935,7 +961,10 @@ async function resolveConfirmation(accept) {
     state.confirmError = e.message;
     // The window keeps the sentence after the prompt is gone; a browser tab has
     // nowhere else to put it than the prompt's own pane.
-    if (!state.confirmId) state.error = e.message;
+    if (!state.confirmId || state.confirmInPage) {
+      state.error = e.message;
+      forgetInPagePrompt();
+    }
     render(true);
     return;
   }
@@ -944,13 +973,28 @@ async function resolveConfirmation(accept) {
   state.confirmBody = null;
   state.confirmName = null;
   state.confirmLoading = null;
-  if (state.confirmId) {
+  if (state.confirmId && !state.confirmInPage) {
+    // A browser tab for one prompt has nothing else to show.
     state.confirmDone = { accept, message };
     render(true);
     return;
   }
+  // The prompt was opened from this page, or in the window: it is gone and the
+  // plugin list comes back.
+  forgetInPagePrompt();
   setStatus(message);
   await poll();
+}
+
+/* Answering a prompt the page opened itself returns to the page, not to a
+   browser tab's "done" card, so the prompt state is dropped while the poll
+   keeps running. */
+function forgetInPagePrompt() {
+  state.confirmInPage = false;
+  state.confirmId = null;
+  state.confirmSummary = null;
+  state.confirmBody = null;
+  state.confirmLoading = null;
 }
 
 /* The prompt itself: what it does, the warnings, the name, the whole source,
@@ -1017,6 +1061,7 @@ function confirmationView() {
     wrap.append(row);
   }
 
+  const files = (state.confirmBody && state.confirmBody.files) || [];
   if (summary.kind === "variables") {
     // A variables prompt carries no code: the answer to its request is what
     // tells the pane the prompt is ready to answer.
@@ -1025,11 +1070,53 @@ function confirmationView() {
     wrap.append(el("div", "hint", "Fetching the plugin…"));
     if (!summary.preparing) loadConfirmation(summary.id);
   } else {
-    wrap.append(el("div", "hint", "the plugin's source, exactly as it will be installed"));
-    const source = el("pre", "confirm-source");
-    source.id = "confirm-source";
-    source.textContent = state.confirmBody.text;
-    wrap.append(source);
+    if (summary.danger) {
+      const danger = el("div", "confirm-danger",
+        (summary.warnings || []).filter((warning) => warning.indexOf("is not text") >= 0)[0]
+          || "This package ships files that are not text or images.");
+      danger.id = "confirm-danger";
+      wrap.append(danger);
+    }
+    if ((summary.files || []).length > 1) {
+      const table = el("table", "file-list");
+      table.id = "confirm-files";
+      const headRow = el("tr");
+      headRow.append(el("th", null, "File"), el("th", null, "Size"), el("th", null, "Kind"));
+      table.append(headRow);
+      for (const file of summary.files) {
+        const row = el("tr");
+        row.append(el("td", null, file.path),
+          el("td", null, humanBytes(file.bytes)),
+          el("td", null, file.kind));
+        table.append(row);
+      }
+      wrap.append(table);
+    }
+    // One block per readable file, and a picture where there is one.
+    for (const file of files) {
+      if (file.image) {
+        const picture = document.createElement("img");
+        picture.className = "preview";
+        picture.src = file.image;
+        picture.alt = file.path;
+        const frame = el("div", "preview-box");
+        frame.append(picture);
+        wrap.append(el("div", "hint", file.path), frame);
+      }
+      if (file.text !== null && file.text !== undefined) {
+        wrap.append(el("div", "hint", file.path + (file.truncated ? " (first 16 KiB)" : "")));
+        const source = el("pre", "confirm-source");
+        source.id = "confirm-source";
+        source.textContent = file.text;
+        wrap.append(source);
+      }
+    }
+    if (!files.length && state.confirmBody.text) {
+      const source = el("pre", "confirm-source");
+      source.id = "confirm-source";
+      source.textContent = state.confirmBody.text;
+      wrap.append(source);
+    }
   }
 
   if (summary.kind === "variables") {
@@ -1268,6 +1355,33 @@ function refreshTab() {
 
 /* ---------- plugins tab ---------- */
 
+/* A byte count a reader can judge: the prompt lists files, and "412 KiB" says
+   more about what is being installed than a number of digits. */
+function humanBytes(bytes) {
+  const size = Number(bytes) || 0;
+  if (size < 1024) return size + " B";
+  if (size < 1024 * 1024) return Math.round(size / 1024) + " KiB";
+  return (size / (1024 * 1024)).toFixed(1) + " MiB";
+}
+
+/* What adding a plugin did: a prompt to answer, or a sentence to show. */
+async function afterAdd(reply) {
+  if (reply && reply.type === "confirming") {
+    // The prompt lives in the page, so the page asks for it rather than
+    // waiting for its poll: the reader is already looking here.
+    state.confirmInPage = true;
+    state.confirmId = reply.id;
+    state.confirmSummary = null;
+    state.confirmBody = null;
+    state.confirmDone = null;
+    state.confirmError = null;
+    loadConfirmation(reply.id);
+    return;
+  }
+  setStatus(reply && reply.message);
+  await poll();
+}
+
 function pluginsView() {
   const wrap = el("div");
   wrap.style.cssText = "display:flex;flex-direction:column;flex:1;min-height:0";
@@ -1277,8 +1391,13 @@ function pluginsView() {
     const body = await send({ type: "pick_file" });
     if (!body.path) return;
     const added = await send({ type: "add_plugin", path: body.path });
-    setStatus(added.message);
-    await poll();
+    await afterAdd(added);
+  }));
+  toolbar.append(button("Add package…", async () => {
+    const body = await send({ type: "pick_directory" });
+    if (!body.path) return;
+    const added = await send({ type: "add_plugin", path: body.path });
+    await afterAdd(added);
   }));
   toolbar.append(button("Reload plugins", async () => {
     const body = await send({ type: "reload_plugins" });
@@ -1308,17 +1427,35 @@ function refreshPlugins() {
   return changed;
 }
 
+/* A plugin's state as the list shows it: an error glyph when the last run
+   failed, a warning glyph when the parser reported diagnostics, a dot while it
+   runs. */
+function pluginStatus(plugin) {
+  const diagnostics = (plugin.output && plugin.output.diagnostics) || [];
+  if (plugin.error) return { glyph: "\u2715", className: "marker error", title: "the last run failed" };
+  if (diagnostics.length) {
+    return {
+      glyph: "\u26a0",
+      className: "marker warning",
+      title: diagnostics.length + (diagnostics.length === 1 ? " diagnostic" : " diagnostics")
+    };
+  }
+  if (plugin.running) return { glyph: "*", className: "marker", title: "running" };
+  return { glyph: " ", className: "marker", title: "" };
+}
+
 function pluginRows() {
   const box = el("div");
   if (!state.snapshot) return box;
   const rows = state.snapshot.plugins.map((plugin) => {
-    const marker = plugin.error ? "!" : plugin.running ? "*" : " ";
+    const status = pluginStatus(plugin);
     const row = el("button", "item");
     row.type = "button";
     row.id = "plugin-row-" + plugin.id;
+    if (status.title) row.title = status.title;
     row.setAttribute("aria-selected", String(Boolean(state.selection
       && state.selection.kind === "enabled" && state.selection.id === plugin.id)));
-    row.append(el("span", "marker", marker));
+    row.append(el("span", status.className, status.glyph));
     row.append(el("span", null, plugin.name));
     if (plugin.interval_secs) row.append(el("span", "interval", " (" + formatInterval(plugin.interval_secs) + ")"));
     row.onclick = () => {
@@ -1920,6 +2057,7 @@ function environmentsView() {
       command: base.command,
       script: base.script,
       path: base.path,
+      vars: (base.vars || []).slice(),
       action_uses_environment: base.action_uses_environment,
       action_command: base.action_command,
       action_script: base.action_script
@@ -2031,6 +2169,7 @@ function environmentDetail() {
   }
   pane.append(presetRow("Environment", visiblePresets(environmentPresets()), environment));
   environmentFields(pane, environment);
+  pane.append(environmentVars(environment));
   pane.append(environmentUsers(environment));
   applySection(pane);
   body.append(pane);
@@ -2043,6 +2182,42 @@ function environmentFields(pane, environment) {
     if (!rowVisible(platforms, environment)) continue;
     settingRow(pane, environment, key, label, kind, description, options);
   }
+}
+
+/* The variables this environment exports, on top of the built-in set. */
+function environmentVars(environment) {
+  const box = el("div");
+  box.append(el("h3", null, "Environment variables"));
+  box.append(el("div", "hint",
+    "Exported to every script this environment runs. Names use letters, digits and underscores; the value is used literally."));
+  if (!environment.vars) environment.vars = [];
+  const table = el("table", "vars");
+  table.id = "environment-vars";
+  const head = el("tr");
+  head.append(el("th", null, "Name"), el("th", null, "Value"), el("th", null, ""));
+  table.append(head);
+  for (const [index, variable] of environment.vars.entries()) {
+    const row = el("tr");
+    const name = el("input", "text mid");
+    name.value = variable.name || "";
+    name.placeholder = "NAME";
+    name.oninput = () => { variable.name = name.value; };
+    const value = el("input", "text wide");
+    value.value = variable.value || "";
+    value.oninput = () => { variable.value = value.value; };
+    row.append(el("td", null, name), el("td", null, value));
+    row.append(el("td", null, button("Remove", () => {
+      environment.vars.splice(index, 1);
+      render(true);
+    })));
+    table.append(row);
+  }
+  box.append(table);
+  box.append(button("Add variable", () => {
+    environment.vars.push({ name: "", value: "" });
+    render(true);
+  }));
+  return box;
 }
 
 /* Which plugins the draft maps here, and which mappings name a plugin that is
@@ -2415,7 +2590,16 @@ function configFrom(form) {
     else config.plugin_environments[key] = value;
   }
   config.environments = (config.environments || []).map((env) => ({
-    ...env, name: String(env.name || "").trim()
+    ...env,
+    name: String(env.name || "").trim(),
+    // A row whose name was never typed is not a variable; the rest reach the
+    // file as the strings the model expects.
+    vars: (env.vars || [])
+      .map((variable) => ({
+        name: String(variable.name || "").trim(),
+        value: String(variable.value || "")
+      }))
+      .filter((variable) => variable.name !== "")
   }));
   const seen = new Set();
   config.environments.forEach((env, index) => {

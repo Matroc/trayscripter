@@ -1,8 +1,8 @@
-# Configuration page: behaviours carried over from the egui window
+# Configuration page: behaviour inventory
 
-The page was brought back to feature parity with the `egui` window it replaced
-(`src/settings.rs` is the page). Every entry is a capability the old window had;
-the page must have it too.
+What the configuration page does, and the invariants its implementation keeps.
+The page is `src/settings.rs`; every entry here is a behaviour the current page
+has, and a behaviour that changes is changed here.
 
 ## Layout
 
@@ -62,7 +62,7 @@ the page must have it too.
   between rows and a tint on hover or keyboard focus. The configuration key is
   the row's tooltip. A toggle carries its sentence beside the box. The rows are: `timeout_secs`, `auto_chmod`, `log_level`,
   `always_show_app_tray`, `tray_compact` (macOS only), `menu_renderer`,
-  `menu_backdrop`, `menu_surface`, `webview_devtools`, and the three scales
+  `menu_backdrop`, `menu_surface`, `hide_empty_icon_column`, `webview_devtools`, and the three scales
   (`tray_scale`, `menu_scale`, `settings_scale`) under their own heading.
 - A `Presentation` heading holds the presentation pair: the preset row, then
   `presentation_command` and `presentation_script` as text areas. A preset fills
