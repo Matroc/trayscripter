@@ -126,7 +126,7 @@ fn sf_symbols_resolve_to_bundled_glyphs() {
 /// an SVG is carried as its own source rather than decoded.
 #[test]
 fn pictures_load_from_paths_and_uris() {
-    use trayscripter::menu::EntryImage;
+    use trayscripter::icons::Image;
     let dir = std::env::temp_dir().join(format!("trayscripter-icons-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let png = dir.join("dot.png");
@@ -143,7 +143,7 @@ fn pictures_load_from_paths_and_uris() {
     let theme = trayscripter::theme::Theme::Light;
     let relative = icons::load_entry_image("dot.png", Some(&dir), theme, [0, 0, 0], false, None)
         .expect("a relative path resolves against the plugin directory");
-    assert!(matches!(relative, EntryImage::Raster(_)));
+    assert!(matches!(relative, Image::Raster(_)));
 
     // The URI a plugin writes is a URL, so it is built as one: `file:///C:/…`
     // on Windows, `file:///tmp/…` on Unix. Formatting `file://` onto a native
@@ -151,7 +151,7 @@ fn pictures_load_from_paths_and_uris() {
     let uri = url::Url::from_file_path(&png).unwrap().to_string();
     let absolute = icons::load_entry_image(&uri, None, theme, [0, 0, 0], false, None)
         .unwrap_or_else(|e| panic!("a file URI is a path ({uri}): {e}"));
-    assert!(matches!(absolute, EntryImage::Raster(_)));
+    assert!(matches!(absolute, Image::Raster(_)));
 
     // A URL encodes what a path cannot carry, so the name is decoded on the way
     // back: this is the form a plugin gets from `Url::from_file_path`.
@@ -161,7 +161,7 @@ fn pictures_load_from_paths_and_uris() {
     assert!(encoded.contains("%20"), "{encoded}");
     let decoded = icons::load_entry_image(&encoded, None, theme, [0, 0, 0], false, None)
         .unwrap_or_else(|e| panic!("a percent-encoded path ({encoded}): {e}"));
-    assert!(matches!(decoded, EntryImage::Raster(_)));
+    assert!(matches!(decoded, Image::Raster(_)));
 
     // On Unix a host names another machine, which this platform cannot turn
     // into a path: the value falls through to the picture decoder and fails.
@@ -180,7 +180,7 @@ fn pictures_load_from_paths_and_uris() {
     );
 
     match icons::load_entry_image("map.svg", Some(&dir), theme, [0, 0, 0], false, None) {
-        Ok(EntryImage::Svg { size, source }) => {
+        Ok(Image::Svg { size, source }) => {
             assert_eq!(size, (32, 20));
             assert!(source.starts_with(b"<svg"));
         }

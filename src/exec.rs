@@ -684,8 +684,10 @@ const SPAWN_BACKOFF: Duration = Duration::from_millis(5);
 /// holds the file open for writing the kernel answers `execve` with `ETXTBSY`
 /// (Linux refuses while this process holds it too; macOS does not). Retrying is
 /// the remedy: the copy goes away as soon as the other child execs.
-pub fn spawn_launcher(command: &mut Command) -> std::io::Result<std::process::Child> {
-    retry_while_busy(|| command.spawn())
+pub fn spawn_launcher(
+    spec: &mut crate::process::ProcessSpec,
+) -> Result<crate::process::Running, crate::process::ProcessError> {
+    retry_while_busy(|| spec.spawn())
 }
 
 /// Run `spawn` until it stops answering `ETXTBSY`, or until `SPAWN_RETRY` has
@@ -697,12 +699,12 @@ pub fn spawn_launcher(command: &mut Command) -> std::io::Result<std::process::Ch
 /// refuses it only when another process holds the write descriptor, so a test
 /// that holds one in its own process proves nothing there.
 fn retry_while_busy(
-    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
-) -> std::io::Result<std::process::Child> {
+    mut spawn: impl FnMut() -> Result<crate::process::Running, crate::process::ProcessError>,
+) -> Result<crate::process::Running, crate::process::ProcessError> {
     let started = std::time::Instant::now();
     loop {
         match spawn() {
-            Err(e)
+            Err(crate::process::ProcessError::Spawn(e))
                 if e.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && started.elapsed() < SPAWN_RETRY =>
             {
@@ -923,6 +925,7 @@ pub fn environment_line(
 #[cfg(all(test, unix))]
 mod tests {
     use super::{retry_while_busy, spawn_launcher, SPAWN_RETRY};
+    use crate::process::{ProcessError, ProcessSpec};
     use std::io::ErrorKind;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -1015,8 +1018,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
             drop(stdin);
         });
-        let mut child = spawn_launcher(&mut Command::new(&script)).expect("the launcher runs");
-        assert!(child.wait().unwrap().success());
+        let mut spec = ProcessSpec::new(Command::new(&script), std::env::temp_dir());
+        let child = spawn_launcher(&mut spec).expect("the launcher runs");
+        assert!(child.wait_timeout(&never()).success());
         releaser.join().unwrap();
         let _ = holder.wait();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1028,15 +1032,18 @@ mod tests {
     #[test]
     fn a_busy_launcher_is_retried_until_it_runs() {
         let attempts = std::cell::Cell::new(0);
-        let mut child = retry_while_busy(|| {
+        let mut spec = ProcessSpec::new(Command::new("true"), std::env::temp_dir());
+        let child = retry_while_busy(|| {
             attempts.set(attempts.get() + 1);
             if attempts.get() < 3 {
-                return Err(std::io::Error::from(ErrorKind::ExecutableFileBusy));
+                return Err(ProcessError::Spawn(std::io::Error::from(
+                    ErrorKind::ExecutableFileBusy,
+                )));
             }
-            Command::new("true").spawn()
+            spec.spawn()
         })
         .expect("the third attempt runs");
-        assert!(child.wait().unwrap().success());
+        assert!(child.wait_timeout(&never()).success());
         assert_eq!(attempts.get(), 3);
     }
 
@@ -1048,9 +1055,14 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let error = retry_while_busy(|| {
             attempts.set(attempts.get() + 1);
-            Err(std::io::Error::from(ErrorKind::ExecutableFileBusy))
+            Err(ProcessError::Spawn(std::io::Error::from(
+                ErrorKind::ExecutableFileBusy,
+            )))
         })
         .unwrap_err();
+        let ProcessError::Spawn(error) = error else {
+            panic!("a busy launcher is a spawn error");
+        };
         assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy);
         assert!(
             started.elapsed() >= SPAWN_RETRY,
@@ -1058,5 +1070,10 @@ mod tests {
             started.elapsed()
         );
         assert!(attempts.get() > 1, "it tried {} times", attempts.get());
+    }
+
+    /// A flag no run sets: these tests wait for children that must finish.
+    fn never() -> std::sync::atomic::AtomicBool {
+        std::sync::atomic::AtomicBool::new(false)
     }
 }

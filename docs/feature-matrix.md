@@ -150,8 +150,8 @@ to lose.
 (`sfsize`, or the menu's icon size), so the box does not resize it.
 
 `alwaysvisible` and drop targets are accepted and have no effect at all: the row
-parameter `alwaysvisible` fills the `always_visible` field of `EntryStyle` and
-no renderer reads it (`src/menu/mod.rs`), the `<xbar.alwaysvisible>` tag is read
+parameter `alwaysvisible` is read into no field of `present::RowView`, so no
+renderer can act on it (`src/present/resolve.rs`), the `<xbar.alwaysvisible>` tag is read
 only by the CLI dump and the settings page (`src/metadata.rs`, `src/cli.rs`,
 `src/settings.rs`), and `droptypes` is reported as having no effect because this
 tray exposes no drop target (`src/menu/mod.rs`).

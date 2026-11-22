@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::plugin::Plugin;
+use crate::process::ProcessSpec;
 use crate::runner::{self, ChildHandle};
 use crate::scheduler::RefreshReason;
 use crate::theme::Theme;
@@ -98,7 +99,9 @@ fn run_stream(
             return;
         }
     };
-    let mut child = match crate::exec::spawn_launcher(&mut prepared.command) {
+    let mut spec = ProcessSpec::new(prepared.command, req.plugin.working_dir().to_path_buf());
+    spec.timeout = Duration::from_secs(req.cfg.timeout_secs.max(1));
+    let mut child = match crate::process::spawn(spec).map(crate::process::Running::into_child) {
         Ok(child) => child,
         Err(e) => {
             crate::logging::plugin_log(
@@ -120,7 +123,7 @@ fn run_stream(
     if let Some(body) = prepared.stdin_body.take() {
         // The environment command put the body on stdin, so there is no pipe
         // left for frames from this side.
-        runner::write_stdin_body(&mut child, &body);
+        crate::process::write_stdin(&mut child, body.as_bytes());
         crate::logging::plugin_log(
             &plugin_id,
             log::Level::Warn,
@@ -162,7 +165,7 @@ fn run_stream(
     let stderr = child
         .stderr
         .take()
-        .map(|reader| runner::spawn_reader(reader, STDERR_CAP));
+        .map(|reader| crate::process::read_pipe(reader, STDERR_CAP));
 
     let mut framer = Framer::new(&plugin_id);
     let mut stderr_bytes: Vec<u8> = Vec::new();
@@ -302,8 +305,8 @@ fn run_stream(
 }
 
 /// Keep the first `STDERR_CAP` bytes a stream wrote to stderr.
-fn push_stderr(event: runner::ReadEvent, bytes: &mut Vec<u8>) {
-    if let runner::ReadEvent::Data(chunk) = event {
+fn push_stderr(event: crate::process::ReadEvent, bytes: &mut Vec<u8>) {
+    if let crate::process::ReadEvent::Data(chunk) = event {
         let take = chunk.len().min(STDERR_CAP.saturating_sub(bytes.len()));
         bytes.extend_from_slice(&chunk[..take]);
     }

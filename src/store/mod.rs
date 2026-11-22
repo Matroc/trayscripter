@@ -1,0 +1,164 @@
+//! Where the configuration lives, and what the file holds.
+//!
+//! One owner for the loaded configuration and the path it came from, so a save
+//! writes the same document it read and nothing else has to know how a
+//! configuration reaches disk.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+
+pub struct ConfigStore {
+    path: PathBuf,
+    /// The configuration this run uses: the file's values with the command-line
+    /// plugin directory override applied.
+    config: Config,
+    /// Plugin directories as the file stores them, before the override.
+    file_dirs: Vec<PathBuf>,
+    /// Directories a `--plugin-dir` named: this run only, never the file.
+    override_dirs: Vec<PathBuf>,
+}
+
+impl ConfigStore {
+    pub fn new(
+        config: Config,
+        path: PathBuf,
+        file_dirs: Vec<PathBuf>,
+        override_dirs: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            path,
+            config,
+            file_dirs,
+            override_dirs,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut Config {
+        &mut self.config
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Plugin directories as stored in the configuration file.
+    pub fn file_dirs(&self) -> &[PathBuf] {
+        &self.file_dirs
+    }
+
+    /// The configuration as the file holds it: the command-line plugin
+    /// directories are this run's and stay out of the document.
+    pub fn file_config(&self) -> Config {
+        let mut file_config = self.config.clone();
+        file_config.plugin_dirs = self.file_dirs.clone();
+        file_config
+    }
+
+    /// Write the in-memory configuration to the configured path.
+    pub fn persist(&self) -> Result<(), String> {
+        self.file_config()
+            .write_to(&self.path)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Adopt a configuration and write it.
+    ///
+    /// The draft is repaired and checked first, so a value that cannot be
+    /// written is refused instead of silently changed on disk.
+    pub fn save(&mut self, mut next: Config) -> Result<(), String> {
+        // Before normalisation: it repairs a bad template with the platform
+        // default, which would hide the problem from the person who typed it.
+        next.validate_templates()?;
+        next.normalize();
+        if !crate::config::valid_log_level(&next.log_level) {
+            return Err(format!(
+                "invalid log level {:?}; use trace, debug, info, warn or error",
+                next.log_level
+            ));
+        }
+        if !crate::config::valid_menu_renderer(&next.menu_renderer) {
+            return Err("menu_renderer must be auto, native or rich".to_string());
+        }
+        if !crate::config::valid_menu_surface(&next.menu_surface) {
+            return Err("menu_surface must be auto, layer-shell, fullscreen or x11".to_string());
+        }
+        if !crate::config::valid_menu_shadow(&next.menu_shadow) {
+            return Err("menu_shadow must be auto, on or off".to_string());
+        }
+        if !crate::config::valid_url_access(&next.url_access) {
+            return Err("url_access must be all, cli, internal or off".to_string());
+        }
+        next.write_to(&self.path).map_err(|e| format!("{e:#}"))?;
+        self.file_dirs = next.plugin_dirs.clone();
+        self.config = next;
+        self.config.set_plugin_dirs(self.override_dirs.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "trayscripter-store-{label}-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    /// The file holds the configured directories, not the ones this run was
+    /// started with: a command-line override must not become permanent, and the
+    /// run keeps using it after the save.
+    #[test]
+    fn a_save_keeps_the_command_line_directories_out_of_the_file() {
+        let path = temp_path("dirs");
+        let config = Config {
+            plugin_dirs: vec![PathBuf::from("/configured")],
+            ..Config::default()
+        };
+        let mut store = ConfigStore::new(
+            config.clone(),
+            path.clone(),
+            config.plugin_dirs.clone(),
+            vec![PathBuf::from("/override")],
+        );
+        store.config_mut().plugin_dirs = vec![PathBuf::from("/override")];
+        store.save(config).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("/configured"), "{text}");
+        assert!(!text.contains("/override"), "{text}");
+        assert_eq!(
+            store.config().plugin_dirs,
+            vec![PathBuf::from("/override")],
+            "the run keeps its override"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A draft the store refuses leaves the file as it was, so a rejected save
+    /// cannot half-write a configuration.
+    #[test]
+    fn a_refused_save_leaves_the_file_alone() {
+        let path = temp_path("refused");
+        let mut store = ConfigStore::new(Config::default(), path.clone(), Vec::new(), Vec::new());
+        store.persist().unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let broken = Config {
+            log_level: "loud".to_string(),
+            ..Config::default()
+        };
+        assert!(store.save(broken).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_file(&path);
+    }
+}

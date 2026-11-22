@@ -1,3 +1,7 @@
+//! Symbols, raster pictures and the cache that keeps decoded pictures.
+
+pub mod cache;
+
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -256,7 +260,7 @@ fn lookup(icon: &str, filled: bool) -> Option<Resolved> {
 
 static PHOSPHOR_REGULAR: LazyLock<Font> = LazyLock::new(|| {
     Font::from_bytes(
-        include_bytes!("../assets/phosphor/Phosphor.ttf").as_slice(),
+        include_bytes!("../../assets/phosphor/Phosphor.ttf").as_slice(),
         FontSettings::default(),
     )
     .expect("bundled Phosphor font is valid")
@@ -264,7 +268,7 @@ static PHOSPHOR_REGULAR: LazyLock<Font> = LazyLock::new(|| {
 
 static PHOSPHOR_FILL: LazyLock<Font> = LazyLock::new(|| {
     Font::from_bytes(
-        include_bytes!("../assets/phosphor/Phosphor-Fill.ttf").as_slice(),
+        include_bytes!("../../assets/phosphor/Phosphor-Fill.ttf").as_slice(),
         FontSettings::default(),
     )
     .expect("bundled Phosphor font is valid")
@@ -369,7 +373,7 @@ pub fn load_entry_image(
     theme_color: [u8; 3],
     template: bool,
     size: Option<(u32, u32)>,
-) -> Result<crate::menu::EntryImage, String> {
+) -> Result<Image, String> {
     let selected = select_theme_value(value, theme);
     let inline = selected.trim_start().starts_with("data:") || selected.contains(";base64,");
     if !inline {
@@ -377,17 +381,41 @@ pub fn load_entry_image(
             let bytes = read_capped(&path)?;
             if is_svg(&bytes) {
                 let size = svg_size(&bytes);
-                return Ok(crate::menu::EntryImage::Svg {
+                return Ok(Image::Svg {
                     source: bytes,
                     size,
                 });
             }
-            return decode_bytes(&bytes, theme_color, template, size)
-                .map(crate::menu::EntryImage::Raster);
+            return decode_bytes(&bytes, theme_color, template, size).map(Image::Raster);
         }
     }
-    decode_image(&selected, Theme::Light, theme_color, template, size)
-        .map(crate::menu::EntryImage::Raster)
+    decode_image(&selected, Theme::Light, theme_color, template, size).map(Image::Raster)
+}
+
+/// A loaded picture: a raster, or SVG source a page embeds itself.
+#[derive(Clone)]
+pub enum Image {
+    Raster(RgbaImage),
+    Svg { source: Vec<u8>, size: (u32, u32) },
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raster(image) => write!(f, "Raster({:?})", image.dimensions()),
+            Self::Svg { source, size } => write!(f, "Svg({size:?}, {} bytes)", source.len()),
+        }
+    }
+}
+
+impl Image {
+    /// The image a native surface can carry: an SVG has no bitmap form here.
+    pub fn raster(&self) -> Option<&RgbaImage> {
+        match self {
+            Self::Raster(image) => Some(image),
+            Self::Svg { .. } => None,
+        }
+    }
 }
 
 /// The path `value` names, relative to `base` when it is relative.
@@ -398,7 +426,7 @@ pub fn load_entry_image(
 /// become a path this platform reads (the host form on Unix, for instance).
 /// Handing that to `Path` directly is what broke a `file://` value on Windows,
 /// where the drive letter read as a host and the path was dropped.
-fn file_path(value: &str, base: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn file_path(value: &str, base: Option<&Path>) -> Option<PathBuf> {
     let value = value.trim();
     if value.is_empty() || value.trim_start().starts_with("data:") {
         return None;

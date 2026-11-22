@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -395,24 +394,16 @@ fn run_bash_in(
             return;
         }
     };
-    let mut process = prepared.command;
-    process
-        .current_dir(context.plugin.working_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
-    crate::platform::hide_console(&mut process);
-    for (key, value) in &environment {
-        process.env(key, value);
-    }
+    let mut spec = crate::process::ProcessSpec::new(
+        prepared.command,
+        context.plugin.working_dir().to_path_buf(),
+    );
+    spec.env = environment.into_iter().collect();
+    spec.timeout = Duration::from_secs(context.config.timeout_secs.max(1));
+    crate::platform::hide_console(&mut spec.command);
 
-    let mut child = match crate::exec::spawn_launcher(&mut process) {
-        Ok(child) => child,
+    let mut running = match crate::exec::spawn_launcher(&mut spec) {
+        Ok(running) => running,
         Err(e) => {
             crate::logging::plugin_log(
                 &context.plugin.id,
@@ -422,63 +413,61 @@ fn run_bash_in(
             return;
         }
     };
-    let pid = child.id();
+    let pid = running.pid();
     if let Some(body) = prepared.stdin_body.take() {
-        crate::runner::write_stdin_body(&mut child, &body);
+        running.write_stdin(body.as_bytes());
     }
     context.registry.add(pid);
-    let readers = crate::runner::read_output(&mut child);
-    let exit = crate::runner::wait_for_exit(
-        &mut child,
-        pid,
-        Duration::from_secs(context.config.timeout_secs.max(1)),
-    );
+    // An action is the user's own command: nothing cancels it but its timeout.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let outcome = running.wait_timeout(&cancel);
     context.registry.remove(pid);
-    if exit.timed_out {
+    if outcome.timed_out {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Warn,
             format_args!("action {command} timed out"),
         );
-    } else if let Some(code) = exit.status.filter(|code| *code != 0) {
+    } else if let Some(code) = outcome.status.filter(|code| *code != 0) {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Warn,
             format_args!("action {command} exited with status {code}"),
         );
-    } else if exit.status.is_none() {
+    } else if outcome.status.is_none() {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Warn,
             format_args!("action {command} was terminated"),
         );
     }
-    if let Some(error) = &exit.error {
-        crate::logging::plugin_log(
-            &context.plugin.id,
-            log::Level::Warn,
-            format_args!("action {command}: {error}"),
-        );
+    for (name, truncated) in [
+        ("stdout", outcome.truncated_stdout),
+        ("stderr", outcome.truncated_stderr),
+    ] {
+        if truncated {
+            crate::logging::plugin_log(
+                &context.plugin.id,
+                log::Level::Warn,
+                format_args!("action {command}: {name} was truncated"),
+            );
+        }
     }
 
-    let output = crate::runner::finish_readers(
-        readers,
-        pid,
-        context.plugin.id.as_str(),
-        &format!("action {command}"),
-    );
-    if !output.stdout.trim().is_empty() {
+    let stdout = outcome.stdout_text();
+    let stderr = outcome.stderr_text();
+    if !stdout.trim().is_empty() {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Info,
-            format_args!("action {command} stdout: {}", output.stdout),
+            format_args!("action {command} stdout: {stdout}"),
         );
     }
-    if !output.stderr.trim().is_empty() {
+    if !stderr.trim().is_empty() {
         crate::logging::plugin_log(
             &context.plugin.id,
             log::Level::Warn,
-            format_args!("action {command} stderr: {}", output.stderr),
+            format_args!("action {command} stderr: {stderr}"),
         );
     }
 }
@@ -583,8 +572,8 @@ mod tests {
         // By name: a system without `/bin/cat` (NixOS has none) still has one on
         // `PATH`, which is how the demos reach `true` and `echo` too.
         let mut child = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let slot = Arc::new(Mutex::new(child.stdin.take()));

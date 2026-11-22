@@ -372,10 +372,9 @@ pub(crate) fn create(
             .with_menu_on_right_click(!PRESENT_MENUS_OURSELVES);
 
         if let Some(line) = state.current_header() {
-            let asset_dir = Some(state.plugin.working_dir());
+            let view = row_for(line, state, theme, scale, compact);
             if compact {
-                if let Some((icon, templated)) = render::compact_icon(line, theme, scale, asset_dir)
-                {
+                if let Some((icon, templated)) = render::compact_icon(&view, theme, scale) {
                     #[cfg(target_os = "macos")]
                     {
                         builder = if templated {
@@ -393,7 +392,7 @@ pub(crate) fn create(
             } else {
                 #[cfg(target_os = "macos")]
                 {
-                    let (icon, template) = icon_for(line, theme, scale, asset_dir);
+                    let (icon, template) = icon_for(&view, theme, scale);
                     if let Some(icon) = icon {
                         builder = if template {
                             builder.with_icon_templated(icon)
@@ -401,12 +400,12 @@ pub(crate) fn create(
                             builder.with_icon(icon)
                         };
                     }
-                    if let Some(title) = title_for(line) {
+                    if let Some(title) = title_for(&view) {
                         builder = builder.with_title(title);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
-                let _ = line;
+                let _ = (&view, title_for(&view));
             }
         }
 
@@ -415,21 +414,21 @@ pub(crate) fn create(
             builder = builder.with_autosave_name(state.plugin.fnv8());
         }
 
-        let asset_dir = Some(state.plugin.working_dir());
         // A failing plugin is not shown at all: the item appears when a run
         // succeeds (`update` decides again on every run).
         let visible = state.error.is_none()
             && state.current_header().is_some_and(|line| {
+                let view = row_for(line, state, theme, scale, compact);
                 if compact {
-                    return render::compact_image(line, theme, scale, asset_dir).is_some();
+                    return render::compact_image(&view, theme, scale).is_some();
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    title_for(line).is_some() || icon_for(line, theme, scale, asset_dir).0.is_some()
+                    title_for(&view).is_some() || icon_for(&view, theme, scale).0.is_some()
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    render::compact_image(line, theme, scale, asset_dir).is_some()
+                    render::compact_image(&view, theme, scale).is_some()
                 }
             });
         match builder.build() {
@@ -461,13 +460,12 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
         tray_set_visible(tray, false);
         return;
     }
-    // A relative `image=` resolves against the plugin's working directory.
-    let asset_dir = Some(state.plugin.working_dir());
     let Some(line) = state.current_header() else {
         tray_set_visible(tray, false);
         return;
     };
-    if !render::has_visible_content(line) {
+    let view = row_for(line, state, theme, scale, compact);
+    if !render::has_visible_content(&view) {
         tray_set_visible(tray, false);
         return;
     }
@@ -476,7 +474,7 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
     {
         // Linux is always compact: the panel draws one bitmap and no label.
         let _ = compact;
-        let images = render::compact_pixmaps(line, theme, scale, asset_dir);
+        let images = render::compact_pixmaps(&view, theme, scale);
         if images.is_empty() {
             tray_set_visible(tray, false);
             return;
@@ -493,8 +491,7 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
     #[cfg(not(target_os = "linux"))]
     {
         if compact {
-            let Some((icon, templated)) = render::compact_icon(line, theme, scale, asset_dir)
-            else {
+            let Some((icon, templated)) = render::compact_icon(&view, theme, scale) else {
                 tray_set_visible(tray, false);
                 return;
             };
@@ -517,8 +514,9 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
         } else {
             #[cfg(target_os = "macos")]
             {
-                let (icon, template) = icon_for(line, theme, scale, asset_dir);
-                if icon.is_none() && title_for(line).is_none() {
+                let (icon, template) = icon_for(&view, theme, scale);
+                let title = title_for(&view);
+                if icon.is_none() && title.is_none() {
                     tray_set_visible(tray, false);
                     return;
                 }
@@ -527,10 +525,10 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
                 } else {
                     let _ = tray.inner.icon.set_icon(icon);
                 }
-                tray.inner.icon.set_title(title_for(line));
+                tray.inner.icon.set_title(title);
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = line;
+            let _ = (&view, title_for(&view));
         }
         tray.set_tooltip(&tooltip(state));
         tray_set_visible(tray, true);
@@ -552,13 +550,21 @@ pub(crate) fn create_app(
     // next to the plugin icons it sits beside.
     let mut line = MenuLine::plain("");
     line.icon = Some(crate::appicon::SYMBOL.to_string());
+    let view = crate::present::row(
+        &line,
+        &crate::present::tray_context(
+            theme,
+            scale,
+            None,
+            (22.0 * scale).round().max(1.0) as u32,
+            "trayscripter",
+        ),
+    );
 
     #[cfg(target_os = "linux")]
     {
         let view = sni::View::default()
-            .with_icons(sni::icons(&render::compact_pixmaps(
-                &line, theme, scale, None,
-            )))
+            .with_icons(sni::icons(&render::compact_pixmaps(&view, theme, scale)))
             .with_title("trayscripter".to_string())
             .with_tooltip("trayscripter".to_string())
             .with_visible(true)
@@ -588,7 +594,7 @@ pub(crate) fn create_app(
 
         #[cfg(target_os = "macos")]
         {
-            let (icon, template) = icon_for(&line, theme, scale, None);
+            let (icon, template) = icon_for(&view, theme, scale);
             if let Some(icon) = icon {
                 builder = if template {
                     builder.with_icon_templated(icon)
@@ -599,7 +605,7 @@ pub(crate) fn create_app(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            if let Some((icon, _)) = render::compact_icon(&line, theme, scale, None) {
+            if let Some((icon, _)) = render::compact_icon(&view, theme, scale) {
                 builder = builder.with_icon(icon);
             }
         }
@@ -627,9 +633,11 @@ fn initial_view(
     scale: f32,
     menu: Option<crate::tray::Menu>,
 ) -> sni::View {
-    let line = state.current_header().filter(|_| state.error.is_none());
-    let images = match line {
-        Some(line) => render::compact_pixmaps(line, theme, scale, Some(state.plugin.working_dir())),
+    let images = match state.current_header().filter(|_| state.error.is_none()) {
+        Some(line) => {
+            let view = row_for(line, state, theme, scale, true);
+            render::compact_pixmaps(&view, theme, scale)
+        }
         // A failed or silent plugin has nothing to show: the placeholder below
         // keeps the item registrable, and `update` keeps it invisible until a
         // run succeeds.
@@ -756,8 +764,8 @@ fn clip_to(text: &str, limit: usize) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn title_for(line: &MenuLine) -> Option<String> {
-    let text = line.title.trim();
+fn title_for(view: &crate::present::RowView) -> Option<String> {
+    let text = view.text.label.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
 
@@ -765,46 +773,60 @@ fn title_for(line: &MenuLine) -> Option<String> {
 /// image beside the text, and the text itself is native.
 #[cfg(target_os = "macos")]
 fn icon_for(
-    line: &MenuLine,
+    view: &crate::present::RowView,
     theme: Theme,
     scale: f32,
-    asset_dir: Option<&std::path::Path>,
 ) -> (Option<tray_icon::Icon>, bool) {
-    let template = line.params.get("templateimage");
-    let image_value = template.or_else(|| line.params.get("image"));
-    let size = (22.0 * scale).round().max(1.0) as u32;
-    if let Some(value) = image_value {
-        match crate::icons::load_entry_image(
-            value,
-            asset_dir,
-            theme,
-            theme.text_color(),
-            template.is_some(),
-            Some((size, size)),
-        ) {
-            Ok(crate::menu::EntryImage::Raster(image)) => {
-                let (width, height) = image.dimensions();
-                if let Ok(icon) = tray_icon::Icon::from_rgba(image.into_raw(), width, height) {
-                    return (Some(icon), template.is_some());
-                }
-            }
-            Ok(crate::menu::EntryImage::Svg { .. }) => {
-                log::debug!("svg icon is drawn by the rich menu only");
-            }
-            Err(e) => log::warn!("cannot decode tray image: {e}"),
+    match &view.picture {
+        Some(crate::present::Picture::Raster {
+            image, template, ..
+        }) => {
+            let (width, height) = image.dimensions();
+            let icon = tray_icon::Icon::from_rgba(image.clone().into_raw(), width, height).ok();
+            (icon, *template)
         }
+        Some(crate::present::Picture::Symbol { name, filled, .. }) => {
+            let image = crate::icons::symbol_image_filled(name, *filled, 18.0 * scale, theme);
+            let icon = image.and_then(|image| {
+                let (width, height) = image.dimensions();
+                tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
+            });
+            (icon, true)
+        }
+        Some(crate::present::Picture::Svg { .. }) => {
+            log::debug!("svg icon is drawn by the rich menu only");
+            (None, true)
+        }
+        None => (None, true),
     }
-    let image = match line.params.get("sfimage").and_then(crate::icons::sf_symbol) {
-        Some(resolved) => crate::icons::resolved_image(resolved, 18.0 * scale, theme.text_color()),
-        None => line.icon.as_deref().and_then(|name| {
-            crate::icons::symbol_image_filled(name, line.icon_filled, 18.0 * scale, theme)
-        }),
-    };
-    let icon = image.and_then(|image| {
-        let (width, height) = image.dimensions();
-        tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
-    });
-    (icon, true)
+}
+
+/// The row a plugin's tray item shows: resolved once, at the size the item
+/// publishes, so every presenter of this item draws the same picture.
+fn row_for(
+    line: &MenuLine,
+    state: &PluginState,
+    theme: Theme,
+    scale: f32,
+    compact: bool,
+) -> crate::present::RowView {
+    // A compact item publishes one glyph in a 22-pixel slot; an item with a
+    // title draws its picture beside the text in a smaller box.
+    let slot = if compact {
+        (22.0 * scale).round().max(1.0)
+    } else {
+        (15.0 * scale).round().max(1.0)
+    } as u32;
+    crate::present::row(
+        line,
+        &crate::present::tray_context(
+            theme,
+            scale,
+            Some(state.plugin.working_dir()),
+            slot,
+            &state.plugin.id,
+        ),
+    )
 }
 
 #[cfg(test)]

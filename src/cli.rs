@@ -317,13 +317,19 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             .first()
             .ok_or_else(|| anyhow::anyhow!("{}: no header line", plugin.name))?;
         let scale = crate::tray::render::scale_for(None, config.tray_scale);
-        let rendered = crate::tray::render::render_line(
+        let theme = theme::current();
+        let view = crate::present::row(
             line,
-            theme::current(),
-            scale,
-            Some(plugin.working_dir()),
-        )
-        .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
+            &crate::present::tray_context(
+                theme,
+                scale,
+                Some(plugin.working_dir()),
+                (15.0 * scale).round().max(1.0) as u32,
+                &plugin.id,
+            ),
+        );
+        let rendered = crate::tray::render::render_line(&view, theme, scale)
+            .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
         rendered.image.save(out)?;
         return Ok(());
     }

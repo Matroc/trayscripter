@@ -277,13 +277,9 @@ impl RichMenu {
 }
 
 struct App {
-    config: Config,
-    config_path: PathBuf,
+    store: crate::store::ConfigStore,
+    installer: crate::install::Installer,
     plugin_dir_override: Vec<PathBuf>,
-    /// Plugin directories as stored in the configuration file, before the
-    /// command-line override. The window edits these; the override only
-    /// affects this run.
-    file_plugin_dirs: Vec<PathBuf>,
     states: Vec<PluginState>,
     trays: Vec<Option<Tray>>,
     /// Rendered content hash per plugin, so an unchanged menu is not replaced.
@@ -393,10 +389,14 @@ impl App {
         let renderings = (0..states.len()).map(|_| None).collect();
         let pending_menus = (0..states.len()).map(|_| None).collect();
         Self {
-            config,
-            config_path,
+            store: crate::store::ConfigStore::new(
+                config.clone(),
+                config_path,
+                file_plugin_dirs,
+                plugin_dir_override.clone(),
+            ),
+            installer: crate::install::Installer::new(&config),
             plugin_dir_override,
-            file_plugin_dirs,
             tray_events,
             activate,
             states,
@@ -443,6 +443,14 @@ impl App {
         }
     }
 
+    fn config(&self) -> &Config {
+        self.store.config()
+    }
+
+    fn config_mut(&mut self) -> &mut Config {
+        self.store.config_mut()
+    }
+
     fn initialize(&mut self) {
         // A renderer chosen but impossible must say so, or the menus simply
         // arrive native and nothing explains it.
@@ -462,13 +470,13 @@ impl App {
 
     /// Say once, in the log, when the configured renderer cannot run here.
     fn warn_about_rich_availability(&self) {
-        if self.config.menu_renderer == "native" {
+        if self.config().menu_renderer == "native" {
             return;
         }
         if let Some(reason) = crate::webview::rich_unavailable_reason() {
             log::warn!(
                 "rich menus are unavailable: {reason}; menus are drawn natively (menu_renderer = {})",
-                self.config.menu_renderer
+                self.config().menu_renderer
             );
         }
     }
@@ -490,7 +498,7 @@ impl App {
                 self.control.is_some(),
                 self.theme,
                 self.scale,
-                crate::tray::compact_items(&self.config),
+                crate::tray::compact_items(self.config()),
             ) {
                 Ok(model) => self.install_model(index, signature, model),
                 Err(e) => logging::plugin_log(
@@ -509,7 +517,7 @@ impl App {
     /// directories, keeping the previous output and run history where the
     /// plugin still exists.
     fn reload_plugins(&mut self) -> String {
-        plugin::ensure_plugin_dirs(&self.config);
+        plugin::ensure_plugin_dirs(self.config());
         let mut previous: HashMap<String, PluginState> = HashMap::new();
         for mut state in std::mem::take(&mut self.states) {
             state.cancel.store(true, Ordering::SeqCst);
@@ -534,7 +542,7 @@ impl App {
 
         // The ephemeral directory joins discovery for this call only, so the
         // configuration file never learns about a script that comes and goes.
-        let mut discovery = self.config.clone();
+        let mut discovery = self.config().clone();
         if let Some(dir) = self.ephemeral.dir() {
             discovery.plugin_dirs.push(dir.to_path_buf());
         }
@@ -550,7 +558,7 @@ impl App {
             }
         }
         self.states = states;
-        self.disabled_plugins = plugin::discover_disabled(&self.config);
+        self.disabled_plugins = plugin::discover_disabled(self.config());
         self.build_trays();
         for index in 0..self.states.len() {
             self.start_run(index, RefreshReason::Manual);
@@ -569,6 +577,7 @@ impl App {
             &self.states,
             &self.disabled_plugins,
             self.control.is_some(),
+            self.theme,
             self.scale,
         ) {
             Ok(built) => {
@@ -595,7 +604,7 @@ impl App {
 
     fn app_menu_signature(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.config.always_show_app_tray.hash(&mut hasher);
+        self.config().always_show_app_tray.hash(&mut hasher);
         self.control.is_some().hash(&mut hasher);
         self.states.len().hash(&mut hasher);
         for state in &self.states {
@@ -611,7 +620,7 @@ impl App {
     }
 
     fn update_app_tray(&mut self) {
-        let should_show = self.config.always_show_app_tray || !self.any_plugin_tray_visible();
+        let should_show = self.config().always_show_app_tray || !self.any_plugin_tray_visible();
         if !should_show {
             if let Some(tray) = &self.app_tray {
                 tray.set_visible(false);
@@ -776,7 +785,7 @@ impl App {
                 self.theme,
                 self.scale,
                 tray::Presentation {
-                    compact: crate::tray::compact_items(&self.config),
+                    compact: crate::tray::compact_items(self.config()),
                     attach_menu,
                 },
                 built,
@@ -811,7 +820,7 @@ impl App {
             self.control.is_some(),
             self.theme,
             self.scale,
-            crate::tray::compact_items(&self.config),
+            crate::tray::compact_items(self.config()),
         ) {
             Ok(model) => Some(model),
             Err(e) => {
@@ -840,7 +849,7 @@ impl App {
             return (false, "the menu cannot be built");
         };
         menu::renderer_choice(
-            &self.config.menu_renderer,
+            &self.config().menu_renderer,
             crate::webview::rich_unavailable_reason(),
             self.rich_menu_failures.contains(&index),
             self.native_menu_failures.contains(&index),
@@ -878,7 +887,7 @@ impl App {
     /// menu is transparent rather than painted with a failed grab.
     fn backdrop(&self) -> crate::webview::Backdrop {
         use crate::webview::Backdrop;
-        match self.config.menu_backdrop.as_str() {
+        match self.config().menu_backdrop.as_str() {
             "screenshot" => {
                 if crate::webview::screen_grab_possible() {
                     Backdrop::Screenshot
@@ -992,16 +1001,13 @@ impl App {
     ) {
         // Reached only off Linux: the popup's host reports device pixels.
         let (monitor, factor) = self.monitor_for(target, anchor, true);
+        let hide_empty_column = self.config().hide_empty_icon_column;
         if self.menu_popups.contains_key(&index) {
             // A menu process follows its plugin's output itself, so there is
             // nothing to push to it.
             if let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) {
-                let rows = menu::html::body(
-                    &model.nodes,
-                    self.theme,
-                    self.scale,
-                    self.config.hide_empty_icon_column,
-                );
+                let rows =
+                    menu::html::body(&model.nodes, self.theme, self.scale, hide_empty_column);
                 let dark = self.theme.is_dark();
                 let page_anchor = page_anchor(anchor, monitor, factor, true, false);
                 if let Err(e) = popup.set_rows(&rows, dark) {
@@ -1048,14 +1054,14 @@ impl App {
             page_anchor,
             self.theme,
             self.scale,
-            self.config.menu_scale,
+            self.config().menu_scale,
             // Where the window is not transparent the page carries the picture
             // of the screen, so it needs no background of its own.
             !plan.transparent,
             crate::webview::system_font_px(),
             damage,
-            self.config.menu_shadow_enabled(),
-            self.config.hide_empty_icon_column,
+            self.config().menu_shadow_enabled(),
+            self.config().hide_empty_icon_column,
         );
         let spec = crate::webview::PopupSpec {
             plugin: &plugin,
@@ -1063,7 +1069,7 @@ impl App {
             monitor,
             factor,
             plan,
-            devtools: self.config.webview_devtools,
+            devtools: self.config().webview_devtools,
         };
         match crate::webview::show_popup(target, self.proxy.clone(), spec) {
             Ok(popup) => {
@@ -1107,7 +1113,7 @@ impl App {
         // here: a tray started over ssh inherits none while the session still
         // has XWayland, so the menu process looks for that display itself and
         // falls back to the Wayland surfaces if it cannot open a window.
-        let surface = match self.config.menu_surface.as_str() {
+        let surface = match self.config().menu_surface.as_str() {
             "auto" => "layer-shell".to_string(),
             other => other.to_string(),
         };
@@ -1123,9 +1129,9 @@ impl App {
             surface: surface.clone(),
             monitor,
             factor,
-            devtools: self.config.webview_devtools,
-            log_level: self.config.log_level.clone(),
-            backdrop: self.config.menu_backdrop.clone(),
+            devtools: self.config().webview_devtools,
+            log_level: self.config().log_level.clone(),
+            backdrop: self.config().menu_backdrop.clone(),
             // A Wayland session always composites; an X11 session does with a
             // compositing manager, which the toolkit answers.
             composited: crate::webview::screen_composited(),
@@ -1191,18 +1197,14 @@ impl App {
     /// process replaces the rows with `innerHTML` and closes them.
     fn update_rich_menu(&mut self, index: usize, model: &menu::MenuModel) {
         let dark = self.theme.is_dark();
+        let hide_empty_column = self.config().hide_empty_icon_column;
         let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) else {
             return;
         };
         if !popup.is_visible() {
             return;
         }
-        let rows = menu::html::body(
-            &model.nodes,
-            self.theme,
-            self.scale,
-            self.config.hide_empty_icon_column,
-        );
+        let rows = menu::html::body(&model.nodes, self.theme, self.scale, hide_empty_column);
         if let Err(e) = popup.set_rows(&rows, dark) {
             log::warn!("cannot update the rich menu: {e}");
         }
@@ -1256,7 +1258,7 @@ impl App {
             self.proxy.clone(),
             &plugin,
             request.clone(),
-            self.config.webview_devtools,
+            self.config().webview_devtools,
         ) {
             Ok(document) => {
                 self.documents.insert(plugin_id, document);
@@ -1449,14 +1451,9 @@ impl App {
         let header_action = self.states[index]
             .current_header()
             .is_some_and(|line| has_action(&line.params));
+        let compact = crate::tray::compact_items(self.config());
         if let Some(Some(tray)) = self.trays.get_mut(index) {
-            tray::update(
-                tray,
-                &self.states[index],
-                self.theme,
-                self.scale,
-                crate::tray::compact_items(&self.config),
-            );
+            tray::update(tray, &self.states[index], self.theme, self.scale, compact);
             if !tray::PRESENT_MENUS_OURSELVES {
                 let (left, right) = click_policy(
                     self.states[index].plugin.metadata.refresh_on_open,
@@ -1468,6 +1465,7 @@ impl App {
     }
 
     fn start_run(&mut self, index: usize, reason: RefreshReason) {
+        let config = self.config().clone();
         let state = &mut self.states[index];
         if !state.enabled {
             return;
@@ -1490,7 +1488,6 @@ impl App {
         state.cancel = Arc::clone(&cancel);
         let plugin = state.plugin.clone();
         let url_env = self.pending_url_env.remove(&plugin.id).unwrap_or_default();
-        let config = self.config.clone();
         let child = Arc::clone(&state.child);
         let theme = self.theme;
         let proxy = self.proxy.clone();
@@ -1641,7 +1638,7 @@ impl App {
             }
             ClickAction::EnablePlugin { path } => {
                 self.stop_plugins_at(&path);
-                match plugin::enable_plugin(&path, &self.config.plugin_dirs) {
+                match plugin::enable_plugin(&path, &self.config().plugin_dirs) {
                     Ok(target) => {
                         log::info!("enabled plugin {} to {}", path.display(), target.display());
                         self.reload_plugins();
@@ -1713,7 +1710,7 @@ impl App {
         menu::action::spawn(
             actions,
             plugin,
-            self.config.clone(),
+            self.config().clone(),
             self.theme,
             callback,
             Arc::clone(&self.action_registry),
@@ -1984,7 +1981,7 @@ impl App {
     /// asked for a picture nobody uses: on GNOME and KDE that request is a
     /// consent dialog.
     fn wants_screen_picture(&self) -> bool {
-        self.config.menu_backdrop == "screenshot"
+        self.config().menu_backdrop == "screenshot"
     }
 
     /// Drop the cached picture when the mode no longer wants one, so a menu
@@ -2155,7 +2152,7 @@ impl App {
         }
         if now.duration_since(self.last_cycle) >= Duration::from_secs(5) {
             self.last_cycle = now;
-            let disabled = plugin::discover_disabled(&self.config);
+            let disabled = plugin::discover_disabled(self.config());
             let disabled_changed = disabled != self.disabled_plugins;
             if disabled_changed {
                 self.disabled_plugins = disabled;
@@ -2194,8 +2191,8 @@ impl App {
             .map(|(index, state)| {
                 let mut environment =
                     runner::build_env(&state.plugin, RefreshReason::Manual, self.theme);
-                let spec = self.config.environment(
-                    self.config
+                let spec = self.config().environment(
+                    self.config()
                         .plugin_environment(&plugin::environment_key(&state.plugin.display_path)),
                 );
                 for var in spec.vars {
@@ -2262,12 +2259,10 @@ impl App {
                 }
             })
             .collect();
-        let mut file_config = self.config.clone();
-        file_config.plugin_dirs = self.file_plugin_dirs.clone();
         control::Snapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            config_path: self.config_path.clone(),
-            config: file_config,
+            config_path: self.store.path().to_path_buf(),
+            config: self.store.file_config(),
             plugin_dir_override: self.plugin_dir_override.clone(),
             log_path: logging::log_path(),
             log_start: logging::file_start_offset(),
@@ -2361,7 +2356,7 @@ impl App {
             Ok(url) => url,
             Err(message) => return ControlResponse::Error { message },
         };
-        match crate::webview::open_settings(target, &url, self.config.webview_devtools) {
+        match crate::webview::open_settings(target, &url, self.config().webview_devtools) {
             Ok(window) => {
                 self.settings_window = Some(window);
                 ControlResponse::Ok
@@ -2447,7 +2442,7 @@ impl App {
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     ) -> ControlResponse {
         use crate::url::{Command, EphemeralBody};
-        if let Some(message) = url_refusal(self.config.url_access_level(), origin) {
+        if let Some(message) = url_refusal(self.config().url_access_level(), origin) {
             // A menu row and a macOS Apple Event have their answer logged by
             // the event-loop arm that called this. A control request has a
             // caller that prints it, and this line is the tray's own record —
@@ -2504,7 +2499,7 @@ impl App {
                         Ok(index) => index,
                         Err(message) => return ControlResponse::Error { message },
                     };
-                    let allowed = self.config.refresh_env_allowed.iter().any(|allowed| {
+                    let allowed = self.config().refresh_env_allowed.iter().any(|allowed| {
                         allowed.eq_ignore_ascii_case(&self.states[index].plugin.name)
                     });
                     if !allowed {
@@ -2568,7 +2563,7 @@ impl App {
             }
             Command::AddPlugin { name, sources } => {
                 if sources.urls().is_empty() {
-                    match install_plugin(&self.config, name.as_deref(), &sources) {
+                    match self.installer.add(name.as_deref(), &sources) {
                         Ok(target) => {
                             log::info!("added plugin {}", target.display());
                             self.reload_plugins();
@@ -2577,10 +2572,11 @@ impl App {
                         Err(message) => ControlResponse::Error { message },
                     }
                 } else {
-                    let config = self.config.clone();
+                    let installer = self.installer.clone();
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let outcome = install_plugin(&config, name.as_deref(), &sources)
+                        let outcome = installer
+                            .add(name.as_deref(), &sources)
                             .map(|target| format!("added plugin {}", target.display()));
                         let _ = proxy.send_event(UserEvent::SchemeApplied {
                             outcome,
@@ -2664,7 +2660,7 @@ impl App {
         };
         // An ephemeral plugin lives in a file of its own, so a package has
         // nowhere to go.
-        if ephemeral && !installs_one_script(&sources) {
+        if ephemeral && !crate::install::is_one_script(&sources) {
             return ControlResponse::Error {
                 message: "an ephemeral plugin is one file".to_string(),
             };
@@ -2690,7 +2686,7 @@ impl App {
         };
         let named = name.is_some();
         let name = name.unwrap_or(derived);
-        let dirs = self.config.plugin_dirs.clone();
+        let dirs = self.config().plugin_dirs.clone();
         let overwrite = if ephemeral {
             self.ephemeral.taken(&name)
         } else {
@@ -2723,7 +2719,7 @@ impl App {
         };
         match &sources {
             PluginSources::Single(PluginSource::Content(_)) => {
-                match fetch_package(&name, &sources) {
+                match self.installer.fetch(&name, &sources) {
                     Ok((root, files)) => {
                         describe_staged(&mut pending, files, root, true, true, &taken);
                     }
@@ -2750,8 +2746,9 @@ impl App {
                 let sources = sources.clone();
                 let fetch_name = name.clone();
                 let proxy = self.proxy.clone();
+                let installer = self.installer.clone();
                 std::thread::spawn(move || {
-                    let outcome = fetch_package(&fetch_name, &sources);
+                    let outcome = installer.fetch(&fetch_name, &sources);
                     if let Err(e) = proxy.send_event(UserEvent::ConfirmationReady { id, outcome }) {
                         log::debug!("confirmation reply dropped: {e}");
                     }
@@ -2792,7 +2789,7 @@ impl App {
         };
         // A path discovery already walks is a plugin: installing it would copy
         // it over itself and the reader would learn nothing.
-        let already = plugin::is_inside(&canonical, &self.config.plugin_dirs)
+        let already = plugin::is_inside(&canonical, &self.config().plugin_dirs)
             && (canonical.is_file() || plugin::is_bundle_dir(&canonical));
         if already {
             let message = format!("{} is already a plugin here", canonical.display());
@@ -2828,7 +2825,7 @@ impl App {
                 plugin: None,
                 source: source.clone(),
                 overwrite: self
-                    .config
+                    .config()
                     .plugin_dirs
                     .first()
                     .is_some_and(|dir| dir.join(&name).exists()),
@@ -2843,7 +2840,7 @@ impl App {
             exit_after: None,
             named: false,
         };
-        let dirs = self.config.plugin_dirs.clone();
+        let dirs = self.config().plugin_dirs.clone();
         let taken = |candidate: &str| dirs.first().is_some_and(|dir| dir.join(candidate).exists());
         let single =
             canonical.is_file() && !crate::package::is_zip_source(&canonical.to_string_lossy());
@@ -3010,7 +3007,7 @@ impl App {
             Ready::Install { files, single } => {
                 let name = name.unwrap_or_else(|| summary.name.clone());
                 let one_script = single;
-                if one_script && !plugin_file_name_ok(&name)
+                if one_script && !crate::install::file_name_ok(&name)
                     || !one_script && !crate::package::valid_package_name(&name)
                 {
                     Err(format!("invalid plugin name {name:?}"))
@@ -3021,20 +3018,18 @@ impl App {
                         "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
                     ))
                 } else {
-                    plugin::ensure_plugin_dirs(&self.config);
-                    match self.config.plugin_dirs.first().cloned() {
+                    plugin::ensure_plugin_dirs(self.config());
+                    match self.config().plugin_dirs.first().cloned() {
                         None => Err("addplugin needs a plugin directory".to_string()),
                         Some(dir) => {
                             let exists_now = dir.join(&name).exists();
                             if exists_now && !summary.overwrite {
                                 Err(format!("a plugin appeared at {name:?}; ask again"))
                             } else {
-                                let written = if one_script {
-                                    write_plugin(&dir, &name, &files[0].bytes, exists_now)
-                                } else {
-                                    crate::package::write_package(&dir, &name, &files, exists_now)
-                                };
-                                match written {
+                                match self
+                                    .installer
+                                    .install(&name, &files, one_script, exists_now)
+                                {
                                     Ok(target) => {
                                         let message = if one_script {
                                             match summary.source {
@@ -3065,7 +3060,7 @@ impl App {
             }
             Ready::Ephemeral { bytes, exit_after } => {
                 let name = name.unwrap_or_else(|| summary.name.clone());
-                if !plugin_file_name_ok(&name) {
+                if !crate::install::file_name_ok(&name) {
                     Err(format!("invalid plugin name {name:?}"))
                 } else {
                     match self.ephemeral.set(&name, &bytes, exit_after) {
@@ -3095,12 +3090,14 @@ impl App {
                         self.start_run(index, RefreshReason::Manual);
                         if always_allow {
                             let known = self
-                                .config
+                                .config()
                                 .refresh_env_allowed
                                 .iter()
                                 .any(|allowed| allowed.eq_ignore_ascii_case(&summary.name));
                             if !known {
-                                self.config.refresh_env_allowed.push(summary.name.clone());
+                                self.config_mut()
+                                    .refresh_env_allowed
+                                    .push(summary.name.clone());
                                 if let Err(e) = self.persist_config() {
                                     log::warn!("cannot record the URL variables allowance: {e}");
                                 }
@@ -3192,9 +3189,9 @@ impl App {
             }
         }
         let result = if enabled {
-            plugin::enable_plugin(path, &self.config.plugin_dirs)
+            plugin::enable_plugin(path, &self.config().plugin_dirs)
         } else {
-            plugin::disable_plugin(path, &self.config.plugin_dirs)
+            plugin::disable_plugin(path, &self.config().plugin_dirs)
         };
         match result {
             Ok(target) => {
@@ -3254,8 +3251,13 @@ impl App {
                 enabled,
             } => {
                 self.stop_plugins_at(&path);
-                let result =
-                    plugin::apply_edit(&path, &name, &interval, enabled, &self.config.plugin_dirs);
+                let result = plugin::apply_edit(
+                    &path,
+                    &name,
+                    &interval,
+                    enabled,
+                    &self.config().plugin_dirs,
+                );
                 match result {
                     Ok(target) => {
                         let message =
@@ -3263,7 +3265,7 @@ impl App {
                         log::info!("{message}");
                         let from = plugin::environment_key(&path);
                         let to = plugin::environment_key(&target);
-                        if from != to && self.config.rename_plugin_environment(&from, &to) {
+                        if from != to && self.config_mut().rename_plugin_environment(&from, &to) {
                             if let Err(e) = self.persist_config() {
                                 log::warn!("cannot write configuration: {e}");
                             }
@@ -3288,7 +3290,7 @@ impl App {
             ControlRequest::RemovePlugin { path } => {
                 self.stop_plugins_at(&path);
                 if self
-                    .config
+                    .config_mut()
                     .forget_plugin_environment(&plugin::environment_key(&path))
                 {
                     if let Err(e) = self.persist_config() {
@@ -3306,7 +3308,7 @@ impl App {
                         Err(message) => ControlResponse::Error { message },
                     };
                 }
-                match plugin::remove_plugin(&path, &self.config.plugin_dirs) {
+                match plugin::remove_plugin(&path, &self.config().plugin_dirs) {
                     Ok(()) => {
                         let message = format!("removed plugin {}", path.display());
                         log::info!("{message}");
@@ -3335,7 +3337,7 @@ impl App {
                 };
                 let key = plugin::environment_key(&state.plugin.display_path);
                 let canonical = match &environment {
-                    Some(name) => match self.config.environment_named(name) {
+                    Some(name) => match self.config().environment_named(name) {
                         // `Default` is what an absent mapping means, so it is
                         // never stored.
                         Some(entry) if entry.is_default() => None,
@@ -3350,7 +3352,7 @@ impl App {
                 };
                 let mut notice = None;
                 if self
-                    .config
+                    .config_mut()
                     .set_plugin_environment(&key, canonical.as_deref())
                 {
                     if let Err(e) = self.persist_config() {
@@ -3505,12 +3507,12 @@ impl App {
                     anchor,
                     self.theme,
                     self.scale,
-                    self.config.menu_scale,
+                    self.config().menu_scale,
                     opaque,
                     crate::webview::system_font_px(),
                     damage,
-                    self.config.menu_shadow_enabled(),
-                    self.config.hide_empty_icon_column,
+                    self.config().menu_shadow_enabled(),
+                    self.config().hide_empty_icon_column,
                 );
                 ControlResponse::MenuHtml { html }
             }
@@ -3599,12 +3601,12 @@ impl App {
                 valid: if package {
                     crate::package::valid_package_name(&name)
                 } else {
-                    plugin_file_name_ok(&name)
+                    crate::install::file_name_ok(&name)
                 },
                 taken: if ephemeral {
                     self.ephemeral.taken(&name)
                 } else {
-                    self.config
+                    self.config()
                         .plugin_dirs
                         .first()
                         .is_some_and(|dir| dir.join(&name).exists())
@@ -3656,7 +3658,7 @@ impl App {
                         &model.nodes,
                         self.theme,
                         self.scale,
-                        self.config.hide_empty_icon_column,
+                        self.config().hide_empty_icon_column,
                     ),
                     dark: self.theme.is_dark(),
                 }
@@ -3678,10 +3680,11 @@ impl App {
             }
             ControlRequest::OpenConfigFolder => {
                 let path = self
-                    .config_path
+                    .store
+                    .path()
                     .parent()
                     .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| self.config_path.clone());
+                    .unwrap_or_else(|| self.store.path().to_path_buf());
                 open_path(&path)
             }
             ControlRequest::OpenLogFile => open_path(&crate::platform::log_file_path()),
@@ -3697,7 +3700,7 @@ impl App {
             }
             ControlRequest::OpenPluginFolder => {
                 let dir = self
-                    .config
+                    .config()
                     .plugin_dirs
                     .first()
                     .cloned()
@@ -3716,7 +3719,7 @@ impl App {
                             .to_string(),
                     };
                 }
-                if self.config.menu_renderer == "native" {
+                if self.config().menu_renderer == "native" {
                     return ControlResponse::Error {
                         message: "menu_renderer is native".to_string(),
                     };
@@ -3747,60 +3750,30 @@ impl App {
     /// Write the in-memory configuration to the configured path, keeping the
     /// command-line plugin directories out of the file.
     fn persist_config(&self) -> Result<(), String> {
-        let mut file_config = self.config.clone();
-        file_config.plugin_dirs = self.file_plugin_dirs.clone();
-        file_config
-            .write_to(&self.config_path)
-            .map_err(|e| format!("{e:#}"))
+        self.store.persist()
     }
 
     fn save_config(&mut self, mut next: Config) -> Result<String, String> {
-        let previous_startup = self.config.run_at_startup;
-        let previous_access = self.config.url_access_level();
-        // Before normalisation: it repairs a bad template with the platform
-        // default, which would hide the problem from the person who typed it.
-        next.validate_templates()?;
-        next.normalize();
+        let previous_startup = self.config().run_at_startup;
+        let previous_access = self.config().url_access_level();
         // A mapping names a plugin that has to be here, so one that names none
         // is dropped: the walk that decides counts disabled plugins and the ones
-        // an override hides.
-        let known = known_plugin_keys(&self.config, &self.disabled_plugins);
+        // an override hides. The store checks and writes the rest.
+        next.normalize();
+        let known = known_plugin_keys(self.config(), &self.disabled_plugins);
         let before = next.plugin_environments.len();
         next.plugin_environments
             .retain(|key, _| known.contains(key));
         if next.plugin_environments.len() != before {
             log::info!("plugin_environments: dropped mappings for plugins that are not here");
         }
-        if !crate::config::valid_log_level(&next.log_level) {
-            return Err(format!(
-                "invalid log level {:?}; use trace, debug, info, warn or error",
-                next.log_level
-            ));
-        }
-        if !crate::config::valid_menu_renderer(&next.menu_renderer) {
-            return Err("menu_renderer must be auto, native or rich".to_string());
-        }
-        if !crate::config::valid_menu_surface(&next.menu_surface) {
-            return Err("menu_surface must be auto, layer-shell, fullscreen or x11".to_string());
-        }
-        if !crate::config::valid_menu_shadow(&next.menu_shadow) {
-            return Err("menu_shadow must be auto, on or off".to_string());
-        }
-        if !crate::config::valid_url_access(&next.url_access) {
-            return Err("url_access must be all, cli, internal or off".to_string());
-        }
-        next.write_to(&self.config_path)
-            .map_err(|e| format!("{e:#}"))?;
-        self.file_plugin_dirs = next.plugin_dirs.clone();
         let startup_wanted = next.run_at_startup;
         let access_wanted = next.url_access_level();
-        let mut effective = next;
-        effective.set_plugin_dirs(self.plugin_dir_override.clone());
-        self.config = effective;
-        logging::set_level(&self.config.log_level);
+        self.store.save(next)?;
+        logging::set_level(&self.config().log_level);
         self.warn_about_rich_availability();
         self.scale =
-            crate::tray::render::scale_for(Some(self.monitor_scale), self.config.tray_scale);
+            crate::tray::render::scale_for(Some(self.monitor_scale), self.config().tray_scale);
         self.reload_plugins();
         // The scales are part of what is drawn: re-render every icon, and let
         // the next menu be built with the new menu_scale.
@@ -3855,12 +3828,26 @@ impl App {
         };
         // The preview is what the tray shows: one glyph on a compact item, the
         // line with its text where the item carries a title.
-        let asset_dir = Some(state.plugin.working_dir());
-        let image = if crate::tray::compact_items(&self.config) {
-            crate::tray::render::compact_image(line, self.theme, self.scale, asset_dir)
+        let compact = crate::tray::compact_items(self.config());
+        let slot = if compact {
+            (22.0 * self.scale).round().max(1.0) as u32
         } else {
-            crate::tray::render::render_line(line, self.theme, self.scale, asset_dir)
-                .map(|r| r.image)
+            (15.0 * self.scale).round().max(1.0) as u32
+        };
+        let view = crate::present::row(
+            line,
+            &crate::present::tray_context(
+                self.theme,
+                self.scale,
+                Some(state.plugin.working_dir()),
+                slot,
+                &state.plugin.id,
+            ),
+        );
+        let image = if compact {
+            crate::tray::render::compact_image(&view, self.theme, self.scale)
+        } else {
+            crate::tray::render::render_line(&view, self.theme, self.scale).map(|r| r.image)
         };
         let image = image.ok_or_else(|| "empty tray line".to_string())?;
         let width = image.width();
@@ -4116,70 +4103,6 @@ fn open_path(path: &std::path::Path) -> ControlResponse {
     }
 }
 
-/// Whether a request writes one script or a package: an inline body or a bare
-/// script URL is one file, while an archive or a list of files is a package —
-/// even when the archive happens to hold a single `plugin.sh`.
-fn installs_one_script(sources: &crate::url::PluginSources) -> bool {
-    match sources {
-        crate::url::PluginSources::Single(crate::url::PluginSource::Content(_)) => true,
-        crate::url::PluginSources::Single(crate::url::PluginSource::Url(src)) => {
-            !crate::package::is_zip_source(src)
-        }
-        crate::url::PluginSources::Files(_) => false,
-    }
-}
-
-/// What an `addplugin` request installs: the package's own root name when it
-/// had one, and the files themselves.
-fn fetch_package(
-    name: &str,
-    sources: &crate::url::PluginSources,
-) -> Result<(Option<String>, Vec<crate::package::StagedFile>), String> {
-    use crate::package::{StagedFile, MAX_FILE_BYTES, MAX_TOTAL_BYTES};
-    use crate::url::{PluginSource, PluginSources};
-    if let Some(text) = sources.content() {
-        return Ok((
-            None,
-            vec![StagedFile {
-                path: std::path::PathBuf::from(name),
-                bytes: text.as_bytes().to_vec(),
-            }],
-        ));
-    }
-    match sources {
-        PluginSources::Single(PluginSource::Url(src)) => {
-            if crate::package::is_zip_source(src) {
-                let bytes = crate::url::download_with_limit(src, MAX_TOTAL_BYTES)?;
-                let package = crate::package::stage_zip(&bytes)?;
-                Ok((package.root, package.files))
-            } else {
-                let bytes = crate::url::download(src)?;
-                Ok((
-                    None,
-                    vec![StagedFile {
-                        path: std::path::PathBuf::from(crate::url::name_from_url(src)),
-                        bytes,
-                    }],
-                ))
-            }
-        }
-        PluginSources::Files(urls) => {
-            let mut files = Vec::with_capacity(urls.len());
-            for src in urls {
-                let bytes = crate::url::download_with_limit(src, MAX_FILE_BYTES)?;
-                files.push(StagedFile {
-                    path: std::path::PathBuf::from(crate::url::name_from_url(src)),
-                    bytes,
-                });
-            }
-            Ok((None, files))
-        }
-        PluginSources::Single(PluginSource::Content(_)) => {
-            Err("addplugin carried content the fetch path does not read".to_string())
-        }
-    }
-}
-
 /// Fill a prompt from what was staged: every file it will write, the sentence a
 /// package carrying something unreadable must show, and — when the request
 /// named no target — the package's own root as the name.
@@ -4327,115 +4250,6 @@ fn body_text(bytes: &[u8]) -> String {
 ///
 /// Discovery ignores dot names and reads the suffixes as sidecars, so a name
 /// with either would report success for a plugin that never appears.
-fn plugin_file_name_ok(name: &str) -> bool {
-    crate::url::valid_name(name)
-        && !name.ends_with(".vars.json")
-        && !name.ends_with(".off")
-        && !name.ends_with(".disabled")
-}
-
-/// Write a plugin script into `dir`, staging it beside its target.
-///
-/// The file is written under a dot name and renamed into place: discovery
-/// skips dot names, the rename is atomic on the destination filesystem, and the
-/// mode that makes a script executable survives it. `replace` says whether an
-/// existing file at `name` is replaced; it is decided by the caller, which has
-/// seen what the reader was told.
-fn write_plugin(
-    dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-    replace: bool,
-) -> Result<PathBuf, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    if !plugin_file_name_ok(name) {
-        return Err(format!("invalid plugin name {name:?}"));
-    }
-    // Claiming a name is a check followed by a rename, so only one installer
-    // may be between them at a time.
-    let _installing = crate::package::install_lock();
-    let target = dir.join(name);
-    if target.exists() {
-        if !replace {
-            return Err(format!("plugin already exists: {}", target.display()));
-        }
-        // `rename` replaces a file on Unix but not on Windows.
-        let _ = std::fs::remove_file(&target);
-    }
-    static STAGE: AtomicU64 = AtomicU64::new(0);
-    let staged = dir.join(format!(
-        ".download-{}-{}.tmp",
-        std::process::id(),
-        STAGE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = crate::fsutil::write_private(&staged, bytes).and_then(|()| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
-        }
-        std::fs::rename(&staged, &target)
-    });
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("cannot stage {name}: {e}"));
-    }
-    Ok(target)
-}
-
-/// Install what an `addplugin` row or CLI command names, without a prompt.
-///
-/// A menu row and the command line name code the reader chose deliberately, so
-/// the files are written under the same rules the prompted path uses: one
-/// script, or a staged package.
-fn install_plugin(
-    config: &Config,
-    name: Option<&str>,
-    sources: &crate::url::PluginSources,
-) -> Result<PathBuf, String> {
-    let dir = config
-        .plugin_dirs
-        .first()
-        .cloned()
-        .ok_or_else(|| "addplugin needs a plugin directory".to_string())?;
-    plugin::ensure_plugin_dirs(config);
-    // Content is written under the name it carries; a package's own root wins
-    // over the name a URL implies.
-    let derived = name
-        .map(str::to_string)
-        .or_else(|| {
-            sources.urls().first().map(|src| {
-                if crate::package::is_zip_source(src) {
-                    crate::package::package_name_for(src)
-                } else {
-                    crate::url::name_from_url(src)
-                }
-            })
-        })
-        .unwrap_or_else(|| "plugin.1m.sh".to_string());
-    let (root, files) = fetch_package(&derived, sources)?;
-    let name = name.map(str::to_string).or_else(|| {
-        root.as_deref()
-            .map(|root| root.strip_suffix(".swiftbar").unwrap_or(root).to_string())
-            .filter(|root| crate::package::valid_package_name(root))
-    });
-    let name = name.unwrap_or(derived);
-    if installs_one_script(sources) {
-        let bytes = files
-            .first()
-            .map(|file| file.bytes.as_slice())
-            .unwrap_or(&[]);
-        if !plugin::staged_is_plugin(&name, bytes) {
-            return Err(format!(
-                "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
-            ));
-        }
-        write_plugin(&dir, &name, bytes, false)
-    } else {
-        crate::package::write_package(&dir, &name, &files, false)
-    }
-}
-
 pub fn run(
     config: Config,
     config_path: Option<PathBuf>,
@@ -4706,7 +4520,7 @@ pub fn run(
                 }
                 match outcome {
                     Ok((root, files)) => {
-                        let dirs = app.config.plugin_dirs.clone();
+                        let dirs = app.config().plugin_dirs.clone();
                         let taken = |candidate: &str| {
                             dirs.first().is_some_and(|dir| dir.join(candidate).exists())
                         };
@@ -4927,8 +4741,8 @@ fn entry_named(nodes: &[menu::MenuNode], needle: &str) -> Option<String> {
     for node in nodes {
         match node {
             menu::MenuNode::Entry(entry) => {
-                if entry.enabled
-                    && entry.text.to_lowercase().contains(&needle)
+                if entry.view.enabled
+                    && entry.view.text.label.to_lowercase().contains(&needle)
                     && entry.id.is_some()
                 {
                     return entry.id.clone();
@@ -4962,10 +4776,7 @@ fn known_plugin_keys(config: &Config, disabled: &[plugin::DisabledPlugin]) -> Ha
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        click_policy, confirm_kind, installs_one_script, known_plugin_keys, page_anchor,
-        url_refusal, write_plugin, Origin,
-    };
+    use super::{click_policy, confirm_kind, known_plugin_keys, page_anchor, url_refusal, Origin};
     use crate::config::{Config, Override};
     use crate::confirm::ConfirmationKind;
     use crate::plugin;
@@ -4978,16 +4789,16 @@ mod tests {
     #[test]
     fn an_archive_is_always_a_package() {
         use crate::url::{PluginSource, PluginSources};
-        assert!(installs_one_script(&PluginSources::Single(
+        assert!(crate::install::is_one_script(&PluginSources::Single(
             PluginSource::Content("echo hi".into())
         )));
-        assert!(installs_one_script(&PluginSources::Single(
+        assert!(crate::install::is_one_script(&PluginSources::Single(
             PluginSource::Url("https://example.com/weather.5m.sh".into())
         )));
-        assert!(!installs_one_script(&PluginSources::Single(
+        assert!(!crate::install::is_one_script(&PluginSources::Single(
             PluginSource::Url("https://example.com/fx.zip".into())
         )));
-        assert!(!installs_one_script(&PluginSources::Files(vec![
+        assert!(!crate::install::is_one_script(&PluginSources::Files(vec![
             "https://example.com/a.sh".into()
         ])));
     }
@@ -5053,17 +4864,21 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let first = write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho one\n", false).unwrap();
+        let first =
+            crate::install::write_for_test(&dir, "x.1m.sh", b"#!/bin/sh\necho one\n", false)
+                .unwrap();
         assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho one\n");
 
-        let refused = write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", false).unwrap_err();
+        let refused =
+            crate::install::write_for_test(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", false)
+                .unwrap_err();
         assert!(refused.starts_with("plugin already exists"), "{refused}");
         assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho one\n");
 
-        write_plugin(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", true).unwrap();
+        crate::install::write_for_test(&dir, "x.1m.sh", b"#!/bin/sh\necho two\n", true).unwrap();
         assert_eq!(std::fs::read(&first).unwrap(), b"#!/bin/sh\necho two\n");
 
-        let invalid = write_plugin(&dir, "../x", b"", true).unwrap_err();
+        let invalid = crate::install::write_for_test(&dir, "../x", b"", true).unwrap_err();
         assert_eq!(invalid, "invalid plugin name \"../x\"");
 
         // The staging file is gone either way: only the plugin is left.

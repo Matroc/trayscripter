@@ -1,21 +1,18 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::plugin::{self, Plugin};
 use crate::scheduler::RefreshReason;
 use crate::theme::Theme;
 
-const STDOUT_CAP: usize = 1_048_576;
-const STDERR_CAP: usize = 65_536;
+pub use crate::process::kill_tree;
+use crate::process::ProcessSpec;
 
 static LAUNCH_TIME: LazyLock<String> = LazyLock::new(|| {
     time::OffsetDateTime::now_utc()
@@ -72,8 +69,10 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         }
     };
 
-    let mut child = match crate::exec::spawn_launcher(&mut prepared.command) {
-        Ok(child) => child,
+    let mut spec = ProcessSpec::new(prepared.command, req.plugin.working_dir().to_path_buf());
+    spec.timeout = Duration::from_secs(req.cfg.timeout_secs.max(1));
+    let mut running = match crate::exec::spawn_launcher(&mut spec) {
+        Ok(running) => running,
         Err(e) => {
             return RunResult {
                 stdout: String::new(),
@@ -85,141 +84,52 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         }
     };
     if let Some(body) = prepared.stdin_body.take() {
-        write_stdin_body(&mut child, &body);
+        running.write_stdin(body.as_bytes());
     }
 
-    let pid = child.id();
+    let pid = running.pid();
     store_slot(child_slot, req.seq, pid);
+    let outcome = running.wait_timeout(&req.cancel);
+    clear_slot(child_slot, req.seq, pid);
     if req.cancel.load(Ordering::SeqCst) {
-        kill_tree(pid);
-        let _ = child.wait();
-        clear_slot(child_slot, req.seq, pid);
         return cancelled_result();
     }
-
-    let readers = read_output(&mut child);
-    let exit = wait_for_exit(
-        &mut child,
-        pid,
-        Duration::from_secs(req.cfg.timeout_secs.max(1)),
-    );
-    clear_slot(child_slot, req.seq, pid);
-    if let Some(error) = &exit.error {
+    if outcome.truncated_stdout {
         crate::logging::plugin_log(
             &req.plugin.id,
             log::Level::Warn,
-            format_args!("waiting for plugin: {error}"),
+            format_args!(
+                "plugin: stdout exceeded {} bytes; truncated",
+                crate::process::STDOUT_CAP
+            ),
         );
     }
-    let output = finish_readers(readers, pid, &req.plugin.id, "plugin");
+    if outcome.truncated_stderr {
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Warn,
+            format_args!(
+                "plugin: stderr exceeded {} bytes; truncated",
+                crate::process::STDERR_CAP
+            ),
+        );
+    }
     RunResult {
-        stdout: output.stdout,
-        stderr: output.stderr,
-        status: exit.status,
-        timed_out: exit.timed_out,
-        stdout_truncated: output.stdout_truncated,
+        stdout: clipped(outcome.stdout, outcome.truncated_stdout),
+        stderr: clipped(outcome.stderr, outcome.truncated_stderr),
+        status: outcome.status,
+        timed_out: outcome.timed_out,
+        stdout_truncated: outcome.truncated_stdout,
     }
 }
 
-/// Reader threads for a spawned child's piped stdout and stderr.
-pub(crate) struct Readers {
-    stdout: Option<mpsc::Receiver<ReadEvent>>,
-    stderr: Option<mpsc::Receiver<ReadEvent>>,
-}
-
-pub(crate) fn read_output(child: &mut Child) -> Readers {
-    Readers {
-        stdout: child
-            .stdout
-            .take()
-            .map(|reader| spawn_reader(reader, STDOUT_CAP)),
-        stderr: child
-            .stderr
-            .take()
-            .map(|reader| spawn_reader(reader, STDERR_CAP)),
+/// The collected bytes as text, marked when the reader dropped some.
+fn clipped(bytes: Vec<u8>, truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    if truncated {
+        text.push_str("\n\u{2026}");
     }
-}
-
-/// How a child ended: its exit code, whether the timeout fired, and the error
-/// that made waiting impossible.
-pub(crate) struct Exit {
-    pub status: Option<i32>,
-    pub timed_out: bool,
-    pub error: Option<String>,
-}
-
-/// Poll a child until it exits or `timeout` expires. A timeout kills the whole
-/// process group and reaps the child.
-pub(crate) fn wait_for_exit(child: &mut Child, pid: u32, timeout: Duration) -> Exit {
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut error = None;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) if Instant::now() >= deadline => {
-                timed_out = true;
-                kill_tree(pid);
-                let _ = child.kill();
-                break child.wait().ok().and_then(|status| status.code());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                error = Some(e.to_string());
-                kill_tree(pid);
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    Exit {
-        status,
-        timed_out,
-        error,
-    }
-}
-
-/// What a finished child wrote, after the shared cap and detachment policy.
-pub(crate) struct Output {
-    pub stdout: String,
-    pub stderr: String,
-    pub stdout_truncated: bool,
-}
-
-/// Join the readers of an exited child. A reader that never finishes means a
-/// descendant still holds the pipe, so the process group is killed.
-pub(crate) fn finish_readers(readers: Readers, pid: u32, plugin_id: &str, what: &str) -> Output {
-    let (stdout, stdout_truncated, stdout_detached) =
-        join_reader(readers.stdout, STDOUT_CAP, plugin_id);
-    let (stderr, stderr_truncated, stderr_detached) =
-        join_reader(readers.stderr, STDERR_CAP, plugin_id);
-    if stdout_detached || stderr_detached {
-        crate::logging::plugin_log(
-            plugin_id,
-            log::Level::Warn,
-            format_args!("{what}: descendant kept output open; killing the process group"),
-        );
-        kill_tree(pid);
-    }
-    if stdout_truncated {
-        crate::logging::plugin_log(
-            plugin_id,
-            log::Level::Warn,
-            format_args!("{what}: stdout exceeded {STDOUT_CAP} bytes; truncated"),
-        );
-    }
-    if stderr_truncated {
-        crate::logging::plugin_log(
-            plugin_id,
-            log::Level::Warn,
-            format_args!("{what}: stderr exceeded {STDERR_CAP} bytes; truncated"),
-        );
-    }
-    Output {
-        stdout,
-        stderr,
-        stdout_truncated,
-    }
+    text
 }
 
 /// Build the child command of a run: executable, working directory, stdin
@@ -314,18 +224,6 @@ pub(crate) fn prepared_command(
     Ok(prepared)
 }
 
-/// Give a started child the script on its stdin, then close the pipe so it sees
-/// the end. Only a `{stdin}` environment command arranges this.
-pub(crate) fn write_stdin_body(child: &mut Child, body: &str) {
-    use std::io::Write;
-    let Some(mut stdin) = child.stdin.take() else {
-        return;
-    };
-    if let Err(e) = stdin.write_all(body.as_bytes()) {
-        log::warn!("cannot give the script to the child on stdin: {e}");
-    }
-}
-
 fn cancelled_result() -> RunResult {
     RunResult {
         stdout: String::new(),
@@ -350,99 +248,6 @@ pub(crate) fn clear_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: 
             *slot = None;
         }
     }
-}
-
-pub(crate) enum ReadEvent {
-    Data(Vec<u8>),
-    Truncated,
-}
-
-pub(crate) fn spawn_reader<R>(mut reader: R, cap: usize) -> mpsc::Receiver<ReadEvent>
-where
-    R: Read + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        let mut total = 0usize;
-        let mut truncated = false;
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if total < cap {
-                        let take = n.min(cap - total);
-                        if take > 0 {
-                            let _ = tx.send(ReadEvent::Data(chunk[..take].to_vec()));
-                            total += take;
-                        }
-                        if take < n && !truncated {
-                            let _ = tx.send(ReadEvent::Truncated);
-                            truncated = true;
-                        }
-                    } else if !truncated {
-                        let _ = tx.send(ReadEvent::Truncated);
-                        truncated = true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-    });
-    rx
-}
-
-pub(crate) fn join_reader(
-    rx: Option<mpsc::Receiver<ReadEvent>>,
-    cap: usize,
-    plugin_id: &str,
-) -> (String, bool, bool) {
-    let Some(rx) = rx else {
-        return (String::new(), false, false);
-    };
-    let mut data = Vec::new();
-    let mut truncated = false;
-    let mut detached = false;
-    // One budget for the whole join, not per message: a descendant that writes
-    // a byte every few hundred milliseconds keeps restarting a per-message
-    // timeout forever, and the run would never finish.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            crate::logging::plugin_log(
-                plugin_id,
-                log::Level::Warn,
-                format_args!("output reader did not finish; detached"),
-            );
-            detached = true;
-            break;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(ReadEvent::Data(chunk)) => {
-                let remaining = cap.saturating_sub(data.len());
-                if chunk.len() > remaining {
-                    data.extend_from_slice(&chunk[..remaining]);
-                    truncated = true;
-                } else {
-                    data.extend_from_slice(&chunk);
-                }
-            }
-            Ok(ReadEvent::Truncated) => truncated = true,
-            // Unreachable: the deadline above bounds every wait.
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                detached = true;
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    let mut text = String::from_utf8_lossy(&data).to_string();
-    if truncated {
-        text.push_str("\n\u{2026}");
-    }
-    (text, truncated, detached)
 }
 
 fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
@@ -572,43 +377,9 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-pub fn kill_tree(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("taskkill");
-        command
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::platform::hide_console(&mut command);
-        let _ = command.status();
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = pid;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn capped_reader_marks_only_dropped_bytes() {
-        let rx = spawn_reader(std::io::Cursor::new(vec![b'x'; 32]), 32);
-        let (text, truncated, _) = join_reader(Some(rx), 32, "test");
-        assert_eq!(text.len(), 32);
-        assert!(!truncated);
-
-        let rx = spawn_reader(std::io::Cursor::new(vec![b'x'; 33]), 32);
-        let (text, truncated, _) = join_reader(Some(rx), 32, "test");
-        assert_eq!(text.len(), 32 + 4);
-        assert!(truncated);
-    }
 
     /// Regression for N7/F11: slot ownership is sequence and PID specific.
     #[test]

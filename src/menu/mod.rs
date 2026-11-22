@@ -8,13 +8,9 @@ use tray_icon::menu::accelerator::Accelerator;
 #[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 
-/// On Linux the menu is built from the entries themselves, so the accelerator
-/// stays the `key=` text it was parsed from.
-#[cfg(target_os = "linux")]
-pub type Accelerator = String;
-
 use crate::model::{has_action, Item, MenuLine, Params};
 use crate::plugin::DisabledPlugin;
+use crate::present::{Picture, RowView};
 use crate::scheduler::PluginState;
 use crate::theme::Theme;
 
@@ -87,6 +83,11 @@ pub struct MenuModel {
     pub actions: HashMap<String, ClickAction>,
     /// `shortcut=` values of this menu, mapped to the item they trigger.
     pub shortcuts: BTreeMap<String, crate::hotkey::Shortcut>,
+    /// The theme the rows were resolved for, so a native presenter can
+    /// rasterise a symbol in the same colour.
+    pub theme: Theme,
+    /// The device scale the rows were resolved for.
+    pub scale: f32,
 }
 
 #[derive(Clone)]
@@ -105,19 +106,18 @@ impl MenuModel {
 
 fn nodes_need_rich(nodes: &[MenuNode]) -> bool {
     nodes.iter().any(|node| match node {
-        MenuNode::Entry(entry) => entry.style.rich || is_svg(entry.icon.as_ref()),
+        MenuNode::Entry(entry) => row_needs_rich(&entry.view),
         MenuNode::Submenu(submenu) => {
-            submenu.style.rich
-                || is_svg(submenu.icon.as_ref())
-                || nodes_need_rich(&submenu.children)
+            row_needs_rich(&submenu.view) || nodes_need_rich(&submenu.children)
         }
         MenuNode::Separator => false,
     })
 }
 
-/// Whether a row's picture is SVG source, which only the rich renderer embeds.
-fn is_svg(icon: Option<&EntryImage>) -> bool {
-    matches!(icon, Some(EntryImage::Svg { .. }))
+/// Whether a row carries something only a page can draw: its own styling, or a
+/// picture with no bitmap form.
+fn row_needs_rich(view: &RowView) -> bool {
+    view.rich || view.picture.as_ref().is_some_and(Picture::is_svg)
 }
 
 /// Which renderer draws a menu, and why.
@@ -168,183 +168,20 @@ pub fn renderer_choice(
     }
 }
 
-/// Styling a row carries for the rich renderer. Native menus ignore it.
-#[derive(Debug, Clone, Default)]
-pub struct EntryStyle {
-    pub spans: Vec<crate::model::Span>,
-    pub color: Option<String>,
-    pub font: Option<String>,
-    pub size: Option<f32>,
-    pub badge: Option<String>,
-    pub tooltip: Option<String>,
-    pub sfcolor: Option<String>,
-    /// Colour for inline symbol *i+1* (`sfcolor1`, `sfcolor2`, …).
-    pub sfcolor_inline: Vec<Option<String>>,
-    /// `key=` as the row displays it. Native menus hand a parsed `Accelerator`
-    /// to `muda` instead; that type has no cross-platform text form.
-    pub shortcut: Option<String>,
-    /// The same chord in the spelling the rich renderer matches key events
-    /// against (`ctrl+alt+k`): modifiers in one order, the key lowercased.
-    pub shortcut_chord: Option<String>,
-    /// The line's leading symbol, when it has one and no `image=` overrides it:
-    /// the webview draws it as a mask so `sfcolor` can tint it.
-    pub symbol: Option<(String, bool)>,
-    /// `sfconfig` colours, in order: the symbol is painted with a vertical
-    /// gradient of them.
-    pub symbol_palette: Vec<String>,
-    /// `sfvalue`, 0.0..=1.0: how much of the symbol the gradient fills.
-    pub symbol_variable: Option<f32>,
-    /// `sfconfig` `scale`: a multiplier for the symbol's size.
-    pub symbol_scale: Option<f32>,
-    /// `sfsize`, in pixels: the size the line asked the leading symbol to be.
-    pub icon_px: Option<f32>,
-    /// `alternate=true`: the row shows only while Option/Alt is held, and hides
-    /// the row above it.
-    pub alternate: bool,
-    /// `fold=true`: a submenu whose children expand in place.
-    pub fold: bool,
-    /// `alwaysVisible=true`: accepted, with no native meaning.
-    pub always_visible: bool,
-    /// True when any rich parameter is present; drives `needs_rich`.
-    pub rich: bool,
-}
-
-/// A `key=` chord in the spelling the page matches key events against.
-///
-/// The page builds the same string from a `keydown` event, so the modifiers are
-/// written in one fixed order (`shift`, `ctrl`, `alt`, `cmd`) and the key is
-/// lowercased. A chord with an unknown modifier, or without a key, has no
-/// page-side form and is left to the native renderer.
-fn page_chord(key: &str) -> Option<String> {
-    let mut pieces: Vec<&str> = key
-        .split('+')
-        .map(str::trim)
-        .filter(|piece| !piece.is_empty())
-        .collect();
-    let key = pieces.pop()?;
-    let mut modifiers = Vec::new();
-    for piece in pieces {
-        let modifier = match piece.to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" => "cmd",
-            "ctrl" | "control" => "ctrl",
-            "alt" | "option" => "alt",
-            "shift" => "shift",
-            _ => return None,
-        };
-        if !modifiers.contains(&modifier) {
-            modifiers.push(modifier);
-        }
-    }
-    let mut parts: Vec<String> = ["shift", "ctrl", "alt", "cmd"]
-        .into_iter()
-        .filter(|name| modifiers.contains(name))
-        .map(str::to_string)
-        .collect();
-    parts.push(key.to_ascii_lowercase());
-    Some(parts.join("+"))
-}
-
-/// The parts of an `sfconfig` value this renderer uses.
-#[derive(Debug, Default, Clone, PartialEq)]
-struct SfConfig {
-    /// Colours for the symbol's gradient, already checked as CSS colours.
-    colors: Vec<String>,
-    /// `small`, `medium` or `large`, as a size multiplier.
-    scale: Option<f32>,
-}
-
-/// Decode an `sfconfig` parameter: base64 over a JSON object.
-///
-/// The payload is plugin output, so everything in it is treated as a hint: a
-/// value that does not decode, does not parse, or holds a colour that is not a
-/// colour is dropped instead of reaching the page.
-fn decode_sfconfig(value: &str) -> Result<SfConfig, String> {
-    use base64::Engine;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(value.trim())
-        .map_err(|e| format!("cannot decode base64: {e}"))?;
-    let json: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("cannot parse JSON: {e}"))?;
-    let mut configuration = SfConfig::default();
-    if let Some(colors) = json.get("colors").and_then(|value| value.as_array()) {
-        for colour in colors {
-            if let Some(colour) = colour.as_str().and_then(crate::menu::html::css_color) {
-                configuration.colors.push(colour);
-            }
-        }
-    }
-    if let Some(scale) = json.get("scale").and_then(|value| value.as_str()) {
-        configuration.scale = match scale.trim().to_ascii_lowercase().as_str() {
-            // The factor sizes the icon box, so it reads as a size change next
-            // to the row's text: `large` was 1.25 at first, which inked only a
-            // few pixels wider than the default box and looked unchanged.
-            "small" => Some(0.75),
-            "medium" => Some(1.0),
-            "large" => Some(1.5),
-            other => {
-                log::debug!("sfconfig scale {other:?} is not small, medium or large");
-                None
-            }
-        };
-    }
-    for ignored in ["renderingMode", "weight"] {
-        if json.get(ignored).is_some() {
-            log::debug!("sfconfig {ignored} is ignored");
-        }
-    }
-    Ok(configuration)
-}
-
+/// One menu row: the id an activation reports, and what every renderer draws.
 #[derive(Clone)]
 pub struct MenuEntry {
     /// `None` for a row that only displays text.
     pub id: Option<String>,
-    pub text: String,
-    pub enabled: bool,
-    pub checked: bool,
-    pub icon: Option<EntryImage>,
-    /// The pixel box `width=`/`height=` asked for, when the line gave both.
-    pub icon_box: Option<(u32, u32)>,
-    pub accelerator: Option<Accelerator>,
-    pub style: EntryStyle,
+    pub view: RowView,
 }
 
-/// A row's picture: a raster, or SVG source the rich renderer embeds itself.
-#[derive(Clone)]
-pub enum EntryImage {
-    Raster(image::RgbaImage),
-    Svg { source: Vec<u8>, size: (u32, u32) },
-}
-
-impl std::fmt::Debug for EntryImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Raster(image) => write!(f, "Raster({:?})", image.dimensions()),
-            Self::Svg { source, size } => write!(f, "Svg({size:?}, {} bytes)", source.len()),
-        }
-    }
-}
-
-impl EntryImage {
-    /// The image a native menu can carry: an SVG has no bitmap form here.
-    pub fn raster(&self) -> Option<&image::RgbaImage> {
-        match self {
-            Self::Raster(image) => Some(image),
-            Self::Svg { .. } => None,
-        }
-    }
-}
-
+/// One submenu: the id an activation reports, its row, and its children.
 #[derive(Clone)]
 pub struct MenuSubmenu {
     pub id: Option<String>,
-    pub text: String,
-    pub enabled: bool,
-    pub icon: Option<EntryImage>,
-    /// The pixel box `width=`/`height=` asked for, when the line gave both.
-    pub icon_box: Option<(u32, u32)>,
+    pub view: RowView,
     pub children: Vec<MenuNode>,
-    pub style: EntryStyle,
 }
 
 impl MenuEntry {
@@ -352,13 +189,7 @@ impl MenuEntry {
     fn label(text: impl Into<String>) -> Self {
         Self {
             id: None,
-            text: text.into(),
-            enabled: false,
-            checked: false,
-            icon: None,
-            icon_box: None,
-            accelerator: None,
-            style: EntryStyle::default(),
+            view: RowView::label(text),
         }
     }
 
@@ -366,13 +197,7 @@ impl MenuEntry {
     fn action(id: String, text: impl Into<String>) -> Self {
         Self {
             id: Some(id),
-            text: text.into(),
-            enabled: true,
-            checked: false,
-            icon: None,
-            icon_box: None,
-            accelerator: None,
-            style: EntryStyle::default(),
+            view: RowView::action(text),
         }
     }
 }
@@ -385,7 +210,7 @@ impl MenuEntry {
 /// tray icon.
 /// The glyph and colour of a plugin's state in the management menu: an error
 /// for a run that failed, a warning for output the parser had to correct.
-fn status_icon(state: &PluginState, icon_px: f32) -> Option<EntryImage> {
+fn status_picture(state: &PluginState, icon_px: f32) -> Option<Picture> {
     const ERROR: [u8; 3] = [0xe5, 0x48, 0x4d];
     const WARNING: [u8; 3] = [0xd9, 0x9e, 0x2b];
     let (name, colour) = if state.error.is_some() {
@@ -400,7 +225,11 @@ fn status_icon(state: &PluginState, icon_px: f32) -> Option<EntryImage> {
         return None;
     };
     let resolved = crate::icons::resolve(name)?;
-    crate::icons::resolved_image(resolved, icon_px, colour).map(EntryImage::Raster)
+    crate::icons::resolved_image(resolved, icon_px, colour).map(|image| Picture::Raster {
+        image,
+        icon_box: None,
+        template: false,
+    })
 }
 
 fn trayscripter_items(
@@ -455,13 +284,11 @@ fn trayscripter_items(
             )));
         }
 
+        let mut view = RowView::action(state.plugin.name.clone());
+        view.picture = status_picture(state, icon_px);
         plugin_items.push(MenuNode::Submenu(MenuSubmenu {
             id: None,
-            text: state.plugin.name.clone(),
-            enabled: true,
-            icon: status_icon(state, icon_px),
-            icon_box: None,
-            style: EntryStyle::default(),
+            view,
             children: entries,
         }));
     }
@@ -488,11 +315,7 @@ fn trayscripter_items(
     }
     items.push(MenuNode::Submenu(MenuSubmenu {
         id: None,
-        text: "Plugins".to_string(),
-        enabled: true,
-        icon: None,
-        icon_box: None,
-        style: EntryStyle::default(),
+        view: RowView::action("Plugins"),
         children: plugin_items,
     }));
 
@@ -512,6 +335,7 @@ pub fn app_model(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
+    theme: Theme,
     scale: f32,
 ) -> MenuModel {
     let mut actions = HashMap::new();
@@ -530,6 +354,8 @@ pub fn app_model(
         nodes,
         actions,
         shortcuts: BTreeMap::new(),
+        theme,
+        scale,
     }
 }
 
@@ -551,14 +377,19 @@ pub fn model(
         .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
     let mut builder = Builder {
         plugin_index,
-        plugin_id: state.plugin.id.clone(),
-        plugin_name: state.plugin.name.clone(),
-        theme,
+        plugin_name: &state.plugin.name,
         actions: HashMap::new(),
         shortcuts: BTreeMap::new(),
         prefix: state.plugin.fnv8(),
-        icon_size: (18.0 * scale).round().max(1.0) as u32,
-        asset_dir: Some(state.plugin.working_dir().to_path_buf()),
+        context: crate::present::ResolveContext {
+            theme,
+            scale,
+            assets: Some(state.plugin.working_dir()),
+            cache: crate::icons::cache::PictureCache::shared(),
+            icon_size: (18.0 * scale).round().max(1.0) as u32,
+            entry: true,
+            plugin: &state.plugin.id,
+        },
     };
     let mut nodes: Vec<MenuNode> = Vec::new();
 
@@ -581,11 +412,12 @@ pub fn model(
                 continue;
             }
             let id = format!("{}:h{}", builder.prefix, index);
+            let item = builder.entry(line, &id);
             // A compact item shows at most one character of the text, so the
             // line it stands for is repeated at the top of the menu — but only
             // when the item does not already show all of it.
-            let entry = (index > 0 || !crate::tray::render::text_shown(line, compact))
-                .then(|| builder.entry(line, &id));
+            let entry = (index > 0 || !crate::tray::render::text_shown(&item.view, compact))
+                .then_some(item);
             builder.shortcut(
                 &line.params,
                 id.clone(),
@@ -669,11 +501,7 @@ pub fn model(
         )));
         nodes.push(MenuNode::Submenu(MenuSubmenu {
             id: None,
-            text: "Variables".to_string(),
-            enabled: true,
-            icon: None,
-            icon_box: None,
-            style: EntryStyle::default(),
+            view: RowView::action("Variables"),
             children,
         }));
     }
@@ -745,11 +573,7 @@ pub fn model(
     );
     nodes.push(MenuNode::Submenu(MenuSubmenu {
         id: None,
-        text: "trayscripter".to_string(),
-        enabled: true,
-        icon: None,
-        icon_box: None,
-        style: EntryStyle::default(),
+        view: RowView::action("trayscripter"),
         children: app_items,
     }));
 
@@ -757,6 +581,8 @@ pub fn model(
         nodes,
         actions: builder.actions,
         shortcuts: builder.shortcuts,
+        theme,
+        scale,
     })
 }
 
@@ -775,7 +601,7 @@ fn plugin_label(plugin_name: &str, title: &str) -> String {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn to_native(model: MenuModel) -> Result<BuiltMenu, String> {
     let menu = Menu::new();
-    let items = to_native_nodes(&model.nodes)?;
+    let items = to_native_nodes(&model.nodes, model.theme, model.scale)?;
     let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
         items.iter().map(|item| item.as_ref()).collect();
     menu.append_items(&refs).map_err(|e| format!("menu: {e}"))?;
@@ -808,16 +634,16 @@ fn native_node(node: &MenuNode) -> crate::tray::MenuEntrySpec {
     match node {
         MenuNode::Separator => MenuEntrySpec::Separator,
         MenuNode::Entry(entry) => MenuEntrySpec::Entry(MenuItemSpec {
-            label: entry.text.clone(),
-            enabled: entry.enabled,
-            checked: entry.checked,
-            shortcut: shortcut_keys(entry.style.shortcut.as_deref()),
+            label: entry.view.text.label.clone(),
+            enabled: entry.view.enabled,
+            checked: entry.view.checked,
+            shortcut: shortcut_keys(display_accelerator(&entry.view)),
             children: None,
             id: entry.id.clone(),
         }),
         MenuNode::Submenu(submenu) => MenuEntrySpec::Entry(MenuItemSpec {
-            label: submenu.text.clone(),
-            enabled: submenu.enabled,
+            label: submenu.view.text.label.clone(),
+            enabled: submenu.view.enabled,
             checked: false,
             shortcut: Vec::new(),
             children: Some(native_entry(&submenu.children)),
@@ -854,83 +680,111 @@ fn shortcut_keys(text: Option<&str>) -> Vec<Vec<String>> {
 #[cfg(not(target_os = "linux"))]
 fn to_native_nodes(
     nodes: &[MenuNode],
+    theme: Theme,
+    scale: f32,
 ) -> Result<Vec<Box<dyn tray_icon::menu::IsMenuItem>>, String> {
-    nodes.iter().map(to_native_node).collect()
+    nodes
+        .iter()
+        .map(|node| to_native_node(node, theme, scale))
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn to_native_node(node: &MenuNode) -> Result<Box<dyn tray_icon::menu::IsMenuItem>, String> {
+fn to_native_node(
+    node: &MenuNode,
+    theme: Theme,
+    scale: f32,
+) -> Result<Box<dyn tray_icon::menu::IsMenuItem>, String> {
     match node {
         MenuNode::Separator => Ok(Box::new(PredefinedMenuItem::separator())),
         MenuNode::Entry(entry) => {
-            // An SVG row has no bitmap form here, so the native menu shows no
-            // icon for it; the text still carries the row.
-            let icon = match entry
-                .icon
-                .as_ref()
-                .and_then(crate::menu::EntryImage::raster)
-            {
-                Some(image) => Some(native_icon(image)?),
-                None => None,
-            };
+            let icon = native_picture(entry.view.picture.as_ref(), theme, scale)?;
             // `muda` reads `&&` as a literal `&`; the model holds the text as
             // the plugin wrote it.
-            let text = muda_text(&entry.text, icon.is_some());
+            let text = muda_text(&entry.view.text.label, icon.is_some());
+            let accelerator = native_accelerator(&entry.view);
             let Some(id) = &entry.id else {
                 if icon.is_some() {
                     return Err("an icon entry needs an id".to_string());
                 }
                 return Ok(Box::new(MenuItem::new(
                     &text,
-                    entry.enabled,
-                    entry.accelerator,
+                    entry.view.enabled,
+                    accelerator,
                 )));
             };
             if let Some(icon) = icon {
                 return Ok(Box::new(IconMenuItem::with_id(
                     id,
                     &text,
-                    entry.enabled,
+                    entry.view.enabled,
                     Some(icon),
-                    entry.accelerator,
+                    accelerator,
                 )));
             }
-            if entry.checked {
+            if entry.view.checked {
                 return Ok(Box::new(CheckMenuItem::with_id(
                     id,
                     &text,
-                    entry.enabled,
+                    entry.view.enabled,
                     true,
-                    entry.accelerator,
+                    accelerator,
                 )));
             }
             Ok(Box::new(MenuItem::with_id(
                 id,
                 &text,
-                entry.enabled,
-                entry.accelerator,
+                entry.view.enabled,
+                accelerator,
             )))
         }
         MenuNode::Submenu(submenu) => {
-            let children = to_native_nodes(&submenu.children)?;
+            let children = to_native_nodes(&submenu.children, theme, scale)?;
             let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
                 children.iter().map(|item| item.as_ref()).collect();
-            let text = muda_text(&submenu.text, submenu.icon.is_some());
+            let icon = native_picture(submenu.view.picture.as_ref(), theme, scale)?;
+            let text = muda_text(&submenu.view.text.label, icon.is_some());
             let native = match &submenu.id {
-                Some(id) => Submenu::with_id_and_items(id, &text, submenu.enabled, &refs),
-                None => Submenu::with_items(&text, submenu.enabled, &refs),
+                Some(id) => Submenu::with_id_and_items(id, &text, submenu.view.enabled, &refs),
+                None => Submenu::with_items(&text, submenu.view.enabled, &refs),
             }
             .map_err(|e| format!("submenu: {e}"))?;
-            if let Some(image) = submenu
-                .icon
-                .as_ref()
-                .and_then(crate::menu::EntryImage::raster)
-            {
-                native.set_icon(Some(native_icon(image)?));
+            if let Some(image) = icon {
+                native.set_icon(Some(image));
             }
             Ok(Box::new(native))
         }
     }
+}
+
+/// The engine's own bitmap for a row: an SVG has no native form here, and a
+/// symbol is rasterised at the icon size a native menu draws.
+#[cfg(not(target_os = "linux"))]
+fn native_picture(
+    picture: Option<&Picture>,
+    theme: Theme,
+    scale: f32,
+) -> Result<Option<tray_icon::menu::Icon>, String> {
+    let Some(picture) = picture else {
+        return Ok(None);
+    };
+    match picture {
+        Picture::Raster { image, .. } => Ok(Some(native_icon(image)?)),
+        Picture::Svg { .. } => Ok(None),
+        Picture::Symbol { name, filled, .. } => {
+            let px = (18.0 * scale).round().max(1.0);
+            crate::icons::symbol_image_filled(name, *filled, px, theme)
+                .map(|image| native_icon(&image))
+                .transpose()
+        }
+    }
+}
+
+/// A native accelerator, parsed from the display text the row carries.
+#[cfg(not(target_os = "linux"))]
+fn native_accelerator(view: &RowView) -> Option<Accelerator> {
+    let display = view.accelerator.as_ref()?.display.as_str();
+    FromStr::from_str(display).ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -945,9 +799,10 @@ pub(crate) fn build_app_menu(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
     control_available: bool,
+    theme: Theme,
     scale: f32,
 ) -> Result<BuiltMenu, String> {
-    to_native(app_model(states, disabled, control_available, scale))
+    to_native(app_model(states, disabled, control_available, theme, scale))
 }
 
 fn hash_line(line: &MenuLine, hasher: &mut DefaultHasher) {
@@ -1090,24 +945,18 @@ fn warn_once(key: String, warning: impl FnOnce()) {
     }
 }
 
-struct Builder {
+struct Builder<'a> {
     plugin_index: usize,
-    /// The plugin's id, so a warning lands in its own log view.
-    plugin_id: String,
     /// The plugin's name, for the text a shortcut shows when it asks the
     /// desktop for a key.
-    plugin_name: String,
-    theme: Theme,
+    plugin_name: &'a str,
     actions: HashMap<String, ClickAction>,
     shortcuts: BTreeMap<String, crate::hotkey::Shortcut>,
     prefix: String,
-    icon_size: u32,
-    /// The directory a relative `image=` resolves against: the plugin's working
-    /// directory.
-    asset_dir: Option<std::path::PathBuf>,
+    context: crate::present::ResolveContext<'a>,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn node(&mut self, item: &Item, path: &[usize], actionable: bool) -> MenuNode {
         if item.separator {
             return MenuNode::Separator;
@@ -1121,9 +970,8 @@ impl Builder {
                 .join(".")
         );
         if !item.children.is_empty() {
-            let (icon, icon_box) = self.icon(&item.line, &item.line.params);
-            let text = item.line.title.clone();
-            let enabled = !item.line.params.bool("disabled", false);
+            let view = crate::present::row(&item.line, &self.context.submenu());
+            let enabled = view.enabled;
             let mut children: Vec<MenuNode> = Vec::new();
             for (index, child) in item.children.iter().enumerate() {
                 let mut child_path = path.to_vec();
@@ -1132,12 +980,8 @@ impl Builder {
             }
             return MenuNode::Submenu(MenuSubmenu {
                 id: Some(id),
-                text,
-                enabled,
-                icon,
-                icon_box,
+                view,
                 children,
-                style: self.style(&item.line),
             });
         }
 
@@ -1146,7 +990,7 @@ impl Builder {
                 self.shortcut(
                     &item.line.params,
                     id.clone(),
-                    plugin_label(&self.plugin_name, &item.line.title),
+                    plugin_label(self.plugin_name, &item.line.title),
                 );
             }
             self.actions.insert(
@@ -1184,204 +1028,11 @@ impl Builder {
     }
 
     fn entry(&self, line: &MenuLine, id: &str) -> MenuEntry {
-        let params = &line.params;
-        let (icon, icon_box) = self.icon(line, params);
         MenuEntry {
             id: Some(id.to_string()),
-            text: line.title.clone(),
-            enabled: !params.bool("disabled", false) && has_action(params),
-            checked: params.bool("checked", false),
-            icon,
-            icon_box,
-            accelerator: accelerator(params),
-            style: self.style(line),
+            view: crate::present::row(line, &self.context.entry()),
         }
     }
-
-    /// The styling a row carries for the webview renderer.
-    fn style(&self, line: &MenuLine) -> EntryStyle {
-        let params = &line.params;
-        let sfcolor = params.get("sfcolor").map(str::to_string);
-        let sfcolor_inline: Vec<Option<String>> = line
-            .inline
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                params
-                    .get(&format!("sfcolor{}", index + 1))
-                    .map(str::to_string)
-            })
-            .collect();
-        let color = params.get("color").map(str::to_string);
-        let font = params.get("font").map(str::to_string);
-        let size = params.f32("size");
-        let badge = params.get("badge").map(str::to_string);
-        let tooltip = params.get("tooltip").map(str::to_string);
-        let shortcut = params
-            .get("key")
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_string);
-        let shortcut_chord = params.get("key").and_then(page_chord);
-        let has_image = params.get("image").is_some() || params.get("templateimage").is_some();
-        // An `sfimage` name resolves to the bundled glyph the rich renderer
-        // masks, so `sfcolor` and the palette paint it like a `:symbol:` span.
-        let symbol = if has_image {
-            None
-        } else if let Some(value) = params.get("sfimage") {
-            crate::icons::sf_symbol(value)
-                .map(|resolved| (resolved.icon.to_string(), resolved.filled))
-        } else {
-            line.icon.clone().map(|name| (name, line.icon_filled))
-        };
-        let icon_px = self.icon_px(params);
-        let alternate = params.bool("alternate", false);
-        let fold = params.bool("fold", false);
-        let always_visible = params.bool("alwaysvisible", false);
-        let mut symbol_palette = Vec::new();
-        let mut symbol_scale = None;
-        if let Some(value) = params.get("sfconfig") {
-            match decode_sfconfig(value) {
-                Ok(configuration) => {
-                    symbol_palette = configuration.colors;
-                    symbol_scale = configuration.scale;
-                }
-                // The output parser already reports a malformed payload as a
-                // diagnostic; here it simply leaves the symbol unpainted.
-                Err(e) => log::debug!("sfconfig ignored: {e}"),
-            }
-        }
-        let symbol_variable = params.get("sfvalue").and_then(|value| {
-            match value.trim().parse::<f32>() {
-                // A fraction outside 0..=1 has no meaning for a mask.
-                Ok(number) if number.is_finite() => Some(number.clamp(0.0, 1.0)),
-                // Reported as a diagnostic by the parser.
-                _ => None,
-            }
-        });
-        if params.get("droptypes").is_some() {
-            warn_once(format!("droptypes-row:{}", self.plugin_id), || {
-                crate::logging::plugin_log(
-                    &self.plugin_id,
-                    log::Level::Warn,
-                    format_args!("droptypes is a metadata tag, not a row parameter"),
-                )
-            });
-        }
-        // A value this renderer would drop must not choose the renderer: a
-        // malformed `color=` (an unterminated quote swallows the rest of the
-        // line, for instance) used to make a plain menu rich for no visible
-        // reason.
-        let usable_colour = |value: Option<&str>| {
-            value.is_some_and(|value| html::theme_value(value, self.theme).is_some())
-        };
-        let rich = usable_colour(color.as_deref())
-            || usable_colour(sfcolor.as_deref())
-            || sfcolor_inline
-                .iter()
-                .any(|value| usable_colour(value.as_deref()))
-            || font
-                .as_deref()
-                .is_some_and(|value| html::css_font_family(value).is_some())
-            || size.is_some()
-            || badge.is_some()
-            || tooltip.is_some()
-            || alternate
-            || fold
-            || !symbol_palette.is_empty()
-            || symbol_variable.is_some()
-            || params.bool("md", false)
-            || params.bool("ansi", false);
-        EntryStyle {
-            spans: line.spans.clone(),
-            color,
-            font,
-            size,
-            badge,
-            tooltip,
-            sfcolor,
-            sfcolor_inline,
-            shortcut,
-            shortcut_chord,
-            symbol,
-            symbol_palette,
-            symbol_variable,
-            symbol_scale,
-            icon_px,
-            alternate,
-            fold,
-            always_visible,
-            rich,
-        }
-    }
-
-    /// The row's picture and the box it asked for.
-    ///
-    /// `templateimage` wins over `image`, which wins over `sfimage`, which wins
-    /// over the `:symbol:` span. `width=` and `height=` together name the box;
-    /// otherwise a raster is decoded at the tray's icon size and a symbol is
-    /// rasterised at `sfsize` or that size.
-    fn icon(&self, line: &MenuLine, params: &Params) -> (Option<EntryImage>, Option<(u32, u32)>) {
-        let icon_box = image_box(params);
-        let template = params.get("templateimage");
-        let image_value = template.or_else(|| params.get("image"));
-        if let Some(value) = image_value {
-            let size = icon_box.or(Some((self.icon_size, self.icon_size)));
-            match crate::icons::load_entry_image(
-                value,
-                self.asset_dir.as_deref(),
-                self.theme,
-                self.theme.text_color(),
-                template.is_some(),
-                size,
-            ) {
-                Ok(image) => return (Some(image), icon_box),
-                Err(e) => log::warn!("cannot decode menu image: {e}"),
-            }
-        }
-        if let Some(value) = params.get("sfimage") {
-            let px = self.icon_px(params).unwrap_or(self.icon_size as f32);
-            if let Some(resolved) = crate::icons::sf_symbol(value) {
-                let colour = self.theme.text_color();
-                if let Some(image) = crate::icons::resolved_image(resolved, px, colour) {
-                    return (Some(EntryImage::Raster(image)), icon_box);
-                }
-            }
-        }
-        let Some(name) = line.icon.as_deref() else {
-            return (None, None);
-        };
-        let image = crate::icons::symbol_image_filled(
-            name,
-            line.icon_filled,
-            self.icon_size as f32,
-            self.theme,
-        );
-        (image.map(EntryImage::Raster), icon_box)
-    }
-
-    /// `sfsize`, in pixels: a positive number, else nothing.
-    fn icon_px(&self, params: &Params) -> Option<f32> {
-        params
-            .get("sfsize")
-            .and_then(|value| value.trim().parse::<f32>().ok())
-            .filter(|px| px.is_finite() && *px > 0.0)
-    }
-}
-
-/// The pixel box a line asks for: `width` and `height` together, each a whole
-/// number of pixels from 1 to 1024.
-fn image_box(params: &Params) -> Option<(u32, u32)> {
-    let number = |key: &str| -> Option<u32> {
-        params
-            .get(key)?
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 1.0 && *value <= 1024.0)
-            .map(|value| value.round() as u32)
-    };
-    Some((number("width")?, number("height")?))
 }
 
 /// The text as `muda` wants it: `&` doubled, and a space where a row would
@@ -1400,52 +1051,10 @@ pub(crate) fn muda_text(text: &str, has_icon: bool) -> String {
     }
 }
 
-fn accelerator(params: &Params) -> Option<Accelerator> {
-    let raw = params.get("key")?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut pieces = raw.split('+').collect::<Vec<_>>();
-    if pieces.is_empty() {
-        return None;
-    }
-    let key = pieces.pop()?;
-    if key.is_empty() {
-        return None;
-    }
-    let mut modifiers = Vec::new();
-    for modifier in pieces {
-        let modifier = match modifier.trim().to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "super" => "meta",
-            "ctrl" | "control" => "control",
-            "alt" | "option" => "alt",
-            "shift" => "shift",
-            _ => return None,
-        };
-        if !modifiers.contains(&modifier) {
-            modifiers.push(modifier);
-        }
-    }
-    let key = if key.len() == 1 {
-        key.to_ascii_uppercase()
-    } else {
-        key.to_ascii_lowercase()
-    };
-    let text = if modifiers.is_empty() {
-        key
-    } else {
-        format!("{}+{}", modifiers.join("+"), key)
-    };
-    #[cfg(not(target_os = "linux"))]
-    {
-        Accelerator::from_str(&text).ok()
-    }
-    // The StatusNotifier menu takes the accelerator in pieces, so the
-    // normalised text is carried as it is.
-    #[cfg(target_os = "linux")]
-    {
-        Some(text)
-    }
+/// The accelerator a `key=` row carries, as the text the StatusNotifier host
+/// wants.
+fn display_accelerator(view: &RowView) -> Option<&str> {
+    view.accelerator.as_ref().map(|view| view.display.as_str())
 }
 
 #[cfg(test)]
@@ -1503,19 +1112,6 @@ mod tests {
             assert_eq!(muda_text("", false), " ");
             assert_eq!(muda_text("", true), "");
         }
-    }
-
-    #[test]
-    fn accelerators_validate_modifiers_and_keys() {
-        let mut params = Params::new();
-        params.insert("key", "ctrl+shift+k");
-        assert!(accelerator(&params).is_some());
-        params.insert("key", "f24");
-        assert!(accelerator(&params).is_some());
-        params.insert("key", "hyper+k");
-        assert!(accelerator(&params).is_none());
-        params.insert("shortcut", "ctrl+k");
-        assert!(accelerator(&params).is_none());
     }
 
     #[test]

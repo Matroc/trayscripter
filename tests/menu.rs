@@ -87,8 +87,8 @@ fn a_compact_item_repeats_the_header_line_it_stands_for() {
 fn text(node: &MenuNode) -> String {
     match node {
         MenuNode::Separator => "<separator>".to_string(),
-        MenuNode::Entry(entry) => entry.text.clone(),
-        MenuNode::Submenu(submenu) => format!("[{}]", submenu.text),
+        MenuNode::Entry(entry) => entry.view.text.label.clone(),
+        MenuNode::Submenu(submenu) => format!("[{}]", submenu.view.text.label),
     }
 }
 
@@ -109,7 +109,7 @@ fn entries(nodes: &[MenuNode]) -> Vec<&MenuEntry> {
 fn entry<'a>(nodes: &'a [MenuNode], label: &str) -> &'a MenuEntry {
     entries(nodes)
         .into_iter()
-        .find(|entry| entry.text == label)
+        .find(|entry| entry.view.text.label == label)
         .unwrap_or_else(|| panic!("no entry {label:?} in {:?}", labels(nodes)))
 }
 
@@ -117,7 +117,7 @@ fn entry<'a>(nodes: &'a [MenuNode], label: &str) -> &'a MenuEntry {
 fn find_submenu<'a>(nodes: &'a [MenuNode], title: &str) -> &'a MenuSubmenu {
     for node in nodes {
         if let MenuNode::Submenu(submenu) = node {
-            if submenu.text == title {
+            if submenu.view.text.label == title {
                 return submenu;
             }
             if let Some(found) = find_submenu_optional(&submenu.children, title) {
@@ -131,7 +131,7 @@ fn find_submenu<'a>(nodes: &'a [MenuNode], title: &str) -> &'a MenuSubmenu {
 fn find_submenu_optional<'a>(nodes: &'a [MenuNode], title: &str) -> Option<&'a MenuSubmenu> {
     for node in nodes {
         if let MenuNode::Submenu(submenu) = node {
-            if submenu.text == title {
+            if submenu.view.text.label == title {
                 return Some(submenu);
             }
             if let Some(found) = find_submenu_optional(&submenu.children, title) {
@@ -169,7 +169,7 @@ fn menu_order_and_mapping() {
     assert!(model.actions.contains_key(&format!("{prefix}:about")));
     assert!(model.actions.contains_key("app:quit"));
     assert_eq!(
-        find_submenu(&model.nodes, "trayscripter").text,
+        find_submenu(&model.nodes, "trayscripter").view.text.label,
         "trayscripter"
     );
     assert!(!model.actions.contains_key(&format!("{prefix}:quit")));
@@ -196,12 +196,12 @@ fn menu_order_and_mapping() {
     let submenu = find_submenu(&model.nodes, "Submenu");
     assert!(matches!(submenu.children[0], MenuNode::Entry(_)));
     match &submenu.children[0] {
-        MenuNode::Entry(entry) => assert!(entry.checked),
+        MenuNode::Entry(entry) => assert!(entry.view.checked),
         _ => unreachable!(),
     }
     assert!(matches!(submenu.children[1], MenuNode::Separator));
     match &submenu.children[2] {
-        MenuNode::Entry(entry) => assert!(!entry.enabled),
+        MenuNode::Entry(entry) => assert!(!entry.view.enabled),
         _ => unreachable!(),
     }
 }
@@ -210,7 +210,7 @@ fn menu_order_and_mapping() {
 fn disabled_item_without_action_or_children_is_disabled() {
     let state = state("H\n---\nNothing here");
     let model = build(&state);
-    assert!(!entry(&model.nodes, "Nothing here").enabled);
+    assert!(!entry(&model.nodes, "Nothing here").view.enabled);
 }
 
 #[test]
@@ -250,8 +250,8 @@ fn symbol_only_submenu_keeps_a_label_and_icon() {
     let state = state("H\n---\n:gear: Parent\n-- Child");
     let model = build(&state);
     let submenu = find_submenu(&model.nodes, "Parent");
-    assert!(!submenu.text.is_empty());
-    assert!(submenu.icon.is_some());
+    assert!(!submenu.view.text.label.is_empty());
+    assert!(submenu.view.picture.is_some());
 }
 
 #[test]
@@ -260,10 +260,10 @@ fn icon_wins_over_checkmark() {
     let model = build(&state);
     let entry = entry(&model.nodes, "Item");
     assert!(
-        entry.icon.is_some(),
+        entry.view.picture.is_some(),
         "the icon decides the native item kind"
     );
-    assert!(entry.checked);
+    assert!(entry.view.checked);
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     }
 
     // The app tray menu carries the same items at the top level.
-    let app = menu::app_model(&states, &[], false, 2.0);
+    let app = menu::app_model(&states, &[], false, trayscripter::theme::Theme::Light, 2.0);
     assert_eq!(
         labels(&app.nodes),
         [
@@ -398,7 +398,13 @@ fn disabled_plugins_get_an_enable_entry() {
     ));
 
     // A profile with only disabled plugins still exposes them.
-    let app = menu::app_model(&[], &disabled, false, 2.0);
+    let app = menu::app_model(
+        &[],
+        &disabled,
+        false,
+        trayscripter::theme::Theme::Light,
+        2.0,
+    );
     let plugins = find_submenu(&app.nodes, "Plugins");
     assert_eq!(labels(&plugins.children), ["Enable sleepy"]);
 }
@@ -515,7 +521,7 @@ fn a_stdin_only_item_is_enabled_clickable_and_shortcut_reachable() {
     let menu = build(&state);
     let prefix = state.plugin.fnv8();
     assert!(
-        entry(&menu.nodes, "Send ping").enabled,
+        entry(&menu.nodes, "Send ping").view.enabled,
         "an item whose only action is stdin= must be clickable"
     );
     assert!(matches!(
@@ -571,11 +577,11 @@ fn a_shortcut_never_becomes_a_menu_accelerator() {
     );
     let menu = build(&state);
     assert!(
-        entry(&menu.nodes, "Run").accelerator.is_none(),
+        entry(&menu.nodes, "Run").view.accelerator.is_none(),
         "shortcut= is a global chord, not a menu accelerator"
     );
     assert!(
-        entry(&menu.nodes, "Keyed").accelerator.is_some(),
+        entry(&menu.nodes, "Keyed").view.accelerator.is_some(),
         "key= still sets the accelerator"
     );
 }
@@ -616,7 +622,13 @@ fn rich_rows_ask_for_the_webview_renderer() {
     let nested = state("H\n---\nParent\n-- Child | badge=3");
     assert!(build(&nested).needs_rich(), "nested rows count");
 
-    let builtins = trayscripter::menu::app_model(std::slice::from_ref(&plain), &[], true, 2.0);
+    let builtins = trayscripter::menu::app_model(
+        std::slice::from_ref(&plain),
+        &[],
+        true,
+        trayscripter::theme::Theme::Light,
+        2.0,
+    );
     assert!(!builtins.needs_rich(), "built-in rows are never rich");
 }
 
@@ -627,17 +639,34 @@ fn row_style_carries_the_rich_parameters() {
     let model = build(&state);
     let entries = entries(&model.nodes);
     let row = entry(&model.nodes, "Row");
-    assert!(row.style.rich);
-    assert_eq!(row.style.color.as_deref(), Some("#ff0000"));
-    assert_eq!(row.style.font.as_deref(), Some("Menlo"));
-    assert_eq!(row.style.size, Some(15.0));
-    assert_eq!(row.style.badge.as_deref(), Some("3"));
-    assert_eq!(row.style.tooltip.as_deref(), Some("why"));
-    assert_eq!(row.style.shortcut.as_deref(), Some("ctrl+k"));
+    assert!(row.view.rich);
+    assert_eq!(row.view.colour.as_deref(), Some("#ff0000"));
+    assert_eq!(row.view.font.as_deref(), Some("Menlo"));
+    assert_eq!(row.view.size, Some(15.0));
+    assert_eq!(row.view.badge.as_deref(), Some("3"));
+    assert_eq!(row.view.tooltip.as_deref(), Some("why"));
+    assert_eq!(
+        row.view
+            .accelerator
+            .as_ref()
+            .map(|a| a.display.clone())
+            .as_deref(),
+        Some("ctrl+k")
+    );
     // The page matches a keydown against this spelling, so it must be canonical.
-    assert_eq!(row.style.shortcut_chord.as_deref(), Some("ctrl+k"));
-    assert_eq!(row.style.spans[0], trayscripter::model::Span::text("Row"));
-    assert!(entries.iter().any(|entry| !entry.style.rich));
+    assert_eq!(
+        row.view
+            .accelerator
+            .as_ref()
+            .and_then(|a| a.chord.clone())
+            .as_deref(),
+        Some("ctrl+k")
+    );
+    assert_eq!(
+        row.view.text.spans[0],
+        trayscripter::model::Span::text("Row")
+    );
+    assert!(entries.iter().any(|entry| !entry.view.rich));
     let _ = entries;
 }
 
@@ -665,10 +694,9 @@ fn alternate_fold_and_always_visible_are_read() {
          Fold | fold=true\n-- Child | bash=/bin/true\nAlways | alwaysvisible=true",
     );
     let model = build(&state);
-    assert!(entry(&model.nodes, "Alt").style.alternate);
-    assert!(entry(&model.nodes, "Always").style.always_visible);
+    assert!(entry(&model.nodes, "Alt").view.alternate);
     let folded = find_submenu(&model.nodes, "Fold");
-    assert!(folded.style.fold);
+    assert!(folded.view.fold);
 
     let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(html.contains("class=\"row alt\""), "{html}");
@@ -720,7 +748,9 @@ fn always_visible_alone_does_not_need_the_rich_renderer() {
     let state = state("H\n---\nRow | alwaysvisible=true");
     let model = build(&state);
     assert!(!model.needs_rich(), "there is nothing to style");
-    assert!(entry(&model.nodes, "Row").style.always_visible);
+    // `alwaysvisible` is accepted for compatibility and has no presenter
+    // meaning, so the row stays a plain label.
+    assert!(entry(&model.nodes, "Row").view.picture.is_none());
 }
 
 #[test]
@@ -731,8 +761,8 @@ fn sfconfig_colours_and_scale_reach_the_symbol() {
     );
     let model = build(&state);
     let styled = entry(&model.nodes, "Styled");
-    assert_eq!(styled.style.symbol_palette, vec!["#ff0000", "#00ff00"]);
-    assert_eq!(styled.style.symbol_scale, Some(1.5));
+    assert_eq!(styled.view.symbol.palette, vec!["#ff0000", "#00ff00"]);
+    assert_eq!(styled.view.symbol.scale, Some(1.5));
 
     let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(
@@ -748,8 +778,8 @@ fn an_unreadable_sfconfig_is_dropped() {
     let state = state("H\n---\n:gear: Styled | sfconfig=bm90IGpzb24=");
     let model = build(&state);
     let styled = entry(&model.nodes, "Styled");
-    assert!(styled.style.symbol_palette.is_empty());
-    assert_eq!(styled.style.symbol_scale, None);
+    assert!(styled.view.symbol.palette.is_empty());
+    assert_eq!(styled.view.symbol.scale, None);
     let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(!html.contains("linear-gradient"), "{html}");
     assert!(html.contains("background-color:"), "{html}");
@@ -759,10 +789,7 @@ fn an_unreadable_sfconfig_is_dropped() {
 fn sfvalue_fills_part_of_the_symbol() {
     let partial = state("H\n---\n:gear: Partial | sfvalue=0.4");
     let model = build(&partial);
-    assert_eq!(
-        entry(&model.nodes, "Partial").style.symbol_variable,
-        Some(0.4)
-    );
+    assert_eq!(entry(&model.nodes, "Partial").view.symbol.fill, Some(0.4));
 
     let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
     assert!(html.contains("source-in"), "{html}");
@@ -770,7 +797,7 @@ fn sfvalue_fills_part_of_the_symbol() {
     // Out of range is clamped to a fraction, rather than inverted by the page.
     let over = state("H\n---\n:gear: Over | sfvalue=3");
     let model = build(&over);
-    assert_eq!(entry(&model.nodes, "Over").style.symbol_variable, Some(1.0));
+    assert_eq!(entry(&model.nodes, "Over").view.symbol.fill, Some(1.0));
 }
 
 #[test]
@@ -793,7 +820,7 @@ fn parse_diagnostics_get_a_row_that_opens_them() {
     let broken = state("H\n---\nRow | length=banana bash=/bin/true");
     let model = build(&broken);
     match &model.nodes[0] {
-        MenuNode::Entry(entry) => assert_eq!(entry.text, "1 problem with this plugin"),
+        MenuNode::Entry(entry) => assert_eq!(entry.view.text.label, "1 problem with this plugin"),
         _ => panic!("expected the problems row first"),
     }
     let id = format!("{}:problems", broken.plugin.fnv8());
@@ -805,7 +832,7 @@ fn parse_diagnostics_get_a_row_that_opens_them() {
     // A clean plugin has no such row.
     let clean = build(&state("H\n---\nRow | bash=/bin/true"));
     let has_row = clean.nodes.iter().any(
-        |node| matches!(node, MenuNode::Entry(entry) if entry.text.contains("with this plugin")),
+        |node| matches!(node, MenuNode::Entry(entry) if entry.view.text.label.contains("with this plugin")),
     );
     assert!(!has_row, "no diagnostics, no row");
 }
@@ -817,7 +844,12 @@ fn a_shortcut_row_carries_a_page_chord() {
     let shortcut = state("H\n---\nRow | key=CMD+SHIFT+K bash=echo param1=x terminal=false");
     let model = build(&shortcut);
     assert_eq!(
-        entry(&model.nodes, "Row").style.shortcut_chord.as_deref(),
+        entry(&model.nodes, "Row")
+            .view
+            .accelerator
+            .as_ref()
+            .and_then(|a| a.chord.clone())
+            .as_deref(),
         Some("shift+cmd+k")
     );
     let html = trayscripter::menu::html::body(&model.nodes, Theme::Light, 2.0, false);
@@ -825,7 +857,14 @@ fn a_shortcut_row_carries_a_page_chord() {
 
     // A chord the page cannot express (an unknown modifier) stays display-only.
     let odd = state("H\n---\nRow | key=hyper+k bash=echo param1=x terminal=false");
-    assert_eq!(entry(&build(&odd).nodes, "Row").style.shortcut_chord, None);
+    assert_eq!(
+        entry(&build(&odd).nodes, "Row")
+            .view
+            .accelerator
+            .as_ref()
+            .and_then(|a| a.chord.clone()),
+        None
+    );
 }
 
 /// The guide promises that `overview.1m.sh` is plain, so `menu_renderer =
@@ -870,11 +909,20 @@ fn an_sfimage_line_carries_that_symbol() {
     let model = build(&state);
     let entry = entry(&model.nodes, "Thermo");
     assert_eq!(
-        entry.style.symbol,
-        Some(("thermometer".to_string(), false)),
+        entry
+            .view
+            .picture
+            .as_ref()
+            .and_then(trayscripter::present::Picture::symbol),
+        Some(("thermometer", false)),
         "the rich renderer masks the glyph"
     );
-    assert!(matches!(entry.icon, Some(menu::EntryImage::Raster(_))));
+    // A native presenter rasterises that glyph itself, so the row carries the
+    // symbol rather than a bitmap of it.
+    assert!(matches!(
+        entry.view.picture,
+        Some(trayscripter::present::Picture::Symbol { .. })
+    ));
 }
 
 /// A row may name two pictures; `image` is the explicit one and wins.
@@ -886,8 +934,16 @@ fn image_wins_over_sfimage() {
     ));
     let model = build(&both);
     let row = entry(&model.nodes, "A");
-    assert!(row.style.symbol.is_none());
-    assert!(matches!(row.icon, Some(menu::EntryImage::Raster(_))));
+    assert!(row
+        .view
+        .picture
+        .as_ref()
+        .and_then(trayscripter::present::Picture::symbol)
+        .is_none());
+    assert!(matches!(
+        row.view.picture,
+        Some(trayscripter::present::Picture::Raster { .. })
+    ));
 }
 
 /// `width` and `height` size the picture; nothing else does.
@@ -898,11 +954,25 @@ fn width_and_height_set_the_icon_box() {
         "H\n---\nA | image={png} width=120 height=40 bash=/bin/true"
     ));
     let model = build(&sized);
-    assert_eq!(entry(&model.nodes, "A").icon_box, Some((120, 40)));
+    assert_eq!(
+        entry(&model.nodes, "A")
+            .view
+            .picture
+            .as_ref()
+            .and_then(trayscripter::present::Picture::icon_box),
+        Some((120, 40))
+    );
 
     let unsized_row = state(&format!("H\n---\nA | image={png} bash=/bin/true"));
     let model = build(&unsized_row);
-    assert_eq!(entry(&model.nodes, "A").icon_box, None);
+    assert_eq!(
+        entry(&model.nodes, "A")
+            .view
+            .picture
+            .as_ref()
+            .and_then(trayscripter::present::Picture::icon_box),
+        None
+    );
 }
 
 /// Only the rich renderer embeds SVG, so a row carrying one asks for it; the
@@ -921,8 +991,8 @@ fn an_svg_row_needs_the_rich_renderer_and_a_png_row_does_not() {
     let model = build(&vector);
     assert!(model.needs_rich(), "an SVG row has no native form");
     assert!(matches!(
-        entry(&model.nodes, "Map").icon,
-        Some(menu::EntryImage::Svg { .. })
+        entry(&model.nodes, "Map").view.picture,
+        Some(trayscripter::present::Picture::Svg { .. })
     ));
 
     let mut raster = state(&format!("H\n---\nMap | image={png}"));
@@ -959,29 +1029,44 @@ fn the_plugins_submenu_marks_failures_and_diagnostics() {
     );
     let healthy = state("H\n---\nA | bash=true");
 
-    let app = menu::app_model(&[failed, warned, healthy], &[], true, 2.0);
+    let app = menu::app_model(
+        &[failed, warned, healthy],
+        &[],
+        true,
+        trayscripter::theme::Theme::Light,
+        2.0,
+    );
     let plugins = find_submenu(&app.nodes, "Plugins");
-    let icons: Vec<Option<menu::EntryImage>> = plugins
+    let icons: Vec<Option<trayscripter::present::Picture>> = plugins
         .children
         .iter()
         .filter_map(|node| match node {
-            MenuNode::Submenu(submenu) => Some(submenu.icon.clone()),
+            MenuNode::Submenu(submenu) => Some(submenu.view.picture.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(icons.len(), 3);
     assert!(
-        matches!(icons[0], Some(menu::EntryImage::Raster(_))),
+        matches!(
+            icons[0],
+            Some(trayscripter::present::Picture::Raster { .. })
+        ),
         "error icon"
     );
     assert!(
-        matches!(icons[1], Some(menu::EntryImage::Raster(_))),
+        matches!(
+            icons[1],
+            Some(trayscripter::present::Picture::Raster { .. })
+        ),
         "warning icon"
     );
     assert!(icons[2].is_none(), "a healthy plugin carries no icon");
-    let bytes = |image: &menu::EntryImage| match image {
-        menu::EntryImage::Raster(image) => image.as_raw().clone(),
-        menu::EntryImage::Svg { .. } => panic!("a raster glyph"),
+    let bytes = |image: &trayscripter::present::Picture| match image {
+        trayscripter::present::Picture::Raster { image, .. } => image.as_raw().clone(),
+        trayscripter::present::Picture::Svg { .. }
+        | trayscripter::present::Picture::Symbol { .. } => {
+            panic!("a raster glyph")
+        }
     };
     assert_ne!(
         bytes(icons[0].as_ref().unwrap()),
@@ -996,7 +1081,7 @@ fn the_plugins_submenu_marks_failures_and_diagnostics() {
         .find_map(|node| match node {
             MenuNode::Submenu(submenu) => entries(&submenu.children)
                 .into_iter()
-                .find(|entry| entry.text == "Settings…")
+                .find(|entry| entry.view.text.label == "Settings…")
                 .cloned(),
             _ => None,
         })
@@ -1017,7 +1102,7 @@ fn the_plugins_submenu_marks_failures_and_diagnostics() {
 /// the id it is wired to instead of a window that needs a display.
 #[test]
 fn the_settings_entry_carries_its_own_action() {
-    let app = menu::app_model(&[], &[], true, 2.0);
+    let app = menu::app_model(&[], &[], true, trayscripter::theme::Theme::Light, 2.0);
     let row = entry(&app.nodes, "Settings");
     let id = row.id.as_deref().expect("an action id");
     assert!(

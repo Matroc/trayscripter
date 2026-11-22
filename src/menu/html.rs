@@ -6,9 +6,10 @@
 //! this document, and the app only learns about an activated row or a
 //! dismissal.
 
-use crate::menu::{EntryImage, EntryStyle, MenuEntry, MenuNode};
+use crate::menu::{MenuEntry, MenuNode};
 use crate::model::Span;
 use crate::plugin::Plugin;
+use crate::present::{css_font_family, theme_value, Picture, RowText, RowView};
 use crate::theme::Theme;
 
 impl MenuAnchor {
@@ -184,35 +185,18 @@ pub fn anchor_attribute(anchor: MenuAnchor) -> String {
 /// `dropdown=false` is not part of the menu.
 fn panel_lead(nodes: &[MenuNode]) -> bool {
     nodes.iter().any(|node| match node {
-        MenuNode::Entry(entry) => entry.checked || entry_picture_fits(entry),
+        MenuNode::Entry(entry) => entry.view.checked || row_picture_fits(&entry.view),
         MenuNode::Submenu(submenu) => {
-            submenu_picture_fits(submenu) || (submenu.style.fold && panel_lead(&submenu.children))
+            row_picture_fits(&submenu.view) || (submenu.view.fold && panel_lead(&submenu.children))
         }
         MenuNode::Separator => false,
     })
 }
 
-/// Whether a row's picture is drawn at the leading column's own size.
-///
-/// The column is one glyph wide, so it holds the tray-sized pictures — an
-/// `image=` decoded at that size, or a symbol at its default size — and nothing
-/// the line enlarged: `width=`/`height=` gives a picture its own box, `sfsize`
-/// and `sfconfig`'s `scale` grow a symbol, and either would paint over its own
-/// label inside a one-glyph column.
-fn entry_picture_fits(entry: &MenuEntry) -> bool {
-    if entry.icon_box.is_some() {
-        return false;
-    }
-    if entry.style.symbol.is_some() {
-        return entry.style.icon_px.is_none()
-            && entry.style.symbol_scale.is_none_or(|factor| factor <= 1.0);
-    }
-    entry.icon.is_some()
-}
-
-/// The same for a submenu row, whose only picture is an image.
-fn submenu_picture_fits(submenu: &crate::menu::MenuSubmenu) -> bool {
-    submenu.icon_box.is_none() && submenu.icon.is_some()
+/// Whether a row's picture is drawn at the leading column's own size. The
+/// answer is the row's, so the page and the native presenters agree.
+fn row_picture_fits(view: &RowView) -> bool {
+    view.picture_fits_column()
 }
 
 /// Render one panel's rows. `lead` is the panel's column decision, which a
@@ -241,12 +225,12 @@ fn render_rows(
     for node in nodes {
         match node {
             MenuNode::Separator => html.push_str("<div class=\"sep\"></div>"),
-            MenuNode::Entry(entry) => entry_html(entry, &entry.style, theme, scale, lead, html),
+            MenuNode::Entry(entry) => entry_html(entry, theme, scale, lead, html),
             MenuNode::Submenu(submenu) => {
                 let id = format!("panel{}", *counter);
                 let fold = format!("fold{}", *counter);
                 *counter += 1;
-                if !submenu.style.fold {
+                if !submenu.view.fold {
                     // Before the row, so the panel's previous sibling stays the
                     // row that owns it, and still painted behind it.
                     html.push_str(&format!(
@@ -255,59 +239,59 @@ fn render_rows(
                     ));
                 }
                 html.push_str("<div class=\"row sub");
-                if !submenu.enabled {
+                if !submenu.view.enabled {
                     html.push_str(" disabled");
                 }
-                if submenu.style.fold {
+                if submenu.view.fold {
                     html.push_str(" fold");
                 }
                 html.push('"');
-                if submenu.style.fold {
+                if submenu.view.fold {
                     // A folded group expands inside the root panel, so it owns
                     // no panel of its own.
                     html.push_str(&format!(" data-fold=\"{fold}\""));
                 } else {
                     html.push_str(&format!(" data-panel=\"{id}\""));
                 }
-                if let Some(tooltip) = &submenu.style.tooltip {
+                if let Some(tooltip) = &submenu.view.tooltip {
                     html.push_str(&format!(" title=\"{}\"", escape(tooltip)));
                 }
-                let style = row_style(&submenu.style, theme);
+                let style = row_style(&submenu.view, theme);
                 if !style.is_empty() {
                     html.push_str(&format!(" style=\"{style}\""));
                 }
                 html.push('>');
                 // A submenu row is never checked, so its picture is the column's
                 // only occupant when the panel has one.
-                let in_column = submenu_picture_fits(submenu);
+                let in_column = row_picture_fits(&submenu.view);
+                let mut picture = String::new();
+                if let Some(view) = &submenu.view.picture {
+                    push_picture(view, &submenu.view.symbol, scale, &mut picture);
+                }
                 if lead {
                     html.push_str("<div class=\"check\">");
                     if in_column {
-                        if let Some(image) = &submenu.icon {
-                            push_icon(image, submenu.icon_box, scale, html);
-                        }
+                        html.push_str(&picture);
                     }
                     html.push_str("</div>");
                 }
                 if !in_column {
-                    if let Some(image) = &submenu.icon {
-                        push_icon(image, submenu.icon_box, scale, html);
-                    }
+                    html.push_str(&picture);
                 }
-                push_label(&submenu.text, &submenu.style, theme, scale, html);
+                push_label(&submenu.view.text, &submenu.view.symbol, theme, scale, html);
                 html.push_str("<span class=\"arrow\"></span>");
-                push_extras(&submenu.style, html);
+                push_extras(&submenu.view, html);
                 html.push_str("</div>");
                 // The panel is the row's next sibling, so a whole chain is one
                 // subtree and `previousElementSibling` finds the row that owns
                 // a panel.
-                let (class, target) = if submenu.style.fold {
+                let (class, target) = if submenu.view.fold {
                     ("folded", fold.as_str())
                 } else {
                     ("panel", id.as_str())
                 };
                 html.push_str(&format!("<div class=\"{class}\" id=\"{target}\" hidden>"));
-                if submenu.style.fold {
+                if submenu.view.fold {
                     // Drawn inside this panel, so it shares this panel's column.
                     render_rows(
                         &submenu.children,
@@ -334,48 +318,48 @@ fn render_rows(
     }
 }
 
-fn entry_html(
-    entry: &MenuEntry,
-    style: &EntryStyle,
-    theme: Theme,
-    scale: f32,
-    lead: bool,
-    html: &mut String,
-) {
+fn entry_html(entry: &MenuEntry, theme: Theme, scale: f32, lead: bool, html: &mut String) {
+    let view = &entry.view;
     html.push_str("<div class=\"row");
-    if !entry.enabled {
+    if !view.enabled {
         html.push_str(" disabled");
     }
-    if style.alternate {
+    if view.alternate {
         html.push_str(" alt");
     }
     html.push('"');
     if let Some(id) = &entry.id {
-        if entry.enabled {
+        if view.enabled {
             html.push_str(&format!(" data-id=\"{}\"", escape(id)));
-            if let Some(chord) = &style.shortcut_chord {
+            if let Some(chord) = view
+                .accelerator
+                .as_ref()
+                .and_then(|view| view.chord.as_ref())
+            {
                 html.push_str(&format!(" data-key=\"{}\"", escape(chord)));
             }
         }
     }
-    if let Some(tooltip) = &style.tooltip {
+    if let Some(tooltip) = &view.tooltip {
         html.push_str(&format!(" title=\"{}\"", escape(tooltip)));
     }
-    let style_attribute = row_style(style, theme);
+    let style_attribute = row_style(view, theme);
     if !style_attribute.is_empty() {
         html.push_str(&format!(" style=\"{style_attribute}\""));
     }
     html.push('>');
     let mut picture = String::new();
-    push_row_icon(entry, style, theme, scale, &mut picture);
-    let in_column = entry_picture_fits(entry);
+    if let Some(image) = &view.picture {
+        push_picture(image, &view.symbol, scale, &mut picture);
+    }
+    let in_column = row_picture_fits(view);
     // A row that is only a picture the line sized spans the whole width: there
     // is no label to line up with, and a chart belongs across the row rather
     // than in a label's column.
-    let spanning = !in_column && !picture.is_empty() && entry.text.trim().is_empty();
+    let spanning = !in_column && !picture.is_empty() && view.text.label.trim().is_empty();
     if lead && !spanning {
         html.push_str("<div class=\"check\">");
-        if entry.checked {
+        if view.checked {
             html.push('\u{2713}');
         } else if in_column {
             html.push_str(&picture);
@@ -384,7 +368,7 @@ fn entry_html(
         // A checked row keeps its picture after the column, where it has always
         // been: the tick is what a state column is for. A picture the line sized
         // stays there too, because the column is one glyph wide.
-        if entry.checked || !in_column {
+        if view.checked || !in_column {
             html.push_str(&picture);
         }
     } else {
@@ -394,10 +378,10 @@ fn entry_html(
     }
     // A picture-only row is the picture: an empty label would only add the
     // flex gap after it.
-    if !entry.text.is_empty() || !style.spans.is_empty() {
-        push_label(&entry.text, style, theme, scale, html);
+    if !view.text.label.is_empty() || !view.text.spans.is_empty() {
+        push_label(&view.text, &view.symbol, theme, scale, html);
     }
-    push_extras(style, html);
+    push_extras(view, html);
     html.push_str("</div>");
 }
 
@@ -405,79 +389,96 @@ fn entry_html(
 /// the page scales. `icon_box` is the box the line asked for, in the page's own
 /// pixels: a plugin writes the size it wants on screen, and the page draws it
 /// there at any device scale.
-fn push_icon(image: &EntryImage, icon_box: Option<(u32, u32)>, _scale: f32, html: &mut String) {
-    let uri = match image {
-        EntryImage::Raster(image) => png_data_uri(image),
-        EntryImage::Svg { source, .. } => {
-            use base64::Engine;
-            Some(format!(
-                "data:image/svg+xml;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(source)
-            ))
-        }
-    };
-    let Some(uri) = uri else {
-        return;
-    };
-    match icon_box {
-        Some((width, height)) => html.push_str(&format!(
-            "<img class=\"icon\" src=\"{uri}\" style=\"width:{}px;height:{}px\">",
-            number(width as f32),
-            number(height as f32)
-        )),
-        None => html.push_str(&format!("<img class=\"icon\" src=\"{uri}\">")),
-    }
-}
-
-/// The leading icon of a row: a mask span when the line named a symbol, so
-/// `sfcolor` can tint it, else the rasterised image.
-fn push_row_icon(
-    entry: &MenuEntry,
-    style: &EntryStyle,
-    theme: Theme,
+fn push_picture(
+    picture: &Picture,
+    paint: &crate::present::SymbolPaint,
     scale: f32,
     html: &mut String,
 ) {
-    if let Some((name, filled)) = &style.symbol {
-        let colour = style
-            .sfcolor
-            .as_deref()
-            .and_then(|value| theme_value(value, theme))
-            .unwrap_or_else(|| "var(--fg)".to_string());
-        push_symbol(name, *filled, style, &colour, scale, html);
-        return;
-    }
-    if let Some(image) = &entry.icon {
-        push_icon(image, entry.icon_box, scale, html);
+    match picture {
+        Picture::Raster {
+            image, icon_box, ..
+        } => {
+            let uri = crate::icons::cache::PictureCache::shared()
+                .get_uri(&crate::icons::Image::Raster(image.clone()));
+            if uri.is_empty() {
+                return;
+            }
+            match icon_box {
+                Some((width, height)) => html.push_str(&format!(
+                    "<img class=\"icon\" src=\"{uri}\" style=\"width:{}px;height:{}px\">",
+                    number(*width as f32),
+                    number(*height as f32)
+                )),
+                None => html.push_str(&format!("<img class=\"icon\" src=\"{uri}\">")),
+            }
+        }
+        Picture::Svg { source, size } => {
+            let uri =
+                crate::icons::cache::PictureCache::shared().get_uri(&crate::icons::Image::Svg {
+                    source: source.clone(),
+                    size: *size,
+                });
+            if uri.is_empty() {
+                return;
+            }
+            // The document says its own size, so the page draws it at that size
+            // whatever the device scale is.
+            html.push_str(&format!(
+                "<img class=\"icon\" src=\"{uri}\" style=\"width:{}px;height:{}px\">",
+                number(size.0 as f32),
+                number(size.1 as f32)
+            ));
+        }
+        Picture::Symbol {
+            name,
+            filled,
+            colour,
+        } => {
+            let colour = colour.clone().unwrap_or_else(|| "var(--fg)".to_string());
+            push_symbol(name, *filled, &colour, paint, 18.0 * scale, html);
+        }
     }
 }
 
 /// The row's text: spans when the line carried any, else the escaped label.
-fn push_label(text: &str, style: &EntryStyle, theme: Theme, scale: f32, html: &mut String) {
+fn push_label(
+    text: &RowText,
+    paint: &crate::present::SymbolPaint,
+    theme: Theme,
+    scale: f32,
+    html: &mut String,
+) {
     html.push_str("<span class=\"text\">");
-    if style.spans.is_empty() {
-        html.push_str(&escape(text));
+    if text.spans.is_empty() {
+        html.push_str(&escape(&text.label));
     } else {
-        spans(&style.spans, style, theme, scale, html);
+        spans(text, paint, theme, scale, html);
     }
     html.push_str("</span>");
 }
 
-fn push_extras(style: &EntryStyle, html: &mut String) {
-    if let Some(badge) = &style.badge {
+fn push_extras(view: &RowView, html: &mut String) {
+    if let Some(badge) = &view.badge {
         html.push_str(&format!("<span class=\"badge\">{}</span>", escape(badge)));
     }
-    if let Some(shortcut) = &style.shortcut {
+    if let Some(accelerator) = &view.accelerator {
         html.push_str(&format!(
             "<span class=\"shortcut\">{}</span>",
-            escape(shortcut)
+            escape(&accelerator.display)
         ));
     }
 }
 
-fn spans(spans: &[Span], style: &EntryStyle, theme: Theme, scale: f32, html: &mut String) {
+fn spans(
+    text: &RowText,
+    paint: &crate::present::SymbolPaint,
+    theme: Theme,
+    scale: f32,
+    html: &mut String,
+) {
     let mut symbol_index = 0;
-    for span in spans {
+    for span in &text.spans {
         match span {
             Span::Text {
                 text,
@@ -514,60 +515,59 @@ fn spans(spans: &[Span], style: &EntryStyle, theme: Theme, scale: f32, html: &mu
                 }
             }
             Span::Symbol { name, filled } => {
-                let colour = style
-                    .sfcolor_inline
+                let colour = text
+                    .inline_colours
                     .get(symbol_index)
                     .and_then(|value| value.as_deref())
-                    .or(style.sfcolor.as_deref())
-                    .or(style.color.as_deref())
                     .and_then(|value| theme_value(value, theme))
                     .unwrap_or_else(|| "var(--fg)".to_string());
                 symbol_index += 1;
-                push_symbol(name, *filled, style, &colour, scale, html);
+                push_symbol(name, *filled, &colour, paint, 18.0 * scale, html);
             }
         }
     }
 }
 
-/// An inline symbol as a CSS mask over a solid colour or a gradient: the
-/// rasterised glyph is white, so the background decides how it appears.
+/// A symbol as a CSS mask over a solid colour or a gradient: the rasterised
+/// glyph is white, so the background decides how it appears.
 ///
 /// `sfconfig` turns the paint into a gradient, `sfvalue` fills only part of the
-/// glyph, and `sfconfig`'s `scale` resizes the box.
+/// glyph, and `sfconfig`'s `scale` resizes the box. Every glyph on a row is
+/// painted with the row's [`SymbolPaint`](crate::present::SymbolPaint), whether
+/// it leads the row or sits inside its text.
 fn push_symbol(
     name: &str,
     filled: bool,
-    style: &EntryStyle,
     colour: &str,
-    scale: f32,
+    paint: &crate::present::SymbolPaint,
+    default_px: f32,
     html: &mut String,
 ) {
     // `sfsize` names the box in pixels, so the glyph is rasterised at that size
     // and the mask is sized in the page's own pixels.
-    let Some(uri) =
-        crate::icons::symbol_image_white(name, filled, style.icon_px.unwrap_or(18.0 * scale))
-            .as_ref()
-            .and_then(png_data_uri)
+    let Some(uri) = crate::icons::symbol_image_white(name, filled, paint.px.unwrap_or(default_px))
+        .as_ref()
+        .and_then(png_data_uri)
     else {
         return;
     };
     let mut declarations = String::new();
     let mut size = String::new();
-    if let Some(px) = style.icon_px {
+    if let Some(px) = paint.px {
         // `sfsize` is the size the line asks for on screen, so it is the page's
         // pixels and not the device's.
         let edge = number(px);
         size = format!("width:{edge}px;height:{edge}px;");
-    } else if let Some(factor) = style.symbol_scale {
+    } else if let Some(factor) = paint.scale {
         let edge = number(1.23 * factor);
         size = format!("width:{edge}em;height:{edge}em;");
     }
-    match style.symbol_palette.len() {
+    match paint.palette.len() {
         0 => declarations.push_str(&format!("background-color:{colour};")),
-        1 => declarations.push_str(&format!("background-color:{};", style.symbol_palette[0])),
+        1 => declarations.push_str(&format!("background-color:{};", paint.palette[0])),
         count => {
-            let stops: Vec<String> = style
-                .symbol_palette
+            let stops: Vec<String> = paint
+                .palette
                 .iter()
                 .enumerate()
                 .map(|(index, colour)| {
@@ -580,7 +580,7 @@ fn push_symbol(
             ));
         }
     }
-    let mask_image = match style.symbol_variable {
+    let mask_image = match paint.fill {
         // Two layers: the glyph, and a hard stop that hides the part of it
         // past `sfvalue`.
         Some(value) => format!(
@@ -593,7 +593,7 @@ fn push_symbol(
     declarations.push_str(&format!(
         "{size}-webkit-mask-image:{mask_image};mask-image:{mask_image};mask-size:100% 100%"
     ));
-    if style.symbol_variable.is_some() {
+    if paint.fill.is_some() {
         declarations.push_str(";-webkit-mask-composite:source-in;mask-composite:intersect");
     }
     html.push_str(&format!(
@@ -624,93 +624,22 @@ pub(crate) fn png_data_uri(image: &image::RgbaImage) -> Option<String> {
 
 /// Row-level styling: `color`, `font-family` and `font-size` when the line set
 /// them.
-fn row_style(style: &EntryStyle, theme: Theme) -> String {
+fn row_style(view: &RowView, theme: Theme) -> String {
     let mut declarations = String::new();
-    if let Some(color) = style
-        .color
+    if let Some(color) = view
+        .colour
         .as_deref()
         .and_then(|value| theme_value(value, theme))
     {
         declarations.push_str(&format!("color:{};", escape(&color)));
     }
-    if let Some(font) = style.font.as_deref().and_then(css_font_family) {
+    if let Some(font) = view.font.as_deref().and_then(css_font_family) {
         declarations.push_str(&format!("font-family:{};", escape(&font)));
     }
-    if let Some(size) = style.size {
+    if let Some(size) = view.size {
         declarations.push_str(&format!("font-size:{size}px;"));
     }
     declarations.trim_end_matches(';').to_string()
-}
-
-/// A font family list: names, spaces and commas. A CSS declaration needs `;`
-/// and `url(` to escape its slot, and neither can appear here.
-pub(crate) fn css_font_family(value: &str) -> Option<String> {
-    let value = value.trim();
-    let valid = !value.is_empty()
-        && value.len() <= 128
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | ','));
-    valid.then(|| value.to_string())
-}
-
-/// `light,dark` picks by theme; a single value is used for both. The chosen
-/// half must be a colour, so a value that cannot be one is dropped instead of
-/// reaching a style attribute.
-pub(crate) fn theme_value(value: &str, theme: Theme) -> Option<String> {
-    let (light, dark) = split_theme_pair(value);
-    let chosen = match (theme.is_dark(), dark) {
-        (true, Some(dark)) if !dark.trim().is_empty() => dark.trim(),
-        _ => light.trim(),
-    };
-    css_color(chosen)
-}
-
-/// `light,dark` split at the first comma outside parentheses, so
-/// `rgb(1, 2, 3)` stays one colour.
-fn split_theme_pair(value: &str) -> (&str, Option<&str>) {
-    let mut depth = 0i32;
-    for (index, character) in value.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => return (&value[..index], Some(&value[index + 1..])),
-            _ => {}
-        }
-    }
-    (value, None)
-}
-
-/// A CSS colour a plugin may set: a hex literal, an `rgb`/`rgba`/`hsl`
-/// function over digits, or a named colour. Colours come from plugin output, so
-/// the grammar is what a colour needs and nothing more — no quotes, semicolons
-/// or braces can reach the attribute, and an unknown name is dropped by CSS
-/// itself.
-pub(crate) fn css_color(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() || value.len() > 64 {
-        return None;
-    }
-    if let Some(hex) = value.strip_prefix('#') {
-        let valid =
-            matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
-        return valid.then(|| value.to_string());
-    }
-    if let Some(inner) = value
-        .strip_prefix("rgb(")
-        .or_else(|| value.strip_prefix("rgba("))
-        .or_else(|| value.strip_prefix("hsl("))
-        .or_else(|| value.strip_prefix("hsla("))
-    {
-        let inner = inner.strip_suffix(')')?;
-        let valid = !inner.trim().is_empty()
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '%' | ' ' | '/' | '-'));
-        return valid.then(|| value.to_string());
-    }
-    let valid = value.chars().all(|c| c.is_ascii_alphabetic());
-    valid.then(|| value.to_string())
 }
 
 fn escape(text: &str) -> String {
@@ -941,43 +870,52 @@ fn script(damage: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu::{EntryStyle, MenuSubmenu};
+    use crate::menu::MenuSubmenu;
+    use crate::present::{AcceleratorView, SymbolPaint};
 
     fn plugin() -> Plugin {
         crate::plugin::fixture_plugin("/tmp/p.1m.sh", std::path::Path::new("/tmp"), None)
     }
 
-    fn entry(id: Option<&str>, text: &str, enabled: bool, style: EntryStyle) -> MenuNode {
+    /// A row, with its state set the way the presenter sees it.
+    fn row(text: &str, enabled: bool) -> RowView {
+        let mut view = if enabled {
+            RowView::action(text)
+        } else {
+            RowView::label(text)
+        };
+        view.enabled = enabled;
+        view
+    }
+
+    fn entry(id: Option<&str>, text: &str, enabled: bool) -> MenuNode {
         MenuNode::Entry(MenuEntry {
             id: id.map(str::to_string),
-            text: text.to_string(),
-            enabled,
-            checked: false,
-            icon: None,
-            icon_box: None,
-            accelerator: None,
-            style,
+            view: row(text, enabled),
+        })
+    }
+
+    /// The same row after a test has shaped its view.
+    fn shaped(
+        id: Option<&str>,
+        text: &str,
+        enabled: bool,
+        f: impl FnOnce(&mut RowView),
+    ) -> MenuNode {
+        let mut view = row(text, enabled);
+        f(&mut view);
+        MenuNode::Entry(MenuEntry {
+            id: id.map(str::to_string),
+            view,
         })
     }
 
     fn submenu(text: &str, children: Vec<MenuNode>) -> MenuNode {
         MenuNode::Submenu(MenuSubmenu {
             id: None,
-            text: text.to_string(),
-            enabled: true,
-            icon: None,
-            icon_box: None,
+            view: row(text, true),
             children,
-            style: EntryStyle::default(),
         })
-    }
-
-    fn rich(spans: Vec<Span>) -> EntryStyle {
-        EntryStyle {
-            spans,
-            rich: true,
-            ..EntryStyle::default()
-        }
     }
 
     fn rendered(nodes: &[MenuNode]) -> String {
@@ -992,7 +930,7 @@ mod tests {
 
     #[test]
     fn text_is_escaped() {
-        let html = rendered(&[entry(None, "<b>", false, EntryStyle::default())]);
+        let html = rendered(&[entry(None, "<b>", false)]);
         assert!(html.contains("&lt;b&gt;"), "{html}");
         assert!(!html.contains("<b>"), "{html}");
     }
@@ -1156,20 +1094,25 @@ mod tests {
 
     #[test]
     fn rich_style_reaches_the_markup() {
-        let mut style = rich(vec![Span::Text {
-            text: "bold".into(),
-            color: None,
-            bold: true,
-            italic: false,
-            underline: false,
-            code: false,
-        }]);
-        style.color = Some("#ff0000".into());
-        style.badge = Some("3".into());
-        style.size = Some(15.0);
-        style.tooltip = Some("why".into());
-        style.shortcut = Some("ctrl+k".into());
-        let html = rendered(&[entry(Some("a:1"), "x", true, style)]);
+        let html = rendered(&[shaped(Some("a:1"), "x", true, |view| {
+            view.text.spans = vec![Span::Text {
+                text: "bold".into(),
+                color: None,
+                bold: true,
+                italic: false,
+                underline: false,
+                code: false,
+            }];
+            view.rich = true;
+            view.colour = Some("#ff0000".into());
+            view.badge = Some("3".into());
+            view.size = Some(15.0);
+            view.tooltip = Some("why".into());
+            view.accelerator = Some(AcceleratorView {
+                display: "ctrl+k".into(),
+                chord: None,
+            });
+        })]);
         assert!(html.contains("color:#ff0000"), "{html}");
         assert!(html.contains("font-size:15px"), "{html}");
         assert!(html.contains("class=\"badge\">3<"), "{html}");
@@ -1184,22 +1127,22 @@ mod tests {
         // Regression: `color` and `sfcolorN` are plugin output and used to be
         // interpolated into a style attribute verbatim, so a quote in the value
         // ended the attribute and injected markup into the menu page.
-        let style = EntryStyle {
-            rich: true,
-            color: Some("x\"><svg onload=alert(1)>".into()),
-            ..EntryStyle::default()
-        };
-        let html = rendered(&[entry(None, "x", false, style)]);
+        let html = rendered(&[shaped(None, "x", false, |view| {
+            view.rich = true;
+            view.colour = Some("x\"><svg onload=alert(1)>".into());
+        })]);
         assert!(!html.contains("<svg"), "{html}");
         assert!(!html.contains("onload"), "{html}");
 
         // The same for a per-symbol colour.
-        let mut style = rich(vec![Span::Symbol {
-            name: "bell".into(),
-            filled: false,
-        }]);
-        style.sfcolor_inline = vec![Some("1;background:url(https://e/x)".into())];
-        let html = rendered(&[entry(None, "x", false, style)]);
+        let html = rendered(&[shaped(None, "x", false, |view| {
+            view.text.spans = vec![Span::Symbol {
+                name: "bell".into(),
+                filled: false,
+            }];
+            view.rich = true;
+            view.text.inline_colours = vec![Some("1;background:url(https://e/x)".into())];
+        })]);
         assert!(!html.contains("background:url"), "{html}");
 
         // Valid colours survive, in every accepted form.
@@ -1209,13 +1152,12 @@ mod tests {
             ("rgb(1, 2, 3)", "color:rgb(1, 2, 3)"),
             ("red", "color:red"),
         ] {
-            let style = EntryStyle {
-                rich: true,
-                color: Some(value.into()),
-                ..EntryStyle::default()
-            };
-            let html = rendered(&[entry(None, "x", false, style)]);
-            assert!(html.contains(expected), "{value}: {html}");
+            let value = value.to_string();
+            let html = rendered(&[shaped(None, "x", false, move |view| {
+                view.rich = true;
+                view.colour = Some(value);
+            })]);
+            assert!(html.contains(expected), "{expected}: {html}");
         }
     }
 
@@ -1223,35 +1165,33 @@ mod tests {
     fn a_font_that_is_a_css_declaration_is_dropped() {
         // Regression: `font` reached a CSS declaration, so a semicolon let a
         // plugin add its own declarations (including a remote `url`).
-        let style = EntryStyle {
-            rich: true,
-            font: Some("x;background-image:url(https://e/x)".into()),
-            ..EntryStyle::default()
-        };
-        let html = rendered(&[entry(None, "x", false, style)]);
+        let html = rendered(&[shaped(None, "x", false, |view| {
+            view.rich = true;
+            view.font = Some("x;background-image:url(https://e/x)".into());
+        })]);
         assert!(!html.contains("background-image"), "{html}");
 
-        let style = EntryStyle {
-            rich: true,
-            font: Some("SF Mono, Menlo".into()),
-            ..EntryStyle::default()
-        };
-        let html = rendered(&[entry(None, "x", false, style)]);
+        let html = rendered(&[shaped(None, "x", false, |view| {
+            view.rich = true;
+            view.font = Some("SF Mono, Menlo".into());
+        })]);
         assert!(html.contains("font-family:SF Mono, Menlo"), "{html}");
     }
 
     #[test]
     fn theme_pairs_pick_the_dark_value() {
-        let mut style = rich(vec![Span::Text {
-            text: "x".into(),
-            color: Some("#111111,#222222".into()),
-            bold: false,
-            italic: false,
-            underline: false,
-            code: false,
-        }]);
-        style.color = Some("red,blue".into());
-        let nodes = [entry(None, "x", false, style)];
+        let nodes = [shaped(None, "x", false, |view| {
+            view.text.spans = vec![Span::Text {
+                text: "x".into(),
+                color: Some("#111111,#222222".into()),
+                bold: false,
+                italic: false,
+                underline: false,
+                code: false,
+            }];
+            view.rich = true;
+            view.colour = Some("red,blue".into());
+        })];
         let dark = body(&nodes, Theme::Dark, 2.0, false);
         assert!(dark.contains("color:blue"), "{dark}");
         assert!(dark.contains("color:#222222"), "{dark}");
@@ -1262,7 +1202,7 @@ mod tests {
 
     #[test]
     fn disabled_rows_carry_no_action() {
-        let html = rendered(&[entry(Some("a:1"), "x", false, EntryStyle::default())]);
+        let html = rendered(&[entry(Some("a:1"), "x", false)]);
         assert!(!html.contains("data-id"), "{html}");
         assert!(html.contains("row disabled"), "{html}");
     }
@@ -1271,14 +1211,18 @@ mod tests {
     fn picturing(mut node: MenuNode) -> MenuNode {
         let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255]));
         if let MenuNode::Entry(entry) = &mut node {
-            entry.icon = Some(crate::menu::EntryImage::Raster(image));
+            entry.view.picture = Some(Picture::Raster {
+                image,
+                icon_box: None,
+                template: false,
+            });
         }
         node
     }
 
     fn checking(mut node: MenuNode) -> MenuNode {
         if let MenuNode::Entry(entry) = &mut node {
-            entry.checked = true;
+            entry.view.checked = true;
         }
         node
     }
@@ -1288,8 +1232,8 @@ mod tests {
     #[test]
     fn a_panel_keeps_its_column_by_default() {
         let html = rendered(&[
-            entry(Some("p:0"), "one", true, EntryStyle::default()),
-            entry(Some("p:1"), "two", true, EntryStyle::default()),
+            entry(Some("p:0"), "one", true),
+            entry(Some("p:1"), "two", true),
         ]);
         assert_eq!(html.matches("<div class=\"check\"").count(), 2, "{html}");
         assert!(html.contains("<div class=\"check\"></div>"), "{html}");
@@ -1300,8 +1244,8 @@ mod tests {
     #[test]
     fn a_panel_without_ticks_or_pictures_drops_the_column_when_asked() {
         let html = rendered_compact(&[
-            entry(Some("p:0"), "one", true, EntryStyle::default()),
-            entry(Some("p:1"), "two", true, EntryStyle::default()),
+            entry(Some("p:0"), "one", true),
+            entry(Some("p:1"), "two", true),
         ]);
         assert!(!html.contains("class=\"check\""), "{html}");
     }
@@ -1310,12 +1254,7 @@ mod tests {
     /// leading slot, text right after it.
     #[test]
     fn an_unchecked_row_puts_its_picture_in_the_column() {
-        let html = rendered(&[picturing(entry(
-            Some("p:0"),
-            "x",
-            true,
-            EntryStyle::default(),
-        ))]);
+        let html = rendered(&[picturing(entry(Some("p:0"), "x", true))]);
         assert!(
             html.contains("class=\"check\"><img class=\"icon\""),
             "{html}"
@@ -1328,18 +1267,18 @@ mod tests {
     /// has one and at the row's edge when the setting drops it.
     #[test]
     fn a_sized_picture_stays_out_of_the_column() {
-        let mut sized = picturing(entry(Some("p:0"), "chart", true, EntryStyle::default()));
-        if let MenuNode::Entry(entry) = &mut sized {
-            entry.icon_box = Some((120, 40));
-        }
+        let sized = shaped(Some("p:0"), "chart", true, |view| {
+            view.picture = Some(Picture::Raster {
+                image: image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])),
+                icon_box: Some((120, 40)),
+                template: false,
+            });
+        });
         let compact = rendered_compact(std::slice::from_ref(&sized));
         assert!(!compact.contains("class=\"check\""), "{compact}");
         assert!(compact.contains("width:120px;height:40px"), "{compact}");
 
-        let with_check = rendered(&[
-            checking(entry(Some("p:1"), "plain", true, EntryStyle::default())),
-            sized,
-        ]);
+        let with_check = rendered(&[checking(entry(Some("p:1"), "plain", true)), sized]);
         assert!(
             with_check.contains("<div class=\"check\"></div><img class=\"icon\""),
             "{with_check}"
@@ -1354,10 +1293,13 @@ mod tests {
     /// empty label, whichever way the setting is set.
     #[test]
     fn a_picture_only_row_spans_the_width() {
-        let mut sized = picturing(entry(Some("p:0"), "", true, EntryStyle::default()));
-        if let MenuNode::Entry(entry) = &mut sized {
-            entry.icon_box = Some((300, 110));
-        }
+        let sized = shaped(Some("p:0"), "", true, |view| {
+            view.picture = Some(Picture::Raster {
+                image: image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])),
+                icon_box: Some((300, 110)),
+                template: false,
+            });
+        });
         let alone = rendered_compact(std::slice::from_ref(&sized));
         assert!(
             alone.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
@@ -1367,10 +1309,7 @@ mod tests {
 
         // In a panel that keeps its column (a checked sibling), the picture
         // still spans rather than sitting after an empty slot.
-        let with_check = rendered(&[
-            checking(entry(Some("p:1"), "plain", true, EntryStyle::default())),
-            sized,
-        ]);
+        let with_check = rendered(&[checking(entry(Some("p:1"), "plain", true)), sized]);
         assert!(
             with_check.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
             "{with_check}"
@@ -1381,25 +1320,39 @@ mod tests {
     /// and stays out of the one-glyph column, like any other sized picture.
     #[test]
     fn an_enlarged_symbol_stays_out_of_the_column() {
-        let mut style = EntryStyle {
-            symbol: Some(("thermometer".into(), false)),
-            rich: true,
-            ..EntryStyle::default()
+        let warm = |px: Option<f32>, scale: Option<f32>| {
+            shaped(Some("p:0"), "warm", true, move |view| {
+                view.picture = Some(Picture::Symbol {
+                    name: "thermometer".into(),
+                    filled: false,
+                    colour: None,
+                });
+                view.rich = true;
+                view.symbol = SymbolPaint {
+                    px,
+                    scale,
+                    ..SymbolPaint::default()
+                };
+            })
         };
-        style.icon_px = Some(24.0);
-        let compact = rendered_compact(&[entry(Some("p:0"), "warm", true, style.clone())]);
+        let compact = rendered_compact(&[warm(Some(24.0), None)]);
         assert!(!compact.contains("class=\"check\""), "{compact}");
 
         // With the column present, the enlarged mask sits after it, not in it.
-        let wide = rendered(&[entry(Some("p:1"), "warm", true, style.clone())]);
+        let wide = rendered(&[shaped(Some("p:1"), "warm", true, |view| {
+            view.picture = Some(Picture::Symbol {
+                name: "thermometer".into(),
+                filled: false,
+                colour: None,
+            });
+            view.symbol.px = Some(24.0);
+        })]);
         assert!(
             wide.contains("<div class=\"check\"></div><span class=\"icon\""),
             "{wide}"
         );
 
-        style.icon_px = None;
-        style.symbol_scale = Some(1.0);
-        let html = rendered(&[entry(Some("p:2"), "warm", true, style)]);
+        let html = rendered(&[warm(None, Some(1.0))]);
         assert!(
             html.contains("class=\"check\"><span class=\"icon\""),
             "{html}"
@@ -1410,12 +1363,7 @@ mod tests {
     /// so a state column is not asked to show two things at once.
     #[test]
     fn a_checked_row_keeps_its_picture_after_the_column() {
-        let html = rendered(&[checking(picturing(entry(
-            Some("p:0"),
-            "x",
-            true,
-            EntryStyle::default(),
-        )))]);
+        let html = rendered(&[checking(picturing(entry(Some("p:0"), "x", true)))]);
         assert!(
             html.contains("<div class=\"check\">\u{2713}</div><img class=\"icon\""),
             "{html}"
@@ -1428,8 +1376,8 @@ mod tests {
     #[test]
     fn a_panel_column_aligns_every_row() {
         let html = rendered_compact(&[
-            checking(entry(Some("p:0"), "checked", true, EntryStyle::default())),
-            entry(Some("p:1"), "plain", true, EntryStyle::default()),
+            checking(entry(Some("p:0"), "checked", true)),
+            entry(Some("p:1"), "plain", true),
         ]);
         assert_eq!(html.matches("<div class=\"check\"").count(), 2, "{html}");
         assert!(html.contains("<div class=\"check\"></div>"), "{html}");
@@ -1440,16 +1388,8 @@ mod tests {
     #[test]
     fn a_submenu_decides_its_column_for_itself() {
         let html = rendered_compact(&[
-            entry(Some("p:0"), "plain", true, EntryStyle::default()),
-            submenu(
-                "child",
-                vec![checking(entry(
-                    Some("p:0.0"),
-                    "inner",
-                    true,
-                    EntryStyle::default(),
-                ))],
-            ),
+            entry(Some("p:0"), "plain", true),
+            submenu("child", vec![checking(entry(Some("p:0.0"), "inner", true))]),
         ]);
         let root = html.split("class=\"panel\"").next().unwrap_or_default();
         assert!(!root.contains("class=\"check\""), "root row: {html}");
@@ -1461,22 +1401,11 @@ mod tests {
     /// them.
     #[test]
     fn a_folded_submenu_shares_its_parents_column() {
-        let mut folded = submenu(
-            "group",
-            vec![checking(entry(
-                Some("p:0.0"),
-                "inner",
-                true,
-                EntryStyle::default(),
-            ))],
-        );
+        let mut folded = submenu("group", vec![checking(entry(Some("p:0.0"), "inner", true))]);
         if let MenuNode::Submenu(item) = &mut folded {
-            item.style.fold = true;
+            item.view.fold = true;
         }
-        let html = rendered_compact(&[
-            entry(Some("p:0"), "plain", true, EntryStyle::default()),
-            folded,
-        ]);
+        let html = rendered_compact(&[entry(Some("p:0"), "plain", true), folded]);
         // The plain row, the folded row, and the checked child: the first two
         // slots are empty, which is what "the panel has a column" means.
         assert_eq!(html.matches("<div class=\"check\"").count(), 3, "{html}");
@@ -1485,25 +1414,24 @@ mod tests {
 
     #[test]
     fn checked_rows_show_the_glyph() {
-        let mut node = entry(Some("a:1"), "x", true, EntryStyle::default());
-        if let MenuNode::Entry(item) = &mut node {
-            item.checked = true;
-        }
+        let node = checking(entry(Some("a:1"), "x", true));
         assert!(rendered(&[node]).contains('\u{2713}'));
     }
 
     #[test]
     fn inline_symbols_use_their_own_colour() {
-        let mut style = rich(vec![
-            Span::text("a"),
-            Span::Symbol {
-                name: "bell".into(),
-                filled: false,
-            },
-        ]);
-        style.color = Some("#00ff00".into());
-        style.sfcolor_inline = vec![Some("#ff00ff".into())];
-        let html = rendered(&[entry(None, "a", false, style)]);
+        let html = rendered(&[shaped(None, "a", false, |view| {
+            view.text.spans = vec![
+                Span::text("a"),
+                Span::Symbol {
+                    name: "bell".into(),
+                    filled: false,
+                },
+            ];
+            view.rich = true;
+            view.colour = Some("#00ff00".into());
+            view.text.inline_colours = vec![Some("#ff00ff".into())];
+        })]);
         assert!(html.contains("background-color:#ff00ff"), "{html}");
         assert!(
             html.contains("mask-image:url(data:image/png;base64,"),
@@ -1514,11 +1442,8 @@ mod tests {
     #[test]
     fn a_submenu_is_a_panel_inside_its_row() {
         let nodes = vec![
-            submenu(
-                "Group",
-                vec![entry(Some("a:2"), "Child", true, EntryStyle::default())],
-            ),
-            entry(None, "After", false, EntryStyle::default()),
+            submenu("Group", vec![entry(Some("a:2"), "Child", true)]),
+            entry(None, "After", false),
         ];
         let html = rendered(&nodes);
         // The row names the panel it opens; the panel is its next sibling, so
@@ -1536,10 +1461,7 @@ mod tests {
         // Nested submenus get their own panel inside the parent panel.
         let nested = rendered(&[submenu(
             "Outer",
-            vec![submenu(
-                "Inner",
-                vec![entry(Some("a:3"), "Leaf", true, EntryStyle::default())],
-            )],
+            vec![submenu("Inner", vec![entry(Some("a:3"), "Leaf", true)])],
         )]);
         assert!(nested.contains("id=\"panel0\" hidden"), "{nested}");
         assert!(nested.contains("data-panel=\"panel1\""), "{nested}");

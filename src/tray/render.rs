@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use fontdue::{Font, FontSettings};
 use image::RgbaImage;
 
-use crate::model::MenuLine;
+use crate::present::{Picture, RowView};
 use crate::theme::Theme;
 
 pub struct Rendered {
@@ -78,25 +78,19 @@ pub fn scale_for(monitor_scale: Option<f64>, tray_scale: f32) -> f32 {
     (base * tray_scale).clamp(1.0, 4.0)
 }
 
-/// Render one header line into an RGBA tray icon.
-pub fn has_visible_content(line: &MenuLine) -> bool {
-    line.params.get("templateimage").is_some()
-        || line.params.get("image").is_some()
-        || line.icon.is_some()
-        || !line.title.trim().is_empty()
-        || !line.inline.is_empty()
+/// Whether a row says anything a tray item could show.
+pub fn has_visible_content(view: &RowView) -> bool {
+    view.picture.is_some() || !view.text.label.trim().is_empty() || !view.text.inline.is_empty()
 }
 
-pub fn render_line(
-    line: &MenuLine,
-    theme: Theme,
-    scale: f32,
-    asset_dir: Option<&std::path::Path>,
-) -> Option<Rendered> {
-    let template = line.params.get("templateimage");
-    let image_value = template.or_else(|| line.params.get("image"));
-    let text = line.title.as_str();
-    if !has_visible_content(line) {
+/// Whether a picture is the tray's to draw: only a page can draw SVG.
+fn drawable(picture: &Picture) -> bool {
+    !picture.is_svg()
+}
+
+pub fn render_line(view: &RowView, theme: Theme, scale: f32) -> Option<Rendered> {
+    let text = view.text.label.as_str();
+    if !has_visible_content(view) {
         return None;
     }
 
@@ -113,65 +107,31 @@ pub fn render_line(
     let mut max_x = padding;
     let mut visible = false;
 
-    if let Some(value) = image_value {
-        let size = font_px.round().max(1.0) as u32;
-        match crate::icons::load_entry_image(
-            value,
-            asset_dir,
-            theme,
-            color,
-            template.is_some(),
-            Some((size, size)),
-        ) {
-            Ok(crate::menu::EntryImage::Raster(image)) => {
+    if let Some(picture) = view.picture.as_ref().filter(|picture| drawable(picture)) {
+        match picture {
+            Picture::Raster { image, .. } => {
                 let y = ((height as i32 - image.height() as i32) / 2).max(0);
-                draw_image(&mut canvas, &image, pen_x.round() as i32, y);
+                draw_image(&mut canvas, image, pen_x.round() as i32, y);
                 pen_x += image.width() as f32;
                 max_x = max_x.max(pen_x.round() as i32);
                 visible = true;
             }
-            Ok(crate::menu::EntryImage::Svg { .. }) => {
-                // The tray slot is a small bitmap, so an SVG line keeps its
-                // text there and the rich menu draws the picture.
-                log::debug!("svg icon is drawn by the rich menu only");
+            Picture::Symbol { name, filled, .. } => {
+                if let Some(width) =
+                    draw_symbol(&mut canvas, name, *filled, font_px, theme, pen_x, height)
+                {
+                    pen_x += width;
+                    max_x = max_x.max(pen_x.round() as i32);
+                    visible = true;
+                }
             }
-            Err(e) => log::warn!("cannot decode tray image: {e}"),
-        }
-    } else if let Some(value) = line.params.get("sfimage") {
-        if let Some(resolved) = crate::icons::sf_symbol(value) {
-            if let Some(width) = draw_symbol(
-                &mut canvas,
-                resolved.icon,
-                resolved.filled,
-                font_px,
-                theme,
-                pen_x,
-                height,
-            ) {
-                pen_x += width;
-                max_x = max_x.max(pen_x.round() as i32);
-                visible = true;
-            }
-        }
-    } else if let Some(icon) = &line.icon {
-        if let Some(width) = draw_symbol(
-            &mut canvas,
-            icon,
-            line.icon_filled,
-            font_px,
-            theme,
-            pen_x,
-            height,
-        ) {
-            pen_x += width;
-            max_x = max_x.max(pen_x.round() as i32);
-            visible = true;
+            Picture::Svg { .. } => {}
         }
     }
 
     let mut truncated = false;
     let chars: Vec<char> = text.chars().collect();
-    let mut inline = line.inline.iter().peekable();
+    let mut inline = view.text.inline.iter().peekable();
     let right_limit = max_width as f32 - padding as f32;
     let ellipsis_width = system_font()
         .map(|font| font.metrics('\u{2026}', font_px).advance_width)
@@ -286,74 +246,49 @@ pub fn monogram(text: &str) -> Option<char> {
     text.trim().chars().next()
 }
 
-/// Whether the tray shows the whole text of `line`, so a menu row for it would
+/// Whether the tray shows the whole text of `view`, so a menu row for it would
 /// only repeat it.
 ///
-/// A compact item draws one glyph — the line's own image, else its leading
-/// symbol, else the first character of its text — so only a one-character line
-/// is shown in full there. An item that carries a title, as a macOS menu-bar
-/// item does, shows all of it.
-pub fn text_shown(line: &MenuLine, compact: bool) -> bool {
-    let text = line.title.trim();
+/// A compact item draws one glyph — its own picture, else the first character
+/// of its text — so only a one-character line is shown in full there. An item
+/// that carries a title, as a macOS menu-bar item does, shows all of it.
+pub fn text_shown(view: &RowView, compact: bool) -> bool {
+    let text = view.text.label.trim();
     if text.is_empty() || !compact {
         return true;
     }
-    let has_image =
-        line.params.get("image").is_some() || line.params.get("templateimage").is_some();
-    if has_image || line.icon.is_some() {
+    if view.declared_picture {
         return false;
     }
     text.chars().count() == 1
 }
 
-/// One compact item's glyph: the line's image, else its leading symbol, else the
-/// first character of its text drawn large. Trimmed to its ink, so the glyph
-/// fills the slot the host gives it instead of sitting in a wide canvas.
-pub fn compact_image(
-    line: &MenuLine,
-    theme: Theme,
-    scale: f32,
-    asset_dir: Option<&std::path::Path>,
-) -> Option<RgbaImage> {
+/// One compact item's glyph: the row's picture, else the first character of its
+/// text drawn large. Trimmed to its ink, so the glyph fills the slot the host
+/// gives it instead of sitting in a wide canvas.
+pub fn compact_image(view: &RowView, theme: Theme, scale: f32) -> Option<RgbaImage> {
     let scale = scale.clamp(1.0, 4.0);
     let size = (22.0 * scale).round().max(1.0) as u32;
-    let template = line.params.get("templateimage");
-    if let Some(value) = template.or_else(|| line.params.get("image")) {
-        // A picture keeps its own margins: it was drawn for this slot. One that
-        // cannot be read leaves the line to its symbol or its monogram.
-        match crate::icons::load_entry_image(
-            value,
-            asset_dir,
-            theme,
-            theme.text_color(),
-            template.is_some(),
-            Some((size, size)),
-        ) {
-            Ok(crate::menu::EntryImage::Raster(image)) => return Some(image),
-            Ok(crate::menu::EntryImage::Svg { .. }) => {
-                log::debug!("svg icon is drawn by the rich menu only");
-            }
-            Err(e) => log::warn!("cannot decode tray image: {e}"),
-        }
-    }
     let margin = scale.round().max(1.0) as u32;
-    if let Some(value) = line.params.get("sfimage") {
-        if let Some(resolved) = crate::icons::sf_symbol(value) {
+    match &view.picture {
+        // A picture keeps its own margins: it was drawn for this slot and the
+        // caller decoded it at that size.
+        Some(Picture::Raster { image, .. }) => return Some(image.clone()),
+        Some(Picture::Symbol { name, filled, .. }) => {
             if let Some(image) =
-                crate::icons::resolved_image(resolved, size as f32 * 0.95, theme.text_color())
+                crate::icons::symbol_image_filled(name, *filled, size as f32 * 0.95, theme)
             {
                 return Some(trim_to_ink(image, margin));
             }
         }
-    }
-    if let Some(icon) = line.icon.as_deref() {
-        if let Some(image) =
-            crate::icons::symbol_image_filled(icon, line.icon_filled, size as f32 * 0.95, theme)
-        {
-            return Some(trim_to_ink(image, margin));
+        Some(Picture::Svg { .. }) => {
+            // The tray slot is a small bitmap, so an SVG row falls through to
+            // its text and the rich menu draws the picture.
+            log::debug!("svg icon is drawn by the rich menu only");
         }
+        None => {}
     }
-    let ch = monogram(&line.title)?;
+    let ch = monogram(&view.text.label)?;
     let image = render_monogram(ch, theme.text_color(), size)?;
     Some(trim_to_ink(image, margin))
 }
@@ -378,20 +313,17 @@ fn render_monogram(ch: char, color: [u8; 3], size: u32) -> Option<RgbaImage> {
 
 /// The icon a compact item publishes, and whether macOS may tint it.
 #[cfg(not(target_os = "linux"))]
-pub fn compact_icon(
-    line: &MenuLine,
-    theme: Theme,
-    scale: f32,
-    asset_dir: Option<&std::path::Path>,
-) -> Option<(tray_icon::Icon, bool)> {
-    let image = compact_image(line, theme, scale, asset_dir)?;
+pub fn compact_icon(view: &RowView, theme: Theme, scale: f32) -> Option<(tray_icon::Icon, bool)> {
+    let image = compact_image(view, theme, scale)?;
     let (width, height) = image.dimensions();
     let icon = tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()?;
     // A symbol or a monogram is drawn in the text colour, which the system then
     // tints; a picture is shown as it is unless it asked to be a template.
-    let has_image =
-        line.params.get("image").is_some() || line.params.get("templateimage").is_some();
-    let templated = !has_image || line.params.get("templateimage").is_some();
+    let templated = match &view.picture {
+        Some(Picture::Raster { template, .. }) => *template,
+        Some(Picture::Svg { .. }) => true,
+        Some(Picture::Symbol { .. }) | None => true,
+    };
     Some((icon, templated))
 }
 
@@ -401,15 +333,10 @@ pub fn compact_icon(
 /// panel's size is unknown, so the same glyph is offered at 1×, 1.5× and 2× and
 /// the host picks what it needs.
 #[cfg(target_os = "linux")]
-pub fn compact_pixmaps(
-    line: &MenuLine,
-    theme: Theme,
-    scale: f32,
-    asset_dir: Option<&std::path::Path>,
-) -> Vec<(u32, u32, Vec<u8>)> {
+pub fn compact_pixmaps(view: &RowView, theme: Theme, scale: f32) -> Vec<(u32, u32, Vec<u8>)> {
     let mut images = Vec::new();
     for factor in [1.0, 1.5, 2.0] {
-        let Some(image) = compact_image(line, theme, scale * factor, asset_dir) else {
+        let Some(image) = compact_image(view, theme, scale * factor) else {
             continue;
         };
         let (width, height) = image.dimensions();
@@ -505,14 +432,37 @@ fn blend(canvas: &mut RgbaImage, x: u32, y: u32, source: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::present::{Picture, ResolveContext, SymbolPaint};
+
+    /// The context a tray item resolves its row with: one glyph's slot.
+    fn context(icon_size: u32) -> ResolveContext<'static> {
+        ResolveContext {
+            theme: Theme::Light,
+            scale: 2.0,
+            assets: None,
+            cache: crate::icons::cache::PictureCache::shared(),
+            icon_size,
+            entry: false,
+            plugin: "test",
+        }
+    }
+
+    /// The row a line resolves to at tray size.
+    fn tray_row(line: &crate::model::MenuLine) -> RowView {
+        crate::present::row(line, &context(44))
+    }
+
+    fn row(label: &str) -> RowView {
+        let line = crate::model::MenuLine::plain(label);
+        tray_row(&line)
+    }
 
     /// A StatusNotifier item publishes a set of sizes; a host picks the one it
     /// draws, which is what makes a HiDPI tray sharp instead of stretched.
     #[cfg(target_os = "linux")]
     #[test]
     fn compact_pixmaps_cover_several_sizes() {
-        let line = MenuLine::plain("Updates");
-        let images = compact_pixmaps(&line, Theme::Light, 1.0, None);
+        let images = compact_pixmaps(&row("Updates"), Theme::Light, 1.0);
         assert_eq!(images.len(), 3, "one image per size");
         let heights: Vec<u32> = images.iter().map(|(_, height, _)| *height).collect();
         assert!(
@@ -530,7 +480,7 @@ mod tests {
     #[test]
     fn a_monogram_fills_most_of_its_slot() {
         let size = 22.0 * 2.0;
-        let image = compact_image(&MenuLine::plain("Updates"), Theme::Light, 2.0, None)
+        let image = compact_image(&row("Updates"), Theme::Light, 2.0)
             .expect("no usable system font: the monogram cannot be verified here");
         assert!(image.width() > 0);
         assert!(
@@ -557,47 +507,51 @@ mod tests {
     /// the same text.
     #[test]
     fn text_shown_says_what_a_compact_item_hides() {
-        let plain = MenuLine::plain("Test");
+        let plain = row("Test");
         assert!(text_shown(&plain, false), "a title shows the whole line");
         assert!(!text_shown(&plain, true), "one glyph hides most of it");
 
-        let single = MenuLine::plain("T");
-        assert!(text_shown(&single, true), "the glyph is the whole text");
+        assert!(text_shown(&row("T"), true), "the glyph is the whole text");
 
-        let mut symbol = MenuLine::plain("Test");
-        symbol.icon = Some("gear".into());
-        assert!(!text_shown(&symbol, true), "the glyph is the symbol");
+        let mut line = crate::model::MenuLine::plain("Test");
+        line.icon = Some("gear".into());
+        assert!(
+            !text_shown(&tray_row(&line), true),
+            "the glyph is the symbol"
+        );
 
-        let mut image = MenuLine::plain("T");
-        image.params.insert("image", "x.png");
-        assert!(!text_shown(&image, true), "the glyph is the image");
+        let mut line = crate::model::MenuLine::plain("T");
+        line.params.insert("image", "x.png");
+        assert!(
+            !text_shown(&tray_row(&line), true),
+            "the glyph is the image"
+        );
 
-        assert!(text_shown(&MenuLine::plain(""), true), "nothing to repeat");
+        assert!(text_shown(&row(""), true), "nothing to repeat");
     }
 
     /// A picture or a symbol that cannot be read must not hide the item: the
     /// text still has a glyph to show.
     #[test]
     fn an_unreadable_glyph_falls_back_to_the_text() {
-        let mut image = MenuLine::plain("Updates");
-        image.params.insert("image", "definitely-not-a-picture.png");
+        let mut line = crate::model::MenuLine::plain("Updates");
+        line.params.insert("image", "definitely-not-a-picture.png");
         assert!(
-            compact_image(&image, Theme::Light, 2.0, None).is_some(),
+            compact_image(&tray_row(&line), Theme::Light, 2.0).is_some(),
             "a broken image falls back to the monogram"
         );
 
-        let mut symbol = MenuLine::plain("Updates");
-        symbol.icon = Some("definitely-not-a-symbol".into());
+        let mut line = crate::model::MenuLine::plain("Updates");
+        line.icon = Some("definitely-not-a-symbol".into());
         assert!(
-            compact_image(&symbol, Theme::Light, 2.0, None).is_some(),
+            compact_image(&tray_row(&line), Theme::Light, 2.0).is_some(),
             "an unknown symbol falls back to the monogram"
         );
     }
 
     #[test]
     fn renders_text_and_respects_width() {
-        let line = MenuLine::plain("Updates");
-        let rendered = render_line(&line, Theme::Light, 2.0, None)
+        let rendered = render_line(&row("Updates"), Theme::Light, 2.0)
             .expect("no usable system font: text rendering cannot be verified here");
         assert!(rendered.image.width() < 640);
         assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
@@ -605,16 +559,39 @@ mod tests {
 
     #[test]
     fn empty_line_is_none() {
-        assert!(render_line(&MenuLine::plain(""), Theme::Light, 2.0, None).is_none());
+        assert!(render_line(&row(""), Theme::Light, 2.0).is_none());
     }
 
     #[test]
     fn symbol_only_line_renders() {
-        let mut line = MenuLine::plain("");
+        let mut line = crate::model::MenuLine::plain("");
         line.icon = Some("warning".into());
-        let rendered = render_line(&line, Theme::Dark, 2.0, None).unwrap();
+        let rendered = render_line(&tray_row(&line), Theme::Dark, 2.0).unwrap();
         assert!(rendered.image.width() > 0);
         assert!(rendered.image.pixels().any(|pixel| pixel[3] > 0));
+    }
+
+    /// The tray draws the picture the row resolved, not the parameters behind
+    /// it: a symbol and its row reach every presenter as the same glyph.
+    #[test]
+    fn the_tray_draws_the_rows_picture() {
+        let mut line = crate::model::MenuLine::plain("warm");
+        line.params.insert("sfimage", "thermometer");
+        let view = tray_row(&line);
+        assert_eq!(
+            view.picture.as_ref().and_then(Picture::symbol),
+            Some(("thermometer", false))
+        );
+        assert!(compact_image(&view, Theme::Light, 2.0).is_some());
+        assert!(render_line(&view, Theme::Light, 2.0).is_some());
+
+        let paint = SymbolPaint {
+            px: Some(24.0),
+            ..SymbolPaint::default()
+        };
+        let mut sized = view.clone();
+        sized.symbol = paint;
+        assert!(!sized.picture_fits_column());
     }
 
     /// A panel fits the published bitmap into its own slot: transparent margins
@@ -642,10 +619,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_symbol_the_item_shows_is_published_trimmed() {
-        let mut line = MenuLine::plain("");
+        let mut line = crate::model::MenuLine::plain("");
         line.icon = Some("gear".into());
-        let full = render_line(&line, Theme::Dark, 1.0, None).expect("a render");
-        let pixmaps = compact_pixmaps(&line, Theme::Dark, 1.0, None);
+        let view = tray_row(&line);
+        let full = render_line(&view, Theme::Dark, 1.0).expect("a render");
+        let pixmaps = compact_pixmaps(&view, Theme::Dark, 1.0);
         assert!(!pixmaps.is_empty());
         let (_, height, _) = &pixmaps[0];
         assert!(
