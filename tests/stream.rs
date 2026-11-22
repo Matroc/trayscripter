@@ -3,7 +3,7 @@
 mod common;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -229,18 +229,25 @@ fn an_unstartable_plugin_ends_with_an_error() {
     let root = common::temp_dir("stream-missing");
     let missing = root.join("missing.sh");
     let req = StreamRequest {
-        plugin: Plugin {
-            id: missing.to_string_lossy().into_owned(),
-            name: "missing".into(),
-            entry: PathBuf::from(&missing),
-            display_path: PathBuf::from(&missing),
-            bundle: None,
-            root: root.clone(),
-            interval: None,
-            metadata: trayscripter::metadata::Metadata {
+        plugin: {
+            let metadata = trayscripter::metadata::Metadata {
                 run_in_bash: false,
                 ..Default::default()
-            },
+            };
+            let id = trayscripter::plugin::PluginId::from_path(&missing);
+            Plugin {
+                id: id.clone(),
+                paths: trayscripter::plugin::PluginPaths::new(
+                    &id,
+                    missing.clone(),
+                    missing.clone(),
+                    root.clone(),
+                    None,
+                    &metadata,
+                ),
+                bundle: None,
+                metadata,
+            }
         },
         reason: RefreshReason::Manual,
         cfg: common::config_for(&root),

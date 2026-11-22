@@ -344,7 +344,7 @@ pub(crate) fn create(
         let inner = match Inner::spawn(&state.plugin.id, attach_menu, view, events, activate) {
             Ok(inner) => inner,
             Err(e) => {
-                log::error!("cannot create tray icon for {}: {e}", state.plugin.name);
+                log::error!("cannot create tray icon for {}: {e}", state.plugin.name());
                 return None;
             }
         };
@@ -411,7 +411,7 @@ pub(crate) fn create(
 
         #[cfg(target_os = "macos")]
         {
-            builder = builder.with_autosave_name(state.plugin.fnv8());
+            builder = builder.with_autosave_name(state.plugin.id.fnv8());
         }
 
         // A failing plugin is not shown at all: the item appears when a run
@@ -443,7 +443,7 @@ pub(crate) fn create(
                 Some(tray)
             }
             Err(e) => {
-                log::error!("cannot create tray icon for {}: {e}", state.plugin.name);
+                log::error!("cannot create tray icon for {}: {e}", state.plugin.name());
                 None
             }
         }
@@ -725,7 +725,7 @@ pub fn tooltip(state: &PluginState) -> String {
     if !state.plugin.metadata.title.is_empty() {
         return state.plugin.metadata.title.clone();
     }
-    state.plugin.name.clone()
+    state.plugin.paths.name.clone()
 }
 
 /// A tooltip the tray can hold.

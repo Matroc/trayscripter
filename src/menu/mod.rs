@@ -20,39 +20,39 @@ pub mod html;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickAction {
     Header {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
         index: usize,
         params: Params,
     },
     Item {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
         path: Vec<usize>,
         params: Params,
     },
     Refresh {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     RefreshAll,
     DisablePlugin {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     Manage,
     EnablePlugin {
         path: std::path::PathBuf,
     },
     EditVars {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     About {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     /// Open the configuration window at this plugin's diagnostics.
     Diagnostics {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     /// Open the configuration window on this plugin's page.
     PluginSettings {
-        plugin: usize,
+        plugin: crate::plugin::PluginId,
     },
     Quit,
 }
@@ -260,14 +260,21 @@ fn trayscripter_items(
         let mut entries: Vec<MenuNode> = Vec::new();
 
         let refresh_id = format!("app:refresh:{index}");
-        actions.insert(refresh_id.clone(), ClickAction::Refresh { plugin: index });
+        actions.insert(
+            refresh_id.clone(),
+            ClickAction::Refresh {
+                plugin: states[index].plugin.id.clone(),
+            },
+        );
         entries.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
 
         if control_available {
             let settings_id = format!("app:settings:{index}");
             actions.insert(
                 settings_id.clone(),
-                ClickAction::PluginSettings { plugin: index },
+                ClickAction::PluginSettings {
+                    plugin: state.plugin.id.clone(),
+                },
             );
             entries.push(MenuNode::Entry(MenuEntry::action(settings_id, "Settings…")));
         }
@@ -276,15 +283,17 @@ fn trayscripter_items(
             let disable_id = format!("app:disable:{index}");
             actions.insert(
                 disable_id.clone(),
-                ClickAction::DisablePlugin { plugin: index },
+                ClickAction::DisablePlugin {
+                    plugin: state.plugin.id.clone(),
+                },
             );
             entries.push(MenuNode::Entry(MenuEntry::action(
                 disable_id,
-                format!("Disable {}", state.plugin.name),
+                format!("Disable {}", state.plugin.name()),
             )));
         }
 
-        let mut view = RowView::action(state.plugin.name.clone());
+        let mut view = RowView::action(state.plugin.name().to_string());
         view.picture = status_picture(state, icon_px);
         plugin_items.push(MenuNode::Submenu(MenuSubmenu {
             id: None,
@@ -376,11 +385,11 @@ pub fn model(
         .get(plugin_index)
         .ok_or_else(|| format!("plugin index {plugin_index} is out of range"))?;
     let mut builder = Builder {
-        plugin_index,
-        plugin_name: &state.plugin.name,
+        plugin_id: state.plugin.id.clone(),
+        plugin_name: state.plugin.name(),
         actions: HashMap::new(),
         shortcuts: BTreeMap::new(),
-        prefix: state.plugin.fnv8(),
+        prefix: state.plugin.id.fnv8(),
         context: crate::present::ResolveContext {
             theme,
             scale,
@@ -421,12 +430,12 @@ pub fn model(
             builder.shortcut(
                 &line.params,
                 id.clone(),
-                plugin_label(&state.plugin.name, &line.title),
+                plugin_label(state.plugin.name(), &line.title),
             );
             builder.actions.insert(
                 id,
                 ClickAction::Header {
-                    plugin: plugin_index,
+                    plugin: builder.plugin_id.clone(),
                     index,
                     params: line.params.clone(),
                 },
@@ -441,7 +450,7 @@ pub fn model(
             builder.actions.insert(
                 id.clone(),
                 ClickAction::Diagnostics {
-                    plugin: plugin_index,
+                    plugin: builder.plugin_id.clone(),
                 },
             );
             nodes.push(MenuNode::Entry(MenuEntry::action(
@@ -465,7 +474,7 @@ pub fn model(
     builder.actions.insert(
         refresh_id.clone(),
         ClickAction::Refresh {
-            plugin: plugin_index,
+            plugin: builder.plugin_id.clone(),
         },
     );
     nodes.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
@@ -473,7 +482,7 @@ pub fn model(
     if !state.plugin.metadata.variables.is_empty() {
         let variables = crate::plugin::effective_variables(&state.plugin);
         let mut children: Vec<MenuNode> = Vec::new();
-        if let Err(e) = crate::metadata::read_vars(&state.plugin.vars_path()) {
+        if let Err(e) = crate::metadata::read_vars(&state.plugin.paths.vars.clone()) {
             children.push(MenuNode::Entry(MenuEntry::label(format!(
                 "Vars file error: {e}"
             ))));
@@ -492,7 +501,7 @@ pub fn model(
         builder.actions.insert(
             edit_id.clone(),
             ClickAction::EditVars {
-                plugin: plugin_index,
+                plugin: builder.plugin_id.clone(),
             },
         );
         children.push(MenuNode::Entry(MenuEntry::action(
@@ -526,7 +535,7 @@ pub fn model(
     let metadata = &state.plugin.metadata;
     if metadata.has_about() && !metadata.hide_about {
         let title = if metadata.title.is_empty() {
-            state.plugin.name.clone()
+            state.plugin.name().to_string()
         } else {
             metadata.title.clone()
         };
@@ -534,7 +543,7 @@ pub fn model(
         builder.actions.insert(
             id.clone(),
             ClickAction::About {
-                plugin: plugin_index,
+                plugin: builder.plugin_id.clone(),
             },
         );
         nodes.push(MenuNode::Entry(MenuEntry::action(
@@ -548,12 +557,12 @@ pub fn model(
         builder.actions.insert(
             id.clone(),
             ClickAction::DisablePlugin {
-                plugin: plugin_index,
+                plugin: builder.plugin_id.clone(),
             },
         );
         nodes.push(MenuNode::Entry(MenuEntry::action(
             id,
-            format!("Disable {}", state.plugin.name),
+            format!("Disable {}", state.plugin.name()),
         )));
     }
 
@@ -845,7 +854,7 @@ pub fn plugin_menu_signature(
     theme.is_dark().hash(&mut hasher);
     index.hash(&mut hasher);
     if let Some(state) = states.get(index) {
-        state.plugin.name.hash(&mut hasher);
+        state.plugin.name().hash(&mut hasher);
         state.plugin.metadata.title.hash(&mut hasher);
         state.plugin.metadata.has_about().hash(&mut hasher);
         state.plugin.metadata.hide_about.hash(&mut hasher);
@@ -862,7 +871,7 @@ pub fn plugin_menu_signature(
                 .unwrap_or(&variable.default)
                 .hash(&mut hasher);
         }
-        crate::metadata::read_vars(&state.plugin.vars_path())
+        crate::metadata::read_vars(&state.plugin.paths.vars.clone())
             .is_err()
             .hash(&mut hasher);
         match &state.output {
@@ -889,7 +898,7 @@ pub fn plugin_menu_signature(
     }
     states.len().hash(&mut hasher);
     for state in states {
-        state.plugin.name.hash(&mut hasher);
+        state.plugin.name().hash(&mut hasher);
     }
     for plugin in disabled {
         plugin.name.hash(&mut hasher);
@@ -946,7 +955,8 @@ fn warn_once(key: String, warning: impl FnOnce()) {
 }
 
 struct Builder<'a> {
-    plugin_index: usize,
+    /// The plugin this menu belongs to, which every action names.
+    plugin_id: crate::plugin::PluginId,
     /// The plugin's name, for the text a shortcut shows when it asks the
     /// desktop for a key.
     plugin_name: &'a str,
@@ -996,7 +1006,7 @@ impl Builder<'_> {
             self.actions.insert(
                 id.clone(),
                 ClickAction::Item {
-                    plugin: self.plugin_index,
+                    plugin: self.plugin_id.clone(),
                     path: path.to_vec(),
                     params: item.line.params.clone(),
                 },

@@ -149,7 +149,7 @@ fn menu_order_and_mapping() {
          Submenu\n-- Child | checked=true\n-- ---\n-- Disabled | disabled=true\nA & B",
     );
     let model = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     let labels = labels(&model.nodes);
     assert_eq!(
         labels[0], "Item",
@@ -219,7 +219,7 @@ fn variables_submenu_lists_values_and_edit_action() {
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
     let model = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert!(model.actions.contains_key(&format!("{prefix}:edit-vars")));
     let variables = find_submenu(&model.nodes, "Variables");
     let texts = labels(&variables.children);
@@ -272,7 +272,7 @@ fn invalid_vars_file_is_surfaced_and_values_are_shown() {
     let dir = common::temp_dir("menu-vars");
     let entry_path = dir.join("p.1m.sh");
     common::write(&entry_path, "#!/bin/sh\n");
-    state.plugin.entry = entry_path.clone();
+    state.plugin.paths.set_entry(entry_path.clone(), None);
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
     let vars = entry_path.with_file_name(format!(
@@ -337,7 +337,7 @@ fn plugin_menu_offers_the_management_submenu() {
 fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     let first = state("H\n---\nA | bash=/bin/true");
     let mut second = state("H2\n---\nB | bash=/bin/true");
-    second.plugin.name = "other".into();
+    second.plugin.paths.name = "other".to_string();
     let states = [first, second];
     let model = menu::model(0, &states, &[], false, Theme::Light, 2.0, false).unwrap();
     let plugins = find_submenu(&model.nodes, "Plugins");
@@ -479,7 +479,7 @@ fn shortcuts_map_to_their_menu_items() {
         "H | shortcut=CTRL+ALT+T\nAlt | shortcut=CTRL+ALT+S\n---\nRun | bash=/bin/true shortcut=CTRL+ALT+R\nPlain | color=red shortcut=CTRL+ALT+P\n",
     );
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     let action = |chord: &str| menu.shortcuts.get(chord).map(|entry| entry.action.clone());
     assert_eq!(action("ctrl+alt+t"), Some(format!("{prefix}:h0")));
     assert_eq!(action("ctrl+alt+s"), Some(format!("{prefix}:h1")));
@@ -497,7 +497,7 @@ fn shortcuts_map_to_their_menu_items() {
     assert_eq!(
         menu.actions.get(&format!("{prefix}:h0")),
         Some(&ClickAction::Header {
-            plugin: 0,
+            plugin: state.plugin.id.clone(),
             index: 0,
             params: state.output.as_ref().unwrap().header[0].params.clone(),
         })
@@ -508,7 +508,7 @@ fn shortcuts_map_to_their_menu_items() {
 fn a_repeated_shortcut_keeps_the_later_item() {
     let state = state("H\n---\nOne | bash=/bin/true shortcut=CTRL+ALT+D\nTwo | bash=/bin/true shortcut=CTRL+ALT+D\n");
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert_eq!(
         shortcut_action(&menu, "ctrl+alt+d"),
         Some(format!("{prefix}:1"))
@@ -519,7 +519,7 @@ fn a_repeated_shortcut_keeps_the_later_item() {
 fn a_stdin_only_item_is_enabled_clickable_and_shortcut_reachable() {
     let state = state("H\n---\nSend ping | stdin=ping shortcut=CTRL+ALT+P\n");
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert!(
         entry(&menu.nodes, "Send ping").view.enabled,
         "an item whose only action is stdin= must be clickable"
@@ -538,7 +538,7 @@ fn a_stdin_only_item_is_enabled_clickable_and_shortcut_reachable() {
 fn a_hidden_header_does_not_register_its_shortcut() {
     let state = state("H | shortcut=CTRL+ALT+T\nHidden | dropdown=false shortcut=CTRL+ALT+H\n");
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert_eq!(
         shortcut_action(&menu, "ctrl+alt+t"),
         Some(format!("{prefix}:h0"))
@@ -562,7 +562,7 @@ fn equivalent_spellings_of_one_chord_collide() {
         "H\n---\nOne | bash=/bin/true shortcut=CTRL+ALT+D\nTwo | bash=/bin/true shortcut=alt+ctrl+d\n",
     );
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert_eq!(menu.shortcuts.len(), 1);
     assert_eq!(
         shortcut_action(&menu, "ctrl+alt+d"),
@@ -592,7 +592,7 @@ fn a_child_of_a_disabled_submenu_does_not_register_its_shortcut() {
         "H\n---\nOff | disabled=true\n-- Child | bash=/bin/true shortcut=CTRL+ALT+C\nOn\n-- Live | bash=/bin/true shortcut=CTRL+ALT+L\n",
     );
     let menu = build(&state);
-    let prefix = state.plugin.fnv8();
+    let prefix = state.plugin.id.fnv8();
     assert!(
         !menu.shortcuts.contains_key("ctrl+alt+c"),
         "a child that cannot be clicked must not grab a chord"
@@ -823,10 +823,10 @@ fn parse_diagnostics_get_a_row_that_opens_them() {
         MenuNode::Entry(entry) => assert_eq!(entry.view.text.label, "1 problem with this plugin"),
         _ => panic!("expected the problems row first"),
     }
-    let id = format!("{}:problems", broken.plugin.fnv8());
+    let id = format!("{}:problems", broken.plugin.id.fnv8());
     assert!(matches!(
         model.actions.get(&id),
-        Some(ClickAction::Diagnostics { plugin: 0 })
+        Some(ClickAction::Diagnostics { plugin }) if plugin == &broken.plugin.id
     ));
 
     // A clean plugin has no such row.
@@ -987,7 +987,7 @@ fn an_svg_row_needs_the_rich_renderer_and_a_png_row_does_not() {
     .unwrap();
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let mut vector = state("H\n---\nMap | image=map.svg");
-    vector.plugin.entry = dir.join("p.1m.sh");
+    vector.plugin.paths.set_entry(dir.join("p.1m.sh"), None);
     let model = build(&vector);
     assert!(model.needs_rich(), "an SVG row has no native form");
     assert!(matches!(
@@ -996,7 +996,7 @@ fn an_svg_row_needs_the_rich_renderer_and_a_png_row_does_not() {
     ));
 
     let mut raster = state(&format!("H\n---\nMap | image={png}"));
-    raster.plugin.entry = dir.join("p.1m.sh");
+    raster.plugin.paths.set_entry(dir.join("p.1m.sh"), None);
     let model = build(&raster);
     assert!(!model.needs_rich(), "a PNG row draws natively too");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1091,7 +1091,11 @@ fn the_plugins_submenu_marks_failures_and_diagnostics() {
         .as_deref()
         .expect("the row carries an action id");
     assert!(
-        matches!(app.actions.get(id), Some(ClickAction::PluginSettings { plugin }) if *plugin == 0),
+        matches!(
+            app.actions.get(id),
+            // Every fixture here is the same file, so the id is that path.
+            Some(ClickAction::PluginSettings { plugin }) if plugin == "/tmp/p.1m.sh"
+        ),
         "{:?}",
         app.actions.get(id)
     );

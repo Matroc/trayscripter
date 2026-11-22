@@ -135,7 +135,7 @@ impl PluginState {
     pub fn apply_result(&mut self, result: RunResult, reason: RefreshReason, now: Instant) {
         self.running = false;
         self.last_updated = Some(now);
-        self.next_due = next_run(now, local_now(), &self.schedule, self.plugin.interval);
+        self.next_due = next_run(now, local_now(), &self.schedule, self.plugin.interval());
         self.last_run = Some(LastRun {
             reason,
             status: result.status,

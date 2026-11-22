@@ -566,7 +566,7 @@ mod window {
         // only in the menu and settings processes.
         #[cfg(target_os = "linux")]
         super::fix_screen_resolution();
-        let title = format!("{} — trayscripter", plugin.name);
+        let title = format!("{} — trayscripter", plugin.name());
         let window = build_window(
             target,
             &title,
@@ -622,7 +622,7 @@ mod window {
         let transparent = spec.plan.transparent;
         let init_script = spec.plan.script.clone();
         let backdrop = spec.plan.backdrop;
-        let window = build_window(target, &spec.plugin.name, size, true, transparent)?;
+        let window = build_window(target, &spec.plugin.name(), size, true, transparent)?;
         let id = spec.plugin.id.clone();
         let messages = proxy.clone();
         let handler: Box<dyn Fn(String) + Send> = Box::new(move |message| {

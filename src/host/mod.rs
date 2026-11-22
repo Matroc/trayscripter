@@ -10,10 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::UserEvent;
 use crate::config::Config;
+use crate::logging;
 use crate::plugin::{self, DisabledPlugin};
 use crate::runner;
 use crate::scheduler::{self, PluginState, RefreshReason};
@@ -30,7 +31,7 @@ pub struct PluginHost {
     notify: Arc<dyn Fn(UserEvent) + Send + Sync>,
     /// Environment a `refreshplugin?…` URL passed for the next run of a plugin,
     /// consumed when that run starts.
-    pending_url_env: BTreeMap<String, BTreeMap<String, String>>,
+    pending_url_env: BTreeMap<crate::plugin::PluginId, BTreeMap<String, String>>,
 }
 
 impl PluginHost {
@@ -86,7 +87,7 @@ impl PluginHost {
 
     /// Remember the environment a `refreshplugin` URL passed, for that plugin's
     /// next run.
-    pub fn set_url_env(&mut self, id: String, env: BTreeMap<String, String>) {
+    pub fn set_url_env(&mut self, id: crate::plugin::PluginId, env: BTreeMap<String, String>) {
         self.pending_url_env.insert(id, env);
     }
 
@@ -267,6 +268,55 @@ impl PluginHost {
         Some(index)
     }
 
+    /// Apply `refreshDelay`: a refresh that would land sooner than the delay is
+    /// moved out so the menu stays readable. A forced refresh on open
+    /// (`refreshOnOpen`) already resets the timer, so no delay is needed there.
+    pub fn delay_for_menu(&mut self, index: usize) {
+        let Some(state) = self.states.get(index) else {
+            return;
+        };
+        // A forced refresh on open already resets the timer - but only where
+        // it runs; on Linux `refreshOnOpen` cannot run, so the delay still
+        // applies.
+        if state.plugin.metadata.refresh_on_open && !cfg!(target_os = "linux") {
+            return;
+        }
+        // A cron occurrence is a fixed point in time and has no interval to cap
+        // a postponement, so delaying it would move the run past the schedule
+        // and repeated menu opens could starve it.
+        if !state.schedule.is_empty() {
+            return;
+        }
+        let Some(delay) = state
+            .plugin
+            .metadata
+            .refresh_delay_secs
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let postponed = scheduler::delay_for_menu(
+            state.next_due,
+            delay,
+            state.plugin.interval(),
+            state.last_updated,
+            now,
+        );
+        if postponed != self.states[index].next_due {
+            let state = &mut self.states[index];
+            state.next_due = postponed;
+            logging::plugin_log(
+                &state.plugin.id,
+                log::Level::Debug,
+                format_args!(
+                    "refresh delayed to {delay:?} after the menu opened, next due in {:?}",
+                    postponed.map(|due| due.saturating_duration_since(now))
+                ),
+            );
+        }
+    }
     /// The plugins whose next run is due.
     pub fn due(&self, now: Instant) -> Vec<usize> {
         scheduler::due_plugins(&self.states, now)
@@ -285,9 +335,9 @@ impl PluginHost {
     pub fn stop_at(&mut self, path: &Path) -> Vec<usize> {
         let mut stopped = Vec::new();
         for (index, state) in self.states.iter_mut().enumerate() {
-            let matches = state.plugin.display_path == path
-                || state.plugin.entry == path
-                || state.plugin.id == path.to_string_lossy();
+            let matches = state.plugin.display_path() == path
+                || state.plugin.entry() == path
+                || state.plugin.id.as_str() == path.to_string_lossy();
             if !matches {
                 continue;
             }
@@ -331,7 +381,7 @@ impl PluginHost {
     /// the configuration file never learns about a script that comes and goes.
     pub fn reload(&mut self, extra_dirs: &[PathBuf]) -> String {
         plugin::ensure_plugin_dirs(&self.config);
-        let mut previous: HashMap<String, PluginState> = HashMap::new();
+        let mut previous: HashMap<crate::plugin::PluginId, PluginState> = HashMap::new();
         for mut state in std::mem::take(&mut self.states) {
             state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
@@ -506,6 +556,41 @@ mod tests {
         assert!(
             host.plugins()[0].output.is_some(),
             "the surviving plugin keeps the output it had"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rename is a new plugin: the id, the vars file and the environment key
+    /// all follow the path, so nothing keeps pointing at the file that is gone.
+    #[test]
+    fn a_rename_moves_the_id_the_vars_file_and_the_environment_key() {
+        let dir = temp_dir("rename");
+        let first = dir.join("a.1m.sh");
+        write_plugin(&first);
+        let config = config(&dir);
+        let (mut host, _events) = host(&config);
+        assert_eq!(host.plugins().len(), 1);
+        assert_eq!(
+            host.plugins()[0].plugin.paths.name_part,
+            "a",
+            "the mapping key follows the name"
+        );
+        assert_eq!(
+            host.plugins()[0].plugin.paths.vars.file_name().unwrap(),
+            "a.1m.sh.vars.json"
+        );
+
+        let second = dir.join("b.1m.sh");
+        std::fs::rename(&first, &second).unwrap();
+        host.reload(&[]);
+        assert_eq!(host.plugins().len(), 1);
+        let plugin = &host.plugins()[0].plugin;
+        assert_eq!(plugin.id.as_str(), second.to_string_lossy());
+        assert_eq!(plugin.paths.name_part, "b");
+        assert_eq!(
+            plugin.paths.vars,
+            second.with_file_name("b.1m.sh.vars.json"),
+            "the vars file is the one beside the script that exists"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

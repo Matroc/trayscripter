@@ -28,23 +28,23 @@ fn discovers_files_bundles_and_ignores_directories() {
     common::write(&root.join(".hidden.sh"), "#!/bin/sh\necho H\n");
 
     let plugins = discover(&root);
-    let names: Vec<_> = plugins.iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = plugins.iter().map(|p| p.name().to_string()).collect();
     assert_eq!(names, ["a", "b", "c"]);
     assert!(plugins.iter().all(|p| !p.id.ends_with(".off")));
     assert_eq!(
-        plugins[0].interval,
+        plugins[0].interval(),
         Some(std::time::Duration::from_secs(60))
     );
     assert_eq!(
-        plugins[1].interval,
+        plugins[1].interval(),
         Some(std::time::Duration::from_secs(10))
     );
     assert_eq!(
-        plugins[2].interval,
+        plugins[2].interval(),
         Some(std::time::Duration::from_secs(7200))
     );
     assert!(plugins[2].bundle.is_some());
-    assert!(plugins[2].entry.ends_with("plugin.sh"));
+    assert!(plugins[2].entry().ends_with("plugin.sh"));
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn no_interval_means_no_scheduled_run() {
     common::write(&root.join("plain.sh"), "#!/bin/sh\necho P\n");
     let plugins = discover(&root);
     assert_eq!(plugins.len(), 1);
-    assert_eq!(plugins[0].interval, None);
+    assert_eq!(plugins[0].interval(), None);
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn swiftbarignore_skips_root_entries() {
     common::write(&root.join(".swiftbarignore"), "skip.1m.sh\n");
     let plugins = discover(&root);
     assert_eq!(plugins.len(), 1);
-    assert_eq!(plugins[0].name, "keep");
+    assert_eq!(plugins[0].name(), "keep");
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn symlink_cycles_are_broken_and_targets_deduplicated() {
     symlink(root.join("a.1m.sh"), root.join("alias.1m.sh")).unwrap();
     let plugins = discover(&root);
     assert_eq!(plugins.len(), 1);
-    assert_eq!(plugins[0].name, "a");
+    assert_eq!(plugins[0].name(), "a");
 }
 
 /// Regression for N1/F01: one-shot loads must not chmod a symlink target.
@@ -102,7 +102,7 @@ fn symlinked_plugin_does_not_chmod_its_target() {
     let plugins = discover(&root);
     assert_eq!(plugins.len(), 1);
     let loaded = plugin::load_one(&root.join("p.1m.sh"), &Config::default()).unwrap();
-    assert_eq!(loaded.name, "p");
+    assert_eq!(loaded.name(), "p");
     let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
@@ -140,7 +140,10 @@ fn name_is_first_dot_component_and_order_is_case_insensitive() {
     let root = common::temp_dir("discovery-order");
     common::write(&root.join("Zed.1m.sh"), "#!/bin/sh\necho Z\n");
     common::write(&root.join("alpha.1m.sh"), "#!/bin/sh\necho A\n");
-    let names: Vec<_> = discover(&root).into_iter().map(|p| p.name).collect();
+    let names: Vec<_> = discover(&root)
+        .into_iter()
+        .map(|p| p.name().to_string())
+        .collect();
     assert_eq!(names, ["alpha", "Zed"]);
 }
 
@@ -186,7 +189,7 @@ fn a_fifo_in_a_plugin_directory_is_skipped() {
     let config = common::config_for(&dir);
     let plugins = trayscripter::plugin::discover(&config);
     assert_eq!(plugins.len(), 1, "the FIFO must not become a plugin");
-    assert!(plugins[0].entry.ends_with("real.1m.sh"));
+    assert!(plugins[0].entry().ends_with("real.1m.sh"));
     let _ = std::fs::remove_file(&fifo);
 }
 
@@ -210,8 +213,8 @@ fn a_plain_directory_with_a_plugin_entry_is_one_package() {
         .iter()
         .map(|plugin| {
             (
-                plugin.name.clone(),
-                plugin.interval.map(|interval| interval.as_secs()),
+                plugin.name().to_string(),
+                plugin.interval().map(|interval| interval.as_secs()),
             )
         })
         .collect();
@@ -230,7 +233,7 @@ fn a_plain_directory_with_a_plugin_entry_is_one_package() {
     assert!(
         plugins
             .iter()
-            .all(|plugin| plugin.entry.file_name().unwrap() == "plugin.sh"),
+            .all(|plugin| plugin.entry().file_name().unwrap() == "plugin.sh"),
         "the entry is the package's own script"
     );
 }
@@ -302,7 +305,10 @@ fn assets_in_the_plugin_directory_are_not_plugins() {
 
     let plugins = discover(&root);
     assert_eq!(
-        plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        plugins
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect::<Vec<_>>(),
         ["chart"],
         "only the declared plugin is a plugin"
     );
@@ -341,7 +347,7 @@ fn a_shebang_makes_a_file_a_plugin_whatever_its_extension() {
 
     let names: Vec<_> = discover(&root)
         .into_iter()
-        .map(|plugin| plugin.name)
+        .map(|plugin| plugin.name().to_string())
         .collect();
     assert_eq!(names, ["error", "no-extension", "status", "talk"]);
 }
@@ -363,7 +369,7 @@ fn an_executable_file_without_an_extension_is_a_plugin() {
 
     let names: Vec<_> = discover(&root)
         .into_iter()
-        .map(|plugin| plugin.name)
+        .map(|plugin| plugin.name().to_string())
         .collect();
     assert_eq!(names, ["compiled"]);
 }
@@ -378,7 +384,7 @@ fn a_shell_script_without_the_executable_bit_still_loads() {
     common::write_raw(&root.join("dropped.5m.sh"), "#!/bin/sh\necho dropped\n");
     let plugins = discover(&root);
     assert_eq!(plugins.len(), 1);
-    let mode = std::fs::metadata(&plugins[0].entry)
+    let mode = std::fs::metadata(plugins[0].entry())
         .unwrap()
         .permissions()
         .mode();
@@ -434,7 +440,7 @@ fn a_copied_demo_tree_shows_only_its_plugins() {
 
     let names: Vec<String> = discover(&root)
         .into_iter()
-        .map(|plugin| plugin.name)
+        .map(|plugin| plugin.name().to_string())
         .collect();
     assert_eq!(
         names,

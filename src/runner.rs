@@ -178,7 +178,7 @@ pub(crate) fn prepared_command(
     // the refresh URL passed and what the plugin declared.
     let spec = req.cfg.environment(
         req.cfg
-            .plugin_environment(&crate::plugin::environment_key(&req.plugin.display_path)),
+            .plugin_environment(&crate::plugin::environment_key(req.plugin.display_path())),
     );
     for var in spec.vars {
         let name = var.name.trim();
@@ -256,7 +256,7 @@ fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-data")
-        .join(plugin.fnv8())
+        .join(plugin.id.fnv8())
 }
 
 fn cache_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
@@ -265,7 +265,7 @@ fn cache_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-cache")
-        .join(plugin.fnv8())
+        .join(plugin.id.fnv8())
 }
 
 pub fn build_env(plugin: &Plugin, reason: RefreshReason, theme: Theme) -> BTreeMap<String, String> {
@@ -284,11 +284,11 @@ fn build_env_with_paths(
     env.insert("SWIFTBAR".into(), "1".into());
     env.insert(
         "SWIFTBAR_PLUGINS_PATH".into(),
-        plugin.root.to_string_lossy().into_owned(),
+        plugin.root().to_string_lossy().into_owned(),
     );
     env.insert(
         "SWIFTBAR_PLUGIN_PATH".into(),
-        plugin.entry.to_string_lossy().into_owned(),
+        plugin.entry().to_string_lossy().into_owned(),
     );
     env.insert(
         "SWIFTBAR_PLUGIN_CACHE_PATH".into(),
@@ -328,7 +328,7 @@ fn build_env_with_paths(
     env.insert("XBAR".into(), "1".into());
     env.insert(
         "XBAR_PLUGINS_DIR".into(),
-        plugin.root.to_string_lossy().into_owned(),
+        plugin.root().to_string_lossy().into_owned(),
     );
     env.insert("TRAYSCRIPTER".into(), "1".into());
     env.insert(
@@ -358,13 +358,13 @@ pub fn build_variables(plugin: &Plugin) -> BTreeMap<String, String> {
 }
 
 fn build_command(req: &RunRequest) -> Result<crate::exec::Prepared, String> {
-    let key = crate::plugin::environment_key(&req.plugin.display_path);
+    let key = crate::plugin::environment_key(req.plugin.display_path());
     let launch = req.cfg.environment(req.cfg.plugin_environment(&key)).script;
     let dirs = launch.dirs();
     crate::exec::Environment {
         template: launch.body,
         command: launch.command,
-        script: &req.plugin.entry,
+        script: req.plugin.entry(),
         cwd: req.plugin.working_dir(),
         args: &req.item_args,
         dirs: &dirs,

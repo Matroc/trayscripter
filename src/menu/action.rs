@@ -326,7 +326,7 @@ fn run_bash_in(
     context: &ActionContext,
 ) {
     let environment = action_environment(context);
-    let key = crate::plugin::environment_key(&context.plugin.display_path);
+    let key = context.plugin.paths.name_part.clone();
     let launch = context
         .config
         .environment(context.config.plugin_environment(&key))

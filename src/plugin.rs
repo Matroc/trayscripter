@@ -10,32 +10,48 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::metadata::{self, Metadata};
 
+pub mod id;
+pub mod paths;
+
+pub use id::PluginId;
+pub use paths::PluginPaths;
+
 #[derive(Debug, Clone)]
 pub struct Plugin {
-    pub id: String,
-    pub name: String,
-    pub entry: PathBuf,
-    /// The path discovery traversed: what the user sees in the UI.
-    pub display_path: PathBuf,
+    pub id: PluginId,
+    /// Every path and name part this plugin has, derived once at discovery.
+    pub paths: PluginPaths,
     pub bundle: Option<PathBuf>,
-    pub root: PathBuf,
-    pub interval: Option<Duration>,
     pub metadata: Metadata,
 }
 
 impl Plugin {
-    pub fn vars_path(&self) -> PathBuf {
-        metadata::variables_path(&self.entry, self.bundle.as_deref())
+    /// The name a user knows the plugin by. A read view of [`PluginPaths`], so
+    /// a caller cannot hold a second copy that drifts.
+    pub fn name(&self) -> &str {
+        &self.paths.name
+    }
+
+    pub fn entry(&self) -> &Path {
+        &self.paths.entry
+    }
+
+    pub fn display_path(&self) -> &Path {
+        &self.paths.display
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.paths.root
+    }
+
+    pub fn interval(&self) -> Option<Duration> {
+        self.paths.interval
     }
 
     pub fn working_dir(&self) -> &Path {
         self.bundle
             .as_deref()
-            .unwrap_or_else(|| self.entry.parent().unwrap_or_else(|| Path::new(".")))
-    }
-
-    pub fn fnv8(&self) -> String {
-        format!("{:08x}", fnv1a64(self.id.as_bytes()) as u32)
+            .unwrap_or_else(|| self.paths.entry.parent().unwrap_or_else(|| Path::new(".")))
     }
 }
 
@@ -197,9 +213,9 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
         scan_root(&discovery, &root, &mut seen, &mut plugins);
     }
     plugins.sort_by(|a, b| {
-        a.name
+        a.name()
             .to_lowercase()
-            .cmp(&b.name.to_lowercase())
+            .cmp(&b.name().to_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
     plugins
@@ -292,7 +308,7 @@ fn scan_root(
         if path.is_dir() {
             if name_str.ends_with(".swiftbar") || is_bundle_dir(&path) {
                 if let Some(plugin) = load_bundle(&path, discovery) {
-                    if seen.insert(PathBuf::from(&plugin.id)) {
+                    if seen.insert(PathBuf::from(plugin.id.as_str())) {
                         plugins.push(plugin);
                     }
                 }
@@ -322,7 +338,7 @@ fn scan_root(
             continue;
         }
         if let Some(plugin) = load_file(&path, discovery) {
-            if seen.insert(PathBuf::from(&plugin.id)) {
+            if seen.insert(PathBuf::from(plugin.id.as_str())) {
                 plugins.push(plugin);
             }
         }
@@ -420,23 +436,19 @@ fn build_plugin(
         None => String::new(),
     };
     let metadata = metadata::parse(&script);
-    let name = display_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let interval = interval_from_name(&display_path.file_name()?.to_string_lossy());
-    Some(Plugin {
-        id: id_path.to_string_lossy().to_string(),
-        name,
+    let id = PluginId::from_path(&id_path);
+    let paths = PluginPaths::new(
+        &id,
         entry,
-        display_path: display_path.to_path_buf(),
-        bundle,
+        display_path.to_path_buf(),
         root,
-        interval,
+        bundle.as_deref(),
+        &metadata,
+    );
+    Some(Plugin {
+        id,
+        paths,
+        bundle,
         metadata,
     })
 }
@@ -474,23 +486,27 @@ pub(crate) fn prepare_executable(path: &Path, auto_chmod: bool) {
 #[cfg(test)]
 pub(crate) fn fixture_plugin(id: &str, root: &Path, interval: Option<Duration>) -> Plugin {
     let entry = PathBuf::from(id);
+    let id = PluginId::from_path(&entry);
+    let metadata = crate::metadata::Metadata::default();
+    let mut paths = PluginPaths::new(
+        &id,
+        entry.clone(),
+        entry,
+        root.to_path_buf(),
+        None,
+        &metadata,
+    );
+    paths.interval = interval;
     Plugin {
-        id: id.to_string(),
-        name: entry
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| id.to_string()),
-        entry: entry.clone(),
-        display_path: entry,
+        id,
+        paths,
         bundle: None,
-        root: root.to_path_buf(),
-        interval,
-        metadata: crate::metadata::Metadata::default(),
+        metadata,
     }
 }
 
 /// Parse the minimum interval from the dot-separated components after the first.
-fn interval_from_name(name: &str) -> Option<Duration> {
+pub(crate) fn interval_from_name(name: &str) -> Option<Duration> {
     let mut minimum: Option<Duration> = None;
     for component in name.split('.').skip(1) {
         let Some(duration) = parse_interval_component(component) else {
@@ -993,7 +1009,7 @@ pub fn migrate_legacy_disabled_at(config: &Config, path: &Path) {
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
         hash ^= *byte as u64;
@@ -1029,7 +1045,7 @@ pub fn effective_variables(plugin: &Plugin) -> BTreeMap<String, String> {
             .entry(variable.name.clone())
             .or_insert_with(|| variable.default.clone());
     }
-    match metadata::read_vars(&plugin.vars_path()) {
+    match metadata::read_vars(&plugin.paths.vars) {
         Ok(map) => values.extend(metadata::vars_as_strings(&map)),
         Err(e) => warn_vars_error_once(plugin, &e),
     }

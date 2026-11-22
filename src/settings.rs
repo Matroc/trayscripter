@@ -627,7 +627,7 @@ function matches(filter, line) {
 }
 
 function metadataTitle(plugin) {
-  return plugin.metadata.title || plugin.name;
+  return plugin.metadata.title || plugin.name();
 }
 
 function formatParam(value) {
@@ -1456,7 +1456,7 @@ function pluginRows() {
     row.setAttribute("aria-selected", String(Boolean(state.selection
       && state.selection.kind === "enabled" && state.selection.id === plugin.id)));
     row.append(el("span", status.className, status.glyph));
-    row.append(el("span", null, plugin.name));
+    row.append(el("span", null, plugin.name()));
     if (plugin.interval_secs) row.append(el("span", "interval", " (" + formatInterval(plugin.interval_secs) + ")"));
     row.onclick = () => {
       state.selection = { kind: "enabled", id: plugin.id };
@@ -1473,7 +1473,7 @@ function pluginRows() {
   if (disabled.length) {
     box.append(el("div", "group", "Disabled"));
     for (const plugin of disabled) {
-      const row = el("button", "item", plugin.name);
+      const row = el("button", "item", plugin.name());
       row.type = "button";
       row.id = "disabled-row-" + plugin.path;
       row.setAttribute("aria-selected", String(Boolean(state.selection
@@ -1513,8 +1513,8 @@ function detailView() {
 
   const section = el("section", "detail");
   const head = el("div", "detail-head");
-  head.append(el("h2", null, selection.kind === "disabled" ? plugin.name : metadataTitle(plugin)));
-  head.append(el("div", "path", selection.kind === "disabled" ? selection.path : plugin.display_path));
+  head.append(el("h2", null, selection.kind === "disabled" ? plugin.name() : metadataTitle(plugin)));
+  head.append(el("div", "path", selection.kind === "disabled" ? selection.path : plugin.display_path()));
   section.append(head);
 
   if (selection.kind === "disabled") {
@@ -1540,7 +1540,7 @@ function detailView() {
     await poll();
   }));
   actions.append(button("Remove", () => {
-    state.confirmRemove = { path: plugin.display_path, key: plugin.name_part };
+    state.confirmRemove = { path: plugin.display_path(), key: plugin.name_part };
     render(true);
   }));
   actions.append(button("Preview tray", async () => {
@@ -1628,9 +1628,9 @@ function statusView(plugin) {
     ["title", metadataTitle(plugin)],
     ["version", plugin.metadata.version],
     ["author", plugin.metadata.author],
-    ["entry", plugin.entry],
-    ["display path", plugin.display_path],
-    ["root", plugin.root],
+    ["entry", plugin.entry()],
+    ["display path", plugin.display_path()],
+    ["root", plugin.root()],
     ["running", plugin.running ? "yes" : "no"],
     ["next due", formatUntil(plugin.next_due_ms)],
     ["last updated", formatAge(plugin.last_updated_ms)],
@@ -1744,7 +1744,7 @@ function editForm(plugin) {
     try {
       const body = await send({
         type: "edit_plugin",
-        path: plugin.display_path,
+        path: plugin.display_path(),
         name: draft.name,
         interval: draft.interval,
         enabled: draft.enabled
@@ -1855,18 +1855,18 @@ function sourceView(plugin) {
       state.sources[plugin.id] = { state: "error", error: error.message };
       render(true);
     });
-    box.append(el("div", "hint", "Loading " + plugin.entry + "…"));
+    box.append(el("div", "hint", "Loading " + plugin.entry() + "…"));
     return box;
   }
   if (cached.state === "loading") {
-    box.append(el("div", "hint", "Loading " + plugin.entry + "…"));
+    box.append(el("div", "hint", "Loading " + plugin.entry() + "…"));
     return box;
   }
   if (cached.state === "error") {
     box.append(el("div", "err", cached.error));
     return box;
   }
-  box.append(el("div", "hint", plugin.entry + (cached.truncated ? " (first 256 KiB)" : "")));
+  box.append(el("div", "hint", plugin.entry() + (cached.truncated ? " (first 256 KiB)" : "")));
   box.append(el("pre", "tall", cached.text));
   box.append(button("Reload", () => {
     delete state.sources[plugin.id];
@@ -1879,7 +1879,7 @@ function infoView(plugin) {
   const box = el("div");
   box.append(grid([
     ["id", plugin.id],
-    ["name", plugin.name],
+    ["name", plugin.name()],
     ["description", plugin.metadata.description],
     ["about url", plugin.metadata.about_url],
     ["dependencies", plugin.metadata.dependencies],
@@ -2028,9 +2028,9 @@ function envNameOf(value) {
    disabled. */
 function pluginKeys() {
   return (state.snapshot.plugins || []).map((plugin) => ({
-    name: plugin.name, key: plugin.name_part, disabled: false
+    name: plugin.name(), key: plugin.name_part, disabled: false
   })).concat((state.snapshot.disabled_plugins || []).map((plugin) => ({
-    name: plugin.name, key: plugin.name_part, disabled: true
+    name: plugin.name(), key: plugin.name_part, disabled: true
   })));
 }
 

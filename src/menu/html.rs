@@ -119,7 +119,7 @@ pub fn document(
          <div class=\"surface\"></div></div>\
          <div class=\"panel root\" id=\"menu\"{}>{}</div>\
          <script>{}</script></body></html>",
-        escape(&plugin.name),
+        escape(plugin.name()),
         if opaque {
             css(font_px, shadow).replace(
                 "html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;",
@@ -1087,7 +1087,7 @@ mod tests {
             "{transparent_page}"
         );
         assert!(
-            transparent_page.contains(&format!("<title>{}</title>", plugin.name)),
+            transparent_page.contains(&format!("<title>{}</title>", plugin.name())),
             "{transparent_page}"
         );
     }

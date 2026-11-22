@@ -253,17 +253,17 @@ fn an_installed_package_is_discovered() {
     };
     let found = trayscripter::plugin::discover(&config);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].name, "fx");
+    assert_eq!(found[0].name(), "fx");
     assert_eq!(
-        found[0].entry,
+        found[0].entry(),
         target.canonicalize().unwrap().join("plugin.sh")
     );
     assert_eq!(
-        std::fs::read_to_string(&found[0].entry).unwrap(),
+        std::fs::read_to_string(found[0].entry()).unwrap(),
         "#!/bin/sh\necho packaged\n"
     );
     // The working directory is the package itself, which is where a relative
     // `image=` resolves.
     assert_eq!(found[0].working_dir(), target.canonicalize().unwrap());
-    assert!(Path::new(&found[0].id).is_dir());
+    assert!(Path::new(found[0].id.as_str()).is_dir());
 }

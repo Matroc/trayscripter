@@ -63,7 +63,7 @@ pub struct UiEndpoint {
 pub enum ControlRequest {
     Snapshot,
     Restart {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     RefreshAll,
     ReloadPlugins,
@@ -79,7 +79,7 @@ pub enum ControlRequest {
     },
     /// Which environment a plugin runs in; `None` restores the default.
     SetPluginEnvironment {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         environment: Option<String>,
     },
     SaveConfig {
@@ -88,20 +88,20 @@ pub enum ControlRequest {
         config: Box<Config>,
     },
     SaveVariables {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         values: BTreeMap<String, String>,
     },
     Preview {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// Open the rich menu popup for a plugin, for inspection.
     PopupMenu {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// The menu document for a plugin, for the menu process to load. `opaque`
     /// says whether the surface can show the desktop behind the page.
     MenuDocument {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         opaque: bool,
         /// Whether this surface lays the page out in device pixels (an X11
         /// screen that is 1:1 with the monitor) instead of logical ones.
@@ -115,7 +115,7 @@ pub enum ControlRequest {
     /// The menu's rows and theme, for the menu process to apply while it is
     /// open.
     MenuRows {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// The screen behind a monitor, for a menu that was asked to paint it.
     ///
@@ -127,7 +127,7 @@ pub enum ControlRequest {
     },
     /// A message from the menu page: an activation or a dismissal.
     MenuEvent {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         message: String,
     },
     /// Open the configuration window, or raise it when it is already open.
@@ -169,7 +169,7 @@ pub enum ControlRequest {
     },
     /// The plugin's own source text, for the Source tab.
     PluginSource {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// Run a menu action by name, the way a key binding in a compositor does:
     /// either an action id, or `<plugin>:<row title>`.
@@ -339,7 +339,7 @@ pub struct Snapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginSnapshot {
-    pub id: String,
+    pub id: crate::plugin::PluginId,
     pub name: String,
     pub entry: PathBuf,
     pub display_path: PathBuf,
@@ -1470,7 +1470,7 @@ pub fn launch_settings_window() -> Result<bool, String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuWindowSpec {
     pub endpoint: UiEndpoint,
-    pub plugin: String,
+    pub plugin: crate::plugin::PluginId,
     /// `auto`, `layer-shell`, `fullscreen` or `x11`.
     pub surface: String,
     /// The monitor the menu belongs to, in physical pixels.
@@ -1557,7 +1557,7 @@ impl MenuProcess {
         spec: &std::path::Path,
         x11_only: bool,
         proxy: tao::event_loop::EventLoopProxy<crate::app::UserEvent>,
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     ) -> Result<Self, String> {
         let child = spawn_menu_process(spec, x11_only, false)?;
         // A retry must keep the surface the caller asked for; only the renderer

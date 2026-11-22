@@ -122,7 +122,7 @@ fn discover_disabled_reads_the_plugin_directory_only() {
     let config = config(&[&managed]);
     let disabled = plugin::discover_disabled(&config);
     assert_eq!(names(&disabled), ["bundle", "top"]);
-    assert!(plugin::discover(&config).iter().all(|p| p.name == "live"));
+    assert!(plugin::discover(&config).iter().all(|p| p.name() == "live"));
 }
 
 #[test]

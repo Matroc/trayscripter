@@ -6,7 +6,10 @@
 //! now ask [`resolve::row`] instead, so a renderer draws what it is given and
 //! the precedence lives in one place.
 
+pub mod presentation;
 pub mod resolve;
+
+pub use presentation::Presentation;
 
 use std::path::Path;
 

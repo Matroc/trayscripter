@@ -242,7 +242,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
         let output = output.ok_or_else(|| {
             anyhow::anyhow!(
                 "{}: no output to render ({})",
-                plugin.name,
+                plugin.name(),
                 if result.timed_out {
                     "timed out".to_string()
                 } else {
@@ -264,7 +264,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             // a compact item's menu starts with the line it stands for.
             crate::tray::compact_items(config),
         )
-        .map_err(|e| anyhow::anyhow!("{}: {e}", plugin.name))?;
+        .map_err(|e| anyhow::anyhow!("{}: {e}", plugin.name()))?;
         let html = crate::menu::html::document(
             &plugin,
             &model.nodes,
@@ -304,7 +304,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
         let output = output.ok_or_else(|| {
             anyhow::anyhow!(
                 "{}: no output to render ({})",
-                plugin.name,
+                plugin.name(),
                 if result.timed_out {
                     "timed out".to_string()
                 } else {
@@ -315,7 +315,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
         let line = output
             .header
             .first()
-            .ok_or_else(|| anyhow::anyhow!("{}: no header line", plugin.name))?;
+            .ok_or_else(|| anyhow::anyhow!("{}: no header line", plugin.name()))?;
         let scale = crate::tray::render::scale_for(None, config.tray_scale);
         let theme = theme::current();
         let view = crate::present::row(
@@ -329,7 +329,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             ),
         );
         let rendered = crate::tray::render::render_line(&view, theme, scale)
-            .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name))?;
+            .ok_or_else(|| anyhow::anyhow!("{}: empty tray line", plugin.name()))?;
         rendered.image.save(out)?;
         return Ok(());
     }
@@ -523,9 +523,9 @@ fn dump_json(
     json!({
         "plugin": {
             "id": plugin.id,
-            "name": plugin.name,
-            "entry": plugin.entry,
-            "interval_secs": plugin.interval.map(|d| {
+            "name": plugin.name(),
+            "entry": plugin.entry(),
+            "interval_secs": plugin.interval().map(|d| {
                 if d.subsec_nanos() == 0 {
                     serde_json::json!(d.as_secs())
                 } else {

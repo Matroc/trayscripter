@@ -36,6 +36,48 @@ noted; the entry waits for the second acknowledgement.
 
 ## P2
 
+### A session bus without a portal stalled every process start by ~25 s
+
+- Symptom: on the GitHub ubuntu runner, `tests/cli.rs` took 240 s and
+  `tests/dump.rs` 600 s while every test passed; on a desktop whose session bus
+  runs but whose XDG portal cannot be started, the tray's first paint and every
+  menu process paid the same delay.
+- Mechanism: `theme::current()` called `dark_light::detect()`, which opens a
+  blocking D-Bus session connection and asks
+  `org.freedesktop.portal.Settings`. With no portal installed the bus tries to
+  activate the service and answers only when its own activation timeout (~25 s)
+  expires. The error is then mapped to the light theme, so the *result* was
+  right and nothing looked broken — only slow, once per process.
+- Fix: the ask is single-flight and bounded. The first caller waits 250 ms and
+  then uses the light theme; the detector's late answer is stored and adopted by
+  the next poll, which already rebuilds on a theme change; later calls never
+  wait, so a repaint loop cannot block on the bus.
+- Regression: `src/theme.rs` tests — a silent desktop (bounded wait, then
+  immediate answers), a late answer replacing the guess, a prompt answer used at
+  once.
+- Status: fixed.
+
+### An environment that never names the launcher still needed a writable cache directory
+
+- Symptom: `nix build .#default` on macOS failed in `host::tests` with
+  `status: None`; the same happens for a user whose cache directory is
+  unwritable and whose environment command runs the script itself.
+- Mechanism: `Environment::prepare` wrote the launcher unconditionally and then
+  looked the program up by path. In the build sandbox `HOME` is
+  `/homeless-shelter`, so `dirs::cache_dir()` is `None`, `launcher_dir` fell back
+  to the relative `./trayscripter/run` under a read-only directory, the write
+  failed, and a command like `{script}` — which needs no launcher at all —
+  could not be prepared.
+- Fix: the body is rendered without writing; the launcher is written only when a
+  token names it (`{launcher}`, `{launcher_posix}`, `{launcher_dir}`,
+  `{launcher_name}`) or when the command is empty (the body is the program), and
+  before the program lookup, which finds the launcher by its path.
+  `presentation()` still writes both launchers.
+- Regression:
+  `tests/exec.rs::an_environment_that_does_not_name_the_launcher_needs_no_directory`.
+- Status: fixed.
+
+
 ### The base row was not hidden for an `alternate` row
 
 - Symptom: holding Option showed the alternate row on top of the base row
@@ -703,6 +745,19 @@ noted; the entry waits for the second acknowledgement.
 - Status: fixed.
 
 ## P4
+
+### A runner test raced its own fixture
+
+- Symptom: `tests/runner.rs::a_descendant_that_keeps_writing_does_not_hold_the_run`
+  failed on the runner with a leading `.` in the output, and passed locally.
+- Mechanism: the fixture started a descendant that writes a dot every 100 ms
+  *before* printing the plugin's own line, and both share one pipe, so the order
+  was never guaranteed; a loaded machine let the descendant win.
+- Fix: the plugin prints its line first and then starts the descendant; the
+  ordering is then the shell's, not the scheduler's. Five consecutive local runs
+  pass.
+- Status: fixed.
+
 
 ### Plugins could only ever run on this machine
 

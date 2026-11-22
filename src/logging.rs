@@ -338,7 +338,8 @@ pub fn recent(limit: usize) -> Vec<LogEntry> {
 }
 
 /// Newest first, only entries logged on behalf of `plugin_id`.
-pub fn plugin_recent(plugin_id: &str, limit: usize) -> Vec<LogEntry> {
+pub fn plugin_recent(plugin_id: impl AsRef<str>, limit: usize) -> Vec<LogEntry> {
+    let plugin_id = plugin_id.as_ref();
     let Ok(logs) = LOGS.lock() else {
         return Vec::new();
     };
@@ -364,7 +365,8 @@ fn plugin_recent_from(logs: &VecDeque<LogEntry>, plugin_id: &str, limit: usize) 
 
 /// Log a message scoped to one plugin. The `log` facade stays the entry point;
 /// the `plugin:<id>` target marks the record for per-plugin filtering.
-pub fn plugin_log(plugin_id: &str, level: log::Level, message: std::fmt::Arguments<'_>) {
+pub fn plugin_log(plugin_id: impl AsRef<str>, level: log::Level, message: std::fmt::Arguments<'_>) {
+    let plugin_id = plugin_id.as_ref();
     let target = format!("plugin:{plugin_id}");
     log::log!(target: &target, level, "{message}");
 }

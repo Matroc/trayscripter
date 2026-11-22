@@ -21,8 +21,8 @@ fn run(plugin: &Plugin, cfg: &Config, reason: RefreshReason) -> runner::RunResul
         item_args: Vec::new(),
         seq: 0,
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        data_root: Some(plugin.root.join(".test-data")),
-        cache_root: Some(plugin.root.join(".test-cache")),
+        data_root: Some(plugin.root().join(".test-data")),
+        cache_root: Some(plugin.root().join(".test-cache")),
         url_env: std::collections::BTreeMap::new(),
     };
     runner::run(&request, &Arc::new(Mutex::new(None)))

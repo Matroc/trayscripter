@@ -1,5 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -17,8 +16,8 @@ use crate::model::has_action;
 use crate::plugin;
 use crate::runner;
 use crate::scheduler::{self, PluginState, RefreshReason};
-use crate::theme::{self, Theme};
-use crate::tray::{self, Tray};
+use crate::theme;
+use crate::tray;
 
 pub enum UserEvent {
     /// An activated menu entry, by action id.
@@ -32,13 +31,13 @@ pub enum UserEvent {
     RunDone {
         /// Plugin id: a `reload_plugins` between spawn and completion can
         /// change every index in `states`.
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         result: runner::RunResult,
         reason: RefreshReason,
         seq: u64,
     },
     StreamFrame {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         seq: u64,
         frame: String,
         truncated: bool,
@@ -46,40 +45,40 @@ pub enum UserEvent {
         reason: RefreshReason,
     },
     StreamEnded {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         seq: u64,
         status: Option<i32>,
         stderr: String,
         cancelled: bool,
     },
     Refresh {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         reason: RefreshReason,
     },
     Tick,
     /// `webview=true` asked for an embedded document window.
     OpenWebView {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         request: crate::webview::DocumentRequest,
     },
     /// A menu process died without showing its menu, after its own retry.
     MenuProcessFailed {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// A menu process ended on its own: the page closed itself (a row, Escape)
     /// or the compositor destroyed its window. Either way the menu is gone and
     /// the next click must be able to open a new one.
     MenuProcessEnded {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     /// A message from an open menu's page.
     WebviewIpc {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
         message: String,
     },
     /// A document page finished loading; its `zoom` script is applied then.
     WebviewZoom {
-        plugin: String,
+        plugin: crate::plugin::PluginId,
     },
     Control {
         request: ControlRequest,
@@ -218,130 +217,18 @@ enum Ready {
     },
 }
 
-/// Where a plugin's rich menu is drawn.
-///
-/// A native Wayland session cannot place our windows, and a WebKitGTK view in
-/// the tray's process has taken the whole application down there, so the menu
-/// runs in its own process: it owns the surface, the tray owns the content and
-/// the actions.
-enum RichMenu {
-    Here(Box<crate::webview::MenuPopup>),
-    /// A menu process, ended to close the menu.
-    #[cfg(all(feature = "webview", target_os = "linux"))]
-    Process(control::MenuProcess),
-}
-
-impl RichMenu {
-    fn window_id(&self) -> Option<tao::window::WindowId> {
-        match self {
-            Self::Here(popup) => Some(popup.window.id()),
-            #[cfg(all(feature = "webview", target_os = "linux"))]
-            Self::Process(_) => None,
-        }
-    }
-
-    fn is_visible(&mut self) -> bool {
-        match self {
-            Self::Here(popup) => popup.is_visible(),
-            #[cfg(all(feature = "webview", target_os = "linux"))]
-            Self::Process(process) => process.is_running(),
-        }
-    }
-
-    /// Whether the same menu can present itself again after closing. A tao
-    /// popup is reused; a menu process is gone once it is ended.
-    fn reusable(&self) -> bool {
-        match self {
-            Self::Here(_) => true,
-            #[cfg(all(feature = "webview", target_os = "linux"))]
-            Self::Process(_) => false,
-        }
-    }
-
-    fn hide(&mut self) {
-        match self {
-            Self::Here(popup) => popup.hide(),
-            #[cfg(all(feature = "webview", target_os = "linux"))]
-            Self::Process(process) => process.kill(),
-        }
-    }
-
-    fn focus(&self) {
-        match self {
-            Self::Here(popup) => popup.window.set_focus(),
-            #[cfg(all(feature = "webview", target_os = "linux"))]
-            Self::Process(_) => {}
-        }
-    }
-}
-
 struct App {
     store: crate::store::ConfigStore,
     installer: crate::install::Installer,
     plugin_dir_override: Vec<PathBuf>,
     host: crate::host::PluginHost,
-    trays: Vec<Option<Tray>>,
-    /// Rendered content hash per plugin, so an unchanged menu is not replaced.
-    menu_signatures: Vec<u64>,
-    /// What drew each plugin's menu last, for the page to explain.
-    renderings: Vec<Option<control::Rendering>>,
-    /// Content a plugin menu waits to show, with the signature it was built
-    /// from; installed when the menu is about to be presented.
-    pending_menus: Vec<Option<(u64, menu::MenuModel)>>,
-    /// Same for the app tray menu.
-    pending_app_menu: Option<u64>,
-    app_tray: Option<Tray>,
-    actions: HashMap<String, ClickAction>,
+    /// Every surface the user sees: trays, menus, windows, shortcuts.
+    presentation: crate::present::Presentation,
     control: Option<ControlServer>,
     proxy: EventLoopProxy<UserEvent>,
-    /// Sinks the tray icons report through.
-    tray_events: tray::Sink,
-    activate: tray::Activate,
-    theme: Theme,
     last_cycle: Instant,
     last_theme_poll: Instant,
     action_registry: Arc<menu::action::ActionRegistry>,
-    /// Platform shortcut registrations; `None` when the platform cannot
-    /// provide them.
-    hotkeys: Option<crate::hotkey::Registry>,
-    /// `shortcut=` values per plugin menu, as built.
-    shortcuts: Vec<std::collections::BTreeMap<String, crate::hotkey::Shortcut>>,
-    /// Plugins whose menu open started a `refreshOnOpen` run; that run's
-    /// completion presents the menu.
-    /// Plugins whose menu opens when the run in flight ends, with the click it
-    /// belongs to (`None` when the host anchors the menu itself).
-    pending_menu_open: std::collections::HashMap<usize, Option<crate::webview::Anchor>>,
-    app_menu_key: Option<u64>,
-    scale: f32,
-    monitor_scale: f64,
-    /// Open `webview=true` documents, keyed by plugin id.
-    documents: HashMap<String, crate::webview::Document>,
-    /// The configuration window, when it is open.
-    settings_window: Option<crate::webview::SettingsWindow>,
-    /// Open rich-menu popups, keyed by plugin index.
-    menu_popups: HashMap<usize, RichMenu>,
-    /// The page anchor each menu process was started with, so the document and
-    /// its row updates place the panels where the tray icon is.
-    menu_anchors: HashMap<usize, crate::menu::html::MenuAnchor>,
-    /// The monitor factor the open menus were anchored with.
-    monitor_factor: f64,
-    /// The spec file each menu process was started from.
-    menu_specs: HashMap<usize, PathBuf>,
-    /// Plugins whose popup could not be created; they keep the native menu.
-    rich_menu_failures: HashSet<usize>,
-    /// Plugins whose native menu could not be built, so the rich renderer is
-    /// tried instead.
-    native_menu_failures: HashSet<usize>,
-    /// Plugins whose webview failure was already logged.
-    logged_webview_errors: HashSet<String>,
-    /// Until each menu's instant, a focus loss is our own window mapping, not
-    /// the user clicking elsewhere.
-    focus_guards: HashMap<usize, std::time::Instant>,
-    /// The screen behind the menu, grabbed through the desktop portal when the
-    /// session forbids reading it directly.
-    backdrop_cache: crate::portal::Cache,
-    /// The whole desktop in physical pixels, which is what a grab covers.
-    desktop: crate::portal::Rect,
     /// The scripts `setephemeralplugin` created, and when each expires.
     ephemeral: crate::ephemeral::Store,
     /// The external URL command waiting for its answer, if any.
@@ -364,7 +251,6 @@ impl App {
         activate: tray::Activate,
         desktop: crate::portal::Rect,
     ) -> Self {
-        let hotkey_proxy = proxy.clone();
         let file_plugin_dirs = config.plugin_dirs.clone();
         let mut config = config;
         config.set_plugin_dirs(plugin_dir_override.clone());
@@ -382,11 +268,6 @@ impl App {
                 let _ = notify_proxy.send_event(event);
             }),
         );
-        let plugin_count = host.plugins().len();
-        let trays = (0..plugin_count).map(|_| None).collect();
-        let menu_signatures = vec![0; plugin_count];
-        let renderings = (0..plugin_count).map(|_| None).collect();
-        let pending_menus = (0..plugin_count).map(|_| None).collect();
         Self {
             store: crate::store::ConfigStore::new(
                 config.clone(),
@@ -396,44 +277,22 @@ impl App {
             ),
             installer: crate::install::Installer::new(&config),
             plugin_dir_override,
-            tray_events,
-            activate,
             host,
-            trays,
-            menu_signatures,
-            renderings,
-            pending_menus,
-            pending_app_menu: None,
-            app_tray: None,
-            actions: HashMap::new(),
+            presentation: crate::present::Presentation::new(
+                &config,
+                theme::current(),
+                scale,
+                monitor_scale,
+                proxy.clone(),
+                tray_events,
+                activate,
+                desktop,
+            ),
             control,
             proxy,
-            theme: theme::current(),
             last_cycle: Instant::now(),
             last_theme_poll: Instant::now(),
             action_registry: Arc::new(menu::action::ActionRegistry::default()),
-            hotkeys: crate::hotkey::Registry::new(move |chord: &str| {
-                let _ = hotkey_proxy.send_event(UserEvent::PortalShortcut(chord.to_string()));
-            })
-            .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
-            .ok(),
-            shortcuts: Vec::new(),
-            pending_menu_open: std::collections::HashMap::new(),
-            app_menu_key: None,
-            scale,
-            monitor_scale,
-            documents: HashMap::new(),
-            settings_window: None,
-            menu_popups: HashMap::new(),
-            menu_anchors: HashMap::new(),
-            monitor_factor: 1.0,
-            menu_specs: HashMap::new(),
-            rich_menu_failures: HashSet::new(),
-            native_menu_failures: HashSet::new(),
-            logged_webview_errors: HashSet::new(),
-            focus_guards: HashMap::new(),
-            backdrop_cache: crate::portal::Cache::new(),
-            desktop,
             ephemeral,
             pending_confirmation: None,
             next_confirmation_id: 1,
@@ -442,6 +301,10 @@ impl App {
 
     fn config(&self) -> &Config {
         self.store.config()
+    }
+
+    fn config_mut(&mut self) -> &mut Config {
+        self.store.config_mut()
     }
 
     fn states(&self) -> &[PluginState] {
@@ -456,20 +319,17 @@ impl App {
         self.host.disabled()
     }
 
-    fn config_mut(&mut self) -> &mut Config {
-        self.store.config_mut()
-    }
-
     fn initialize(&mut self) {
         // A renderer chosen but impossible must say so, or the menus simply
         // arrive native and nothing explains it.
         self.warn_about_rich_availability();
         // Taken now, while nothing of ours is on screen: a grab that includes a
         // menu would paint it under the next one. Only when a menu will use it.
-        if self.wants_screen_picture() {
-            self.backdrop_cache.refresh(self.desktop);
+        if self.presentation.wants_screen_picture() {
+            self.presentation.refresh_backdrop();
         }
-        self.build_trays();
+        self.presentation
+            .build_trays(&self.host, self.control.is_some());
         for index in 0..self.states().len() {
             if self.states_mut()[index].enabled {
                 self.start_run(index, RefreshReason::FirstLaunch);
@@ -490,50 +350,11 @@ impl App {
         }
     }
 
-    /// Build a menu and tray icon for every plugin state.
-    fn build_trays(&mut self) {
-        self.trays = (0..self.states().len()).map(|_| None).collect();
-        self.menu_signatures = vec![0; self.states().len()];
-        self.renderings = (0..self.states().len()).map(|_| None).collect();
-        self.pending_menus = (0..self.states().len()).map(|_| None).collect();
-        self.pending_app_menu = None;
-        self.shortcuts = vec![std::collections::BTreeMap::new(); self.states().len()];
-        for index in 0..self.states().len() {
-            let signature = self.menu_signature(index);
-            match menu::model(
-                index,
-                self.states(),
-                self.disabled(),
-                self.control.is_some(),
-                self.theme,
-                self.scale,
-                crate::tray::compact_items(self.config()),
-            ) {
-                Ok(model) => self.install_model(index, signature, model),
-                Err(e) => logging::plugin_log(
-                    &self.states()[index].plugin.id,
-                    log::Level::Warn,
-                    format_args!("cannot build menu: {e}"),
-                ),
-            }
-        }
-        // A build that failed for every plugin still drops their chords.
-        self.sync_hotkeys();
-        self.update_app_tray();
-    }
-
     /// Replace every plugin state with a fresh discovery of the configured
     /// directories, keeping the previous output and run history where the
     /// plugin still exists, and rebuild what shows them.
     fn reload_plugins(&mut self) -> String {
-        self.trays.clear();
-        self.app_tray = None;
-        self.actions.clear();
-        self.pending_menu_open.clear();
-        self.app_menu_key = None;
-        self.close_webviews();
-        self.rich_menu_failures.clear();
-        self.native_menu_failures.clear();
+        self.presentation.reset();
         // The ephemeral directory joins discovery for this call only, so the
         // configuration file never learns about a script that comes and goes.
         let extra: Vec<PathBuf> = self
@@ -545,905 +366,41 @@ impl App {
         let config = self.config().clone();
         self.host.set_config(&config);
         let message = self.host.reload(&extra);
-        self.build_trays();
+        self.presentation
+            .build_trays(&self.host, self.control.is_some());
         for index in 0..self.states().len() {
             self.start_run(index, RefreshReason::Manual);
         }
         message
     }
 
-    fn build_app_menu(&mut self) -> Option<crate::menu::BuiltMenu> {
-        match menu::build_app_menu(
-            self.states(),
-            self.disabled(),
-            self.control.is_some(),
-            self.theme,
-            self.scale,
-        ) {
-            Ok(built) => {
-                self.actions.extend(built.actions.clone());
-                Some(built)
-            }
-            Err(e) => {
-                log::warn!("cannot build app menu: {e}");
-                None
-            }
-        }
-    }
-
-    fn any_plugin_tray_visible(&self) -> bool {
-        self.states().iter().enumerate().any(|(index, state)| {
-            state.enabled
-                && self
-                    .trays
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|tray| tray.visible())
-        })
-    }
-
-    fn app_menu_signature(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.config().always_show_app_tray.hash(&mut hasher);
-        self.control.is_some().hash(&mut hasher);
-        self.states().len().hash(&mut hasher);
-        for state in self.states() {
-            state.plugin.id.hash(&mut hasher);
-            state.plugin.name.hash(&mut hasher);
-            state.enabled.hash(&mut hasher);
-        }
-        for plugin in self.disabled() {
-            plugin.name.hash(&mut hasher);
-            plugin.path.hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
-    fn update_app_tray(&mut self) {
-        let should_show = self.config().always_show_app_tray || !self.any_plugin_tray_visible();
-        if !should_show {
-            if let Some(tray) = &self.app_tray {
-                tray.set_visible(false);
-            }
-            return;
-        }
-        let signature = self.app_menu_signature();
-        if self.app_tray.is_none() {
-            let Some(menu) = self.build_app_menu() else {
-                return;
-            };
-            self.app_tray = tray::create_app(
-                self.theme,
-                self.scale,
-                menu,
-                &self.tray_events,
-                &self.activate,
-            );
-            self.app_menu_key = Some(signature);
-        } else if self.app_menu_key != Some(signature) {
-            if tray::PRESENT_MENUS_OURSELVES {
-                self.pending_app_menu = Some(signature);
-            } else {
-                let Some(menu) = self.build_app_menu() else {
-                    return;
-                };
-                if let Some(tray) = &self.app_tray {
-                    tray.set_menu(Some(menu));
-                }
-                self.app_menu_key = Some(signature);
-            }
-        }
-        if let Some(tray) = &self.app_tray {
-            tray.set_visible(true);
-        }
-    }
-
-    /// Notice that a plugin's menu content changed.
-    ///
-    /// Where the app presents menus itself the new content is kept pending and
-    /// installed from the click handler that is about to present it, so an open
-    /// menu is never replaced. Elsewhere (Linux) the host owns presentation and
-    /// the menu is installed immediately.
-    fn rebuild_menu(&mut self, index: usize) {
-        if index >= self.states().len() {
-            return;
-        }
-        let signature = self.menu_signature(index);
-        let has_tray = self.trays.get(index).and_then(Option::as_ref).is_some();
-        if has_tray && self.menu_signatures.get(index) == Some(&signature) {
-            return;
-        }
-        if tray::PRESENT_MENUS_OURSELVES {
-            // The native menu waits for the click that presents it, but its
-            // actions and global shortcuts must work without the menu ever
-            // having been opened.
-            let Some(model) = self.menu_model(index) else {
-                return;
-            };
-            self.record_menu_actions(index, &model);
-            if self.menu_popups.contains_key(&index) {
-                self.update_rich_menu(index, &model);
-            }
-            self.pending_menus[index] = Some((signature, model));
-            return;
-        }
-        let Some(model) = self.menu_model(index) else {
-            return;
-        };
-        if self.menu_popups.contains_key(&index) {
-            self.update_rich_menu(index, &model);
-        }
-        self.install_model(index, signature, model);
-    }
-
-    fn log_menu_build_failure(&self, index: usize) {
-        if let Some(state) = self.states().get(index) {
-            logging::plugin_log(
-                &state.plugin.id,
-                log::Level::Warn,
-                format_args!("cannot build menu"),
-            );
-        }
-    }
-
-    /// Keep the dispatch map and the global shortcuts in step with the menu a
-    /// model describes.
-    fn record_menu_actions(&mut self, index: usize, model: &menu::MenuModel) {
-        let prefix = self.states_mut()[index].plugin.fnv8();
-        self.actions.retain(|id, _| !id.starts_with(&prefix));
-        self.actions.extend(model.actions.clone());
-        if let Some(slot) = self.shortcuts.get_mut(index) {
-            *slot = model.shortcuts.clone();
-        }
-        self.sync_hotkeys();
-    }
-
-    /// Turn a model into native widgets and record its signature.
-    fn install_model(&mut self, index: usize, signature: u64, model: menu::MenuModel) {
-        if index >= self.states().len() {
-            return;
-        }
-        self.record_menu_actions(index, &model);
-        if let Some(slot) = self.menu_signatures.get_mut(index) {
-            *slot = signature;
-        }
-        let attach_menu = !self.rich_owns_menu(index, &model);
-        let (rich, reason) = self.renderer_choice(index, Some(&model));
-        let renderer = if rich { "rich" } else { "native" };
-        let changed = self
-            .renderings
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_none_or(|current| current.renderer != renderer || current.reason != reason);
-        if changed {
-            // One line per change, so a reader can copy the decision out of the
-            // Logs tab instead of the page: which renderer, and what decided it.
-            logging::plugin_log(
-                &self.states()[index].plugin.id,
-                log::Level::Info,
-                format_args!("menu renderer: {renderer} ({reason})"),
-            );
-        }
-        if let Some(slot) = self.renderings.get_mut(index) {
-            *slot = Some(control::Rendering {
-                renderer: renderer.to_string(),
-                reason: reason.to_string(),
-            });
-        }
-        let built = match menu::to_native(model) {
-            Ok(built) => built,
-            Err(e) => {
-                self.log_menu_build_failure(index);
-                // A native menu that cannot be built is the one failure the
-                // renderer can react to: try the rich one instead, once.
-                if attach_menu
-                    && !self.native_menu_failures.contains(&index)
-                    && !self.rich_menu_failures.contains(&index)
-                {
-                    self.native_menu_failures.insert(index);
-                    logging::plugin_log(
-                        &self.states()[index].plugin.id,
-                        log::Level::Warn,
-                        format_args!(
-                            "cannot build the native menu ({e}); the rich renderer draws it instead"
-                        ),
-                    );
-                }
-                return;
-            }
-        };
-        if let Some(tray) = self.trays.get(index).and_then(Option::as_ref) {
-            if attach_menu {
-                tray.set_menu(Some(built));
-            } else {
-                tray.set_menu(None);
-            }
-            self.apply_click_policy(index, tray);
-        } else {
-            let tray = tray::create(
-                &self.states()[index],
-                self.theme,
-                self.scale,
-                tray::Presentation {
-                    compact: crate::tray::compact_items(self.config()),
-                    attach_menu,
-                },
-                built,
-                &self.tray_events,
-                &self.activate,
-            );
-            if let Some(tray) = &tray {
-                self.apply_click_policy(index, tray);
-            }
-            self.trays[index] = tray;
-        }
-        log::debug!("menu rebuilt for {}", self.states_mut()[index].plugin.name);
-    }
-
-    /// Install a plugin's pending menu, if any. Only reached where the app
-    /// presents menus itself; Linux keeps its menus installed eagerly.
-    #[cfg(not(target_os = "linux"))]
-    fn apply_pending_menu(&mut self, index: usize) {
-        let Some((signature, model)) = self.pending_menus.get_mut(index).and_then(Option::take)
-        else {
-            return;
-        };
-        self.install_model(index, signature, model);
-    }
-
-    /// Build a plugin's menu model, reporting a failure once per plugin.
-    fn menu_model(&self, index: usize) -> Option<menu::MenuModel> {
-        match menu::model(
-            index,
-            self.states(),
-            self.disabled(),
-            self.control.is_some(),
-            self.theme,
-            self.scale,
-            crate::tray::compact_items(self.config()),
-        ) {
-            Ok(model) => Some(model),
-            Err(e) => {
-                self.log_menu_build_failure(index);
-                log::debug!("cannot build menu for {index}: {e}");
-                None
-            }
-        }
-    }
-
-    /// True when this plugin's menu must be drawn by the rich renderer.
-    fn rich_renders(&self, index: usize, model: &menu::MenuModel) -> bool {
-        self.renderer_choice(index, Some(model)).0
-    }
-
-    /// Which renderer draws this plugin's menu, and why.
-    ///
-    /// One function answers both what the tray does and what the page shows, so
-    /// the explanation cannot drift from the behaviour.
-    fn renderer_choice(
-        &self,
-        index: usize,
-        model: Option<&menu::MenuModel>,
-    ) -> (bool, &'static str) {
-        let Some(model) = model else {
-            return (false, "the menu cannot be built");
-        };
-        menu::renderer_choice(
-            &self.config().menu_renderer,
-            crate::webview::rich_unavailable_reason(),
-            self.rich_menu_failures.contains(&index),
-            self.native_menu_failures.contains(&index),
-            model.needs_rich(),
-        )
-    }
-
-    /// True where the popup replaces the native menu entirely (Linux X11): the
-    /// tray icon then gets no native menu at all.
-    fn rich_owns_menu(&self, index: usize, model: &menu::MenuModel) -> bool {
-        cfg!(target_os = "linux") && self.rich_renders(index, model)
-    }
-
-    /// Where a plugin's menu belongs: under its tray icon when the platform
-    /// reports one, else at the click the caller holds.
-    fn anchor(&self, index: usize, click: Option<(f64, f64)>) -> crate::webview::Anchor {
-        if let Some(rect) = self
-            .trays
-            .get(index)
-            .and_then(Option::as_ref)
-            .and_then(Tray::rect)
-        {
-            return crate::webview::Anchor::Tray(rect);
-        }
-        crate::webview::Anchor::Click(click.unwrap_or((0.0, 0.0)))
-    }
-
-    /// How the menu shows the desktop behind it.
-    ///
-    /// Transparency is native on macOS and Windows; on Linux it needs a
-    /// compositing manager and could not be verified here, so `auto` grabs the
-    /// screen instead — but only where a grab is possible at all.
-    ///
-    /// A Wayland session forbids reading another window's pixels, so there the
-    /// menu is transparent rather than painted with a failed grab.
-    fn backdrop(&self) -> crate::webview::Backdrop {
-        use crate::webview::Backdrop;
-        match self.config().menu_backdrop.as_str() {
-            "screenshot" => {
-                if crate::webview::screen_grab_possible() {
-                    Backdrop::Screenshot
-                } else {
-                    // A Wayland screen is read by the menu process through the
-                    // portal; this window cannot hold that permission, so a
-                    // menu drawn here keeps the live desktop instead.
-                    log::debug!(
-                        "menu_backdrop = screenshot cannot read this screen here; the window stays transparent"
-                    );
-                    Backdrop::Transparent
-                }
-            }
-            "transparent" => Backdrop::Transparent,
-            _ if cfg!(target_os = "linux") && crate::webview::screen_grab_possible() => {
-                Backdrop::Screenshot
-            }
-            _ => Backdrop::Transparent,
-        }
-    }
-
-    /// The monitor an anchor sits on, in physical pixels.
-    /// The monitor an anchor is on, and its scale factor.
-    ///
-    /// `host_device_pixels` says which frame the anchor is in: the macOS and
-    /// Windows tray reports device pixels, so the monitor rectangles are
-    /// compared as they are; a logical host is compared in each monitor's own
-    /// logical frame, because a physical rectangle would never match a point on
-    /// a scaled secondary display.
-    fn monitor_for(
-        &self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        anchor: crate::webview::Anchor,
-        host_device_pixels: bool,
-    ) -> ((f64, f64, f64, f64), f64) {
-        let point = anchor.point();
-        let rect = |monitor: &tao::monitor::MonitorHandle| {
-            let position = monitor.position();
-            let size = monitor.size();
-            (
-                (
-                    f64::from(position.x),
-                    f64::from(position.y),
-                    f64::from(size.width),
-                    f64::from(size.height),
-                ),
-                monitor.scale_factor(),
-            )
-        };
-        let monitors: Vec<tao::monitor::MonitorHandle> = target.available_monitors().collect();
-        monitors
-            .iter()
-            .find(|monitor| {
-                let ((x, y, width, height), factor) = rect(monitor);
-                if host_device_pixels {
-                    // Both frames are physical, so no conversion is involved —
-                    // and a device point compared against a logical rectangle
-                    // would land on the neighbouring display.
-                    return point.0 >= x
-                        && point.0 <= x + width
-                        && point.1 >= y
-                        && point.1 <= y + height;
-                }
-                let factor = factor.max(0.1);
-                let (x, y, width, height) =
-                    (x / factor, y / factor, width / factor, height / factor);
-                point.0 >= x && point.0 <= x + width && point.1 >= y && point.1 <= y + height
-            })
-            .or_else(|| monitors.first())
-            .map(rect)
-            .unwrap_or((
-                (0.0, 0.0, 1920.0, 1080.0),
-                target
-                    .primary_monitor()
-                    .map(|monitor| monitor.scale_factor())
-                    .unwrap_or(1.0),
-            ))
-    }
-
-    /// The anchor of the root panel, in page pixels inside the monitor window.
-    /// Present a plugin's menu with current content. Only reached where the
-    /// app presents its own menus; on Linux the host does.
-    #[cfg(not(target_os = "linux"))]
-    fn present_menu(
-        &mut self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        index: usize,
-        click: Option<(f64, f64)>,
-    ) {
-        let Some(model) = self.menu_model(index) else {
-            return;
-        };
-        if self.rich_renders(index, &model) {
-            let anchor = self.anchor(index, click);
-            self.show_rich_menu(target, index, &model, anchor);
-            return;
-        }
-        self.apply_pending_menu(index);
-        if let Some(Some(tray)) = self.trays.get(index) {
-            tray.show_menu();
-        }
-    }
-
-    /// Create or update the transparent menu surface for `index`.
-    fn show_rich_menu(
-        &mut self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        index: usize,
-        model: &menu::MenuModel,
-        anchor: crate::webview::Anchor,
-    ) {
-        // Reached only off Linux: the popup's host reports device pixels.
-        let (monitor, factor) = self.monitor_for(target, anchor, true);
-        let hide_empty_column = self.config().hide_empty_icon_column;
-        if self.menu_popups.contains_key(&index) {
-            // A menu process follows its plugin's output itself, so there is
-            // nothing to push to it.
-            if let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) {
-                let rows =
-                    menu::html::body(&model.nodes, self.theme, self.scale, hide_empty_column);
-                let dark = self.theme.is_dark();
-                let page_anchor = page_anchor(anchor, monitor, factor, true, false);
-                if let Err(e) = popup.set_rows(&rows, dark) {
-                    log::warn!("cannot update the rich menu: {e}");
-                }
-                // The desktop has moved on since this window was created: its
-                // picture is taken per open, not per window.
-                if popup.backdrop == crate::webview::Backdrop::Screenshot {
-                    if let Some(script) = crate::webview::fresh_backdrop_script(monitor) {
-                        popup.refresh_backdrop(&script);
-                    }
-                }
-                popup.present(monitor, factor, page_anchor);
-            }
-            self.guard_focus(index);
-            self.record_presentation(index, model);
-            return;
-        }
-        #[cfg(all(feature = "webview", target_os = "linux"))]
-        if crate::webview::rich_menu_in_process() {
-            // The tray draws it.
-        } else {
-            return self.show_menu_process(index, model, anchor, monitor, factor);
-        }
-        let plugin = self.states_mut()[index].plugin.clone();
-        // The in-process popup is a GTK window whose page is laid out in
-        // logical pixels, like the Wayland surfaces. Its tray reports device
-        // pixels on macOS and Windows, which is where this function is used.
-        self.monitor_factor = factor;
-        let page_anchor = page_anchor(anchor, monitor, factor, true, false);
-        // Decided before the window exists: the grab cannot show the menu, and
-        // the page, the window mode and the picture behind the panels agree.
-        let plan = crate::webview::plan_backdrop(self.backdrop(), monitor);
-        // Only an X11 window loses what it did not just repaint.
-        let damage = crate::webview::x11_damage_needed();
-        log::debug!(
-            "in-process menu page: {:?}, opaque {}, damage {damage}",
-            plan.backdrop,
-            !plan.transparent
-        );
-        let html = menu::html::document(
-            &plugin,
-            &model.nodes,
-            page_anchor,
-            self.theme,
-            self.scale,
-            self.config().menu_scale,
-            // Where the window is not transparent the page carries the picture
-            // of the screen, so it needs no background of its own.
-            !plan.transparent,
-            crate::webview::system_font_px(),
-            damage,
-            self.config().menu_shadow_enabled(),
-            self.config().hide_empty_icon_column,
-        );
-        let spec = crate::webview::PopupSpec {
-            plugin: &plugin,
-            html,
-            monitor,
-            factor,
-            plan,
-            devtools: self.config().webview_devtools,
-        };
-        match crate::webview::show_popup(target, self.proxy.clone(), spec) {
-            Ok(popup) => {
-                self.menu_popups
-                    .insert(index, RichMenu::Here(Box::new(popup)));
-                self.guard_focus(index);
-                self.record_presentation(index, model);
-            }
-            Err(e) => {
-                if self.rich_menu_failures.insert(index) {
-                    logging::plugin_log(
-                        &plugin.id,
-                        log::Level::Warn,
-                        format_args!("cannot open the rich menu: {e}; using the native menu"),
-                    );
-                }
-                self.show_native_menu(index);
-            }
-        }
-    }
-
-    /// Start a menu process for `index`: it owns the surface, the tray owns the
-    /// content and the actions.
-    #[cfg(all(feature = "webview", target_os = "linux"))]
-    fn show_menu_process(
-        &mut self,
-        index: usize,
-        model: &menu::MenuModel,
-        anchor: crate::webview::Anchor,
-        monitor: (f64, f64, f64, f64),
-        factor: f64,
-    ) {
-        let plugin = self.states_mut()[index].plugin.clone();
-        let Some(server) = &self.control else {
-            self.show_native_menu(index);
-            return;
-        };
-        // `auto` on a Wayland session means the layer shell, which the menu
-        // process downgrades to a fullscreen window when the compositor has
-        // none. An explicit `x11` is passed through even with no `DISPLAY`
-        // here: a tray started over ssh inherits none while the session still
-        // has XWayland, so the menu process looks for that display itself and
-        // falls back to the Wayland surfaces if it cannot open a window.
-        let surface = match self.config().menu_surface.as_str() {
-            "auto" => "layer-shell".to_string(),
-            other => other.to_string(),
-        };
-        // An X11 surface lays the page out in device pixels, so the anchor is
-        // converted into them; a Wayland surface lays out in logical pixels,
-        // which is what the tray host reports.
-        let page_anchor = page_anchor(anchor, monitor, factor, false, false);
-        self.menu_anchors.insert(index, page_anchor);
-        self.monitor_factor = factor;
-        let spec = control::MenuWindowSpec {
-            endpoint: server.endpoint(),
-            plugin: plugin.id.clone(),
-            surface: surface.clone(),
-            monitor,
-            factor,
-            devtools: self.config().webview_devtools,
-            log_level: self.config().log_level.clone(),
-            backdrop: self.config().menu_backdrop.clone(),
-            // A Wayland session always composites; an X11 session does with a
-            // compositing manager, which the toolkit answers.
-            composited: crate::webview::screen_composited(),
-            fix_resolution: false,
-        };
-        let path = control::menu_spec_path(u64::from(std::process::id()) * 64 + index as u64);
-        let written = serde_json::to_vec(&spec)
-            .map_err(|e| format!("cannot encode the menu: {e}"))
-            .and_then(|body| {
-                if let Some(parent) = path.parent() {
-                    let _ = crate::fsutil::create_private_dir(parent);
-                }
-                crate::fsutil::write_private(&path, &body).map_err(|e| format!("{e}"))
-            });
-        if let Err(message) = written {
-            logging::plugin_log(
-                &plugin.id,
-                log::Level::Warn,
-                format_args!("cannot write the menu spec: {message}"),
-            );
-            self.show_native_menu(index);
-            return;
-        }
-        match control::MenuProcess::start(
-            &path,
-            surface == "x11",
-            self.proxy.clone(),
-            plugin.id.clone(),
-        ) {
-            Ok(process) => {
-                self.menu_specs.insert(index, path);
-                self.menu_popups.insert(index, RichMenu::Process(process));
-                self.record_presentation(index, model);
-            }
-            Err(message) => {
-                let _ = std::fs::remove_file(&path);
-                logging::plugin_log(
-                    &plugin.id,
-                    log::Level::Warn,
-                    format_args!("cannot start the menu process: {message}"),
-                );
-                self.show_native_menu(index);
-            }
-        }
-    }
-
-    /// Record the menu a rich popup just presented, so a later run with the
-    /// same content is skipped instead of rebuilding it.
-    fn record_presentation(&mut self, index: usize, model: &menu::MenuModel) {
-        self.record_menu_actions(index, model);
-        let signature = self.menu_signature(index);
-        if let Some(slot) = self.menu_signatures.get_mut(index) {
-            *slot = signature;
-        }
-    }
-
-    /// Re-render a *visible* menu from a new model.
-    ///
-    /// A dismissed menu keeps its rows for the next presentation but stays
-    /// dismissed: a plugin that refreshes every second must not reopen it. Open
-    /// submenus survive the new model in the in-process popup, whose
-    /// `trayscripterSetRows` reopens each panel by id, while the Wayland menu
-    /// process replaces the rows with `innerHTML` and closes them.
-    fn update_rich_menu(&mut self, index: usize, model: &menu::MenuModel) {
-        let dark = self.theme.is_dark();
-        let hide_empty_column = self.config().hide_empty_icon_column;
-        let Some(RichMenu::Here(popup)) = self.menu_popups.get_mut(&index) else {
-            return;
-        };
-        if !popup.is_visible() {
-            return;
-        }
-        let rows = menu::html::body(&model.nodes, self.theme, self.scale, hide_empty_column);
-        if let Err(e) = popup.set_rows(&rows, dark) {
-            log::warn!("cannot update the rich menu: {e}");
-        }
-    }
-
-    /// Present the native menu for a plugin whose popup is unavailable.
-    fn show_native_menu(&mut self, index: usize) {
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.apply_pending_menu(index);
-            if let Some(Some(tray)) = self.trays.get(index) {
-                tray.show_menu();
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            // Give the host a menu to show even though the popup is unavailable.
-            let signature = self.menu_signature(index);
-            if let Some(model) = self.menu_model(index) {
-                self.install_model(index, signature, model);
-            }
-        }
-    }
-
-    /// Open a `webview=true` document, honouring `persistentWebView`.
-    fn open_webview(
-        &mut self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        plugin_id: String,
-        request: crate::webview::DocumentRequest,
-    ) {
-        let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin_id) else {
-            log::debug!("dropping webview request of removed plugin {plugin_id}");
-            return;
-        };
-        let plugin = self.states_mut()[index].plugin.clone();
-        if plugin.metadata.persistent_web_view {
-            if let Some(document) = self.documents.get(&plugin_id) {
-                if document.url == request.url
-                    && (document.zoom - request.zoom).abs() < f64::EPSILON
-                {
-                    document.window.set_visible(true);
-                    document.window.set_focus();
-                    return;
-                }
-            }
-        }
-        self.documents.remove(&plugin_id);
-        match crate::webview::create_document(
-            target,
-            self.proxy.clone(),
-            &plugin,
-            request.clone(),
-            self.config().webview_devtools,
-        ) {
-            Ok(document) => {
-                self.documents.insert(plugin_id, document);
-            }
-            Err(e) => {
-                if self.logged_webview_errors.insert(plugin_id.clone()) {
-                    logging::plugin_log(
-                        &plugin_id,
-                        log::Level::Warn,
-                        format_args!("cannot open a webview: {e}; opening in the browser"),
-                    );
-                }
-                if let Err(e) = crate::platform::open_url(&request.url) {
-                    log::warn!("cannot open {}: {e}", request.url);
-                }
-            }
-        }
-    }
-
-    /// Drop every open document and menu.
-    fn close_webviews(&mut self) {
-        self.documents.clear();
-        self.close_all_menus();
-        self.focus_guards.clear();
-    }
-
-    /// Install the app tray's pending menu, if any.
-    #[cfg(not(target_os = "linux"))]
-    fn apply_pending_app_menu(&mut self) {
-        let Some(signature) = self.pending_app_menu.take() else {
-            return;
-        };
-        let Some(menu) = self.build_app_menu() else {
-            return;
-        };
-        if let Some(tray) = &self.app_tray {
-            tray.set_menu(Some(menu));
-        }
-        self.app_menu_key = Some(signature);
-        log::debug!("app menu applied on click");
-    }
-
-    /// Present the app tray menu with current content.
-    #[cfg(not(target_os = "linux"))]
-    fn show_app_menu(&mut self) {
-        self.apply_pending_app_menu();
-        if let Some(tray) = &self.app_tray {
-            tray.show_menu();
-        }
-    }
-
-    /// Find the action a `--trigger` argument names.
-    ///
-    /// An action id is taken as it is; anything else is `"<plugin>:<row
-    /// title>"`, where the title only has to be a case-insensitive substring of
-    /// the row — the ids are `prefix:hN` and nobody should have to read them.
-    fn resolve_trigger(&self, query: &str) -> Option<String> {
-        let query = query.trim();
-        if self.actions.contains_key(query) {
-            return Some(query.to_string());
-        }
-        let (plugin, title) = query.split_once(':')?;
-        let title = title.trim();
-        if title.is_empty() {
-            return None;
-        }
-        for (index, state) in self.states().iter().enumerate() {
-            let named = state.plugin.name.eq_ignore_ascii_case(plugin)
-                || state.plugin.id.eq_ignore_ascii_case(plugin);
-            if !named {
-                continue;
-            }
-            let Some(model) = self.menu_model(index) else {
-                continue;
-            };
-            if let Some(id) = entry_named(&model.nodes, title) {
-                return Some(id);
-            }
-        }
-        None
-    }
-
-    /// The index of the plugin a run event names, when that run is still the
-    /// current one. A removed plugin and a superseded run are both dropped with
-    /// a debug line rather than acted on.
-    /// What every completed run does to what the user sees: rebuild the menu,
-    /// refresh both tray icons, and open a menu the run was asked to open.
-    fn settle_run(
-        &mut self,
-        index: usize,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-    ) {
-        self.rebuild_menu(index);
-        self.update_tray(index);
-        self.update_app_tray();
-        if let Some(anchor) = self.pending_menu_open.remove(&index) {
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = anchor;
-                self.present_menu(target, index, None);
-            }
-            // On Linux the app is the only presenter for a rich menu, so the
-            // click that asked for a fresh run has to be followed by the menu it
-            // asked for; a native menu was presented by the host already.
-            #[cfg(target_os = "linux")]
-            if let Some((anchor, model)) = anchor.zip(
-                self.menu_model(index)
-                    .filter(|model| self.rich_renders(index, model)),
-            ) {
-                self.show_rich_menu(target, index, &model, anchor);
-            }
-        }
-    }
-
-    /// The signature of a plugin's menu as it is now.
-    fn menu_signature(&self, index: usize) -> u64 {
-        menu::plugin_menu_signature(
-            index,
-            self.states(),
-            self.disabled(),
-            self.control.is_some(),
-            self.theme,
-        )
-    }
-
-    /// Reconcile platform shortcut registrations with what the built menus
-    /// declare. Later plugins win when two menus use the same chord.
-    fn sync_hotkeys(&mut self) {
-        let Some(registry) = &mut self.hotkeys else {
-            return;
-        };
-        let mut wanted = std::collections::BTreeMap::new();
-        for shortcuts in &self.shortcuts {
-            for (shortcut, entry) in shortcuts {
-                wanted.insert(crate::hotkey::normalize(shortcut), entry.clone());
-            }
-        }
-        registry.sync(&wanted);
-    }
-
-    fn apply_click_policy(&self, index: usize, tray: &Tray) {
-        if tray::PRESENT_MENUS_OURSELVES {
-            // The click handler presents the menu after installing pending
-            // content; an attached menu would be shown by the platform first.
-            tray.set_click_policy(false, false);
-            return;
-        }
-        let header_action = self.states()[index]
-            .current_header()
-            .is_some_and(|line| has_action(&line.params));
-        let refresh_on_open = self.states()[index].plugin.metadata.refresh_on_open;
-        let (left, right) = click_policy(refresh_on_open, header_action);
-        tray.set_click_policy(left, right);
-    }
-
-    fn update_tray(&mut self, index: usize) {
-        if index >= self.states().len() {
-            return;
-        }
-        if !self.states()[index].enabled {
-            if let Some(Some(tray)) = self.trays.get_mut(index) {
-                tray.set_visible(false);
-                tray.set_visible(false);
-            }
-            return;
-        }
-        let header_action = self.states()[index]
-            .current_header()
-            .is_some_and(|line| has_action(&line.params));
-        let compact = crate::tray::compact_items(self.config());
-        let refresh_on_open = self.states()[index].plugin.metadata.refresh_on_open;
-        let theme = self.theme;
-        let scale = self.scale;
-        let (state, trays) = (&self.host.plugins()[index], &mut self.trays);
-        if let Some(Some(tray)) = trays.get_mut(index) {
-            tray::update(tray, state, theme, scale, compact);
-            if !tray::PRESENT_MENUS_OURSELVES {
-                let (left, right) = click_policy(refresh_on_open, header_action);
-                tray.set_click_policy(left, right);
-            }
-        }
-    }
-
     fn start_run(&mut self, index: usize, reason: RefreshReason) {
         let config = self.config().clone();
         self.host.set_config(&config);
-        self.host.set_theme(self.theme);
+        self.host.set_theme(self.presentation.theme());
         self.host.start_run(index, reason);
     }
 
     fn kill_all(&mut self) {
-        self.close_all_menus();
-        self.close_webviews();
+        self.presentation.close_all_menus();
+        self.presentation.close_webviews();
         self.action_registry.kill_all();
         self.host.kill_all();
     }
 
     fn on_menu(&mut self, target: &tao::event_loop::EventLoopWindowTarget<UserEvent>, id: String) {
-        let Some(action) = self.actions.get(&id).cloned() else {
+        let Some(action) = self.presentation.action(&id) else {
             return;
         };
         self.dispatch(target, action);
     }
 
     /// Run a menu action, whether it came from a click or a global shortcut.
+    ///
+    /// An action names its plugin by id, never by position: a discovery
+    /// between the menu being built and its row being clicked can renumber
+    /// every position, and an action must still reach the plugin it was built
+    /// for.
     fn dispatch(
         &mut self,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
@@ -1451,12 +408,15 @@ impl App {
     ) {
         match action {
             ClickAction::Header { plugin, params, .. } => {
-                self.run_actions(plugin, &params);
+                self.run_actions_of(&plugin, &params);
             }
             ClickAction::Item { plugin, params, .. } => {
-                self.run_actions(plugin, &params);
+                self.run_actions_of(&plugin, &params);
             }
-            ClickAction::Refresh { plugin } => self.start_run(plugin, RefreshReason::Manual),
+            ClickAction::Refresh { plugin } => match self.host.position(plugin.as_str()) {
+                Some(index) => self.start_run(index, RefreshReason::Manual),
+                None => log::debug!("refresh for removed plugin {plugin}"),
+            },
             ClickAction::RefreshAll => {
                 for index in 0..self.states().len() {
                     if self.states_mut()[index].enabled {
@@ -1464,29 +424,39 @@ impl App {
                     }
                 }
             }
-            ClickAction::DisablePlugin { plugin } => self.disable_plugin(plugin),
+            ClickAction::DisablePlugin { plugin } => match self.host.position(plugin.as_str()) {
+                Some(index) => self.disable_plugin(index),
+                None => log::debug!("disable for removed plugin {plugin}"),
+            },
             ClickAction::Manage => {
                 // The entry is named Settings, so it opens that tab rather than
                 // the plugin list it used to land on.
-                if let ControlResponse::Error { message } =
-                    self.open_settings_window_at(target, None, Some("settings"))
-                {
+                if let ControlResponse::Error { message } = self.presentation.open_settings_at(
+                    target,
+                    self.control.as_ref(),
+                    None,
+                    Some("settings"),
+                ) {
                     log::warn!("{message}");
                 }
             }
             ClickAction::PluginSettings { plugin } => {
-                let id = self.states()[plugin].plugin.id.clone();
-                if let ControlResponse::Error { message } =
-                    self.open_settings_window_at(target, Some(&id), None)
-                {
+                if let ControlResponse::Error { message } = self.presentation.open_settings_at(
+                    target,
+                    self.control.as_ref(),
+                    Some(plugin.as_str()),
+                    None,
+                ) {
                     log::warn!("{message}");
                 }
             }
             ClickAction::Diagnostics { plugin } => {
-                let id = self.states()[plugin].plugin.id.clone();
-                if let ControlResponse::Error { message } =
-                    self.open_settings_window_at(target, Some(&id), Some("output"))
-                {
+                if let ControlResponse::Error { message } = self.presentation.open_settings_at(
+                    target,
+                    self.control.as_ref(),
+                    Some(plugin.as_str()),
+                    Some("output"),
+                ) {
                     log::warn!("{message}");
                 }
             }
@@ -1500,13 +470,16 @@ impl App {
                     Err(e) => log::warn!("cannot enable {}: {e:#}", path.display()),
                 }
             }
-            ClickAction::EditVars { plugin } => self.edit_vars(target, plugin),
+            ClickAction::EditVars { plugin } => self.edit_vars(target, &plugin),
             ClickAction::About { plugin } => {
-                let metadata = self.states()[plugin].plugin.metadata.clone();
+                let Some(index) = self.host.position(plugin.as_str()) else {
+                    return;
+                };
+                let metadata = self.states()[index].plugin.metadata.clone();
                 if !metadata.about_url.is_empty() {
                     if let Err(e) = crate::platform::open_url(&metadata.about_url) {
                         logging::plugin_log(
-                            &self.states()[plugin].plugin.id,
+                            &plugin,
                             log::Level::Warn,
                             format_args!("cannot open {}: {e}", metadata.about_url),
                         );
@@ -1532,6 +505,14 @@ impl App {
                 self.control = None;
                 std::process::exit(0);
             }
+        }
+    }
+
+    /// Run the actions a row carries, for the plugin an id names.
+    fn run_actions_of(&mut self, plugin: &crate::plugin::PluginId, params: &crate::model::Params) {
+        match self.host.position(plugin.as_str()) {
+            Some(index) => self.run_actions(index, params),
+            None => log::debug!("action for removed plugin {plugin}"),
         }
     }
 
@@ -1565,7 +546,7 @@ impl App {
             actions,
             plugin,
             self.config().clone(),
-            self.theme,
+            self.presentation.theme(),
             callback,
             Arc::clone(&self.action_registry),
             Some(Arc::clone(&self.states()[index].stdin)),
@@ -1576,13 +557,13 @@ impl App {
 
     fn stop_plugins_at(&mut self, path: &std::path::Path) {
         for index in self.host.stop_at(path) {
-            self.pending_menu_open.remove(&index);
+            self.presentation.take_menu_click(index);
         }
     }
 
     /// Rename the plugin file to `<name>.disabled` and reload the plugin set.
     fn disable_plugin(&mut self, index: usize) {
-        let path = self.states_mut()[index].plugin.display_path.clone();
+        let path = self.states()[index].plugin.display_path().to_path_buf();
         if let Err(message) = self.set_plugin_enabled(&path, false) {
             log::warn!("cannot disable {}: {message}", path.display());
         }
@@ -1591,13 +572,17 @@ impl App {
     fn edit_vars(
         &mut self,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        index: usize,
+        id: &crate::plugin::PluginId,
     ) {
+        let Some(index) = self.host.position(id.as_str()) else {
+            log::debug!("variables for removed plugin {id}");
+            return;
+        };
         // The file has to exist before the window shows it, and keeping the
         // creation here means a plugin that declares no file does not arrive at
         // an empty tab.
         let plugin = self.states()[index].plugin.clone();
-        let path = plugin.vars_path();
+        let path = plugin.paths.vars.clone();
         if let Err(e) = crate::metadata::ensure_vars_file(&path, &plugin.metadata.variables) {
             logging::plugin_log(
                 &self.states()[index].plugin.id,
@@ -1606,10 +591,12 @@ impl App {
             );
             return;
         }
-        let id = self.states_mut()[index].plugin.id.clone();
-        if let ControlResponse::Error { message } =
-            self.open_settings_window_at(target, Some(&id), Some("variables"))
-        {
+        if let ControlResponse::Error { message } = self.presentation.open_settings_at(
+            target,
+            self.control.as_ref(),
+            Some(id.as_str()),
+            Some("variables"),
+        ) {
             log::warn!("{message}");
         }
     }
@@ -1636,11 +623,11 @@ impl App {
         let Some(index) = self.states().iter().position(|state| state.plugin.id == id) else {
             return;
         };
-        if self.menu_is_visible(index) {
-            self.close_menu(index);
+        if self.presentation.is_menu_open(index) {
+            self.presentation.close_menu(index);
             return;
         }
-        self.delay_refresh_for_menu(index);
+        self.host.delay_for_menu(index);
         let header_params = self.states()[index]
             .current_header()
             .map(|line| line.params.clone());
@@ -1653,7 +640,7 @@ impl App {
                     self.run_actions(index, params);
                 }
             }
-            if self.pending_menu_open.insert(index, None).is_none() {
+            if self.presentation.expect_menu_open(index, None) {
                 self.start_run(index, RefreshReason::MenuOpen);
             }
             return;
@@ -1687,12 +674,12 @@ impl App {
         };
         // A click on the icon of an open rich menu closes it, the way a native
         // status menu toggles.
-        if self.menu_is_visible(index) {
-            self.close_menu(index);
+        if self.presentation.is_menu_open(index) {
+            self.presentation.close_menu(index);
             return;
         }
         // Give the menu time before the next refresh changes it.
-        self.delay_refresh_for_menu(index);
+        self.host.delay_for_menu(index);
         let header_params = self.states()[index]
             .current_header()
             .map(|line| line.params.clone());
@@ -1703,14 +690,10 @@ impl App {
                     self.run_actions(index, params);
                 }
             }
-            if self
-                .pending_menu_open
-                .insert(
-                    index,
-                    Some(crate::webview::Anchor::Click((click.x, click.y))),
-                )
-                .is_none()
-            {
+            if self.presentation.expect_menu_open(
+                index,
+                Some(crate::webview::Anchor::Click((click.x, click.y))),
+            ) {
                 self.start_run(index, RefreshReason::MenuOpen);
                 return;
             }
@@ -1740,28 +723,9 @@ impl App {
             let _ = opens;
             // The host has no native menu for a rich plugin on an X11 session,
             // so the popup is drawn at the click position instead.
-            let Some(model) = self.menu_model(index) else {
-                return;
-            };
-            if self.rich_renders(index, &model) {
-                let anchor = crate::webview::Anchor::Click((click.x, click.y));
-                self.show_rich_menu(target, index, &model, anchor);
-            }
+            self.presentation
+                .click_menu(&self.host, target, index, (click.x, click.y));
         }
-    }
-
-    fn menu_popup_index_by_window(&self, window_id: tao::window::WindowId) -> Option<usize> {
-        self.menu_popups
-            .iter()
-            .find(|(_, menu)| menu.window_id() == Some(window_id))
-            .map(|(index, _)| *index)
-    }
-
-    fn document_id_by_window(&self, window_id: tao::window::WindowId) -> Option<String> {
-        self.documents
-            .iter()
-            .find(|(_, document)| document.window.id() == window_id)
-            .map(|(id, _)| id.clone())
     }
 
     /// Handle a message from the menu page.
@@ -1784,186 +748,24 @@ impl App {
                 // Only this menu's own ids and the shared application ids are
                 // accepted: a page must not be able to drive another plugin's
                 // menu.
-                let own_prefix = format!("{}:", self.states_mut()[index].plugin.fnv8());
+                let own_prefix = format!("{}:", self.states_mut()[index].plugin.id.fnv8());
                 if !id.starts_with(&own_prefix) && !id.starts_with("app:") {
                     log::debug!("ignoring foreign action id {id} from {plugin}");
-                    self.close_menu(index);
+                    self.presentation.close_menu(index);
                     return;
                 }
-                let action = self.actions.get(&id).cloned();
+                let action = self.presentation.action(&id);
                 // The menu goes away before the action runs: an action that
                 // opens a window (the configuration does) must not leave the
                 // menu covering it.
-                self.close_menu(index);
+                self.presentation.close_menu(index);
                 if let Some(action) = action {
                     self.dispatch(target, action);
                 }
             }
-            Some(crate::webview::IpcMessage::Close) => self.close_menu(index),
+            Some(crate::webview::IpcMessage::Close) => self.presentation.close_menu(index),
 
             None => log::debug!("unhandled webview message {message}"),
-        }
-    }
-
-    /// True when a rich menu is asked to paint the screen behind it.
-    ///
-    /// `auto` is transparent on a Wayland session, so the portal must not be
-    /// asked for a picture nobody uses: on GNOME and KDE that request is a
-    /// consent dialog.
-    fn wants_screen_picture(&self) -> bool {
-        self.config().menu_backdrop == "screenshot"
-    }
-
-    /// Drop the cached picture when the mode no longer wants one, so a menu
-    /// that switches back does not paint a stale screen.
-    fn forget_stale_backdrop(&mut self) {
-        if !self.wants_screen_picture() {
-            self.backdrop_cache.forget();
-        }
-    }
-
-    /// Hide the menu. Its submenus live in the same page, so they go with it.
-    fn close_menu(&mut self, index: usize) {
-        log::debug!("closing menu {index}");
-        // The next menu paints what the screen looks like without one.
-        if self.wants_screen_picture() {
-            self.backdrop_cache.refresh(self.desktop);
-        }
-        if let Some(menu) = self.menu_popups.get_mut(&index) {
-            menu.hide();
-            if !menu.reusable() {
-                self.menu_popups.remove(&index);
-            }
-        }
-        if let Some(spec) = self.menu_specs.remove(&index) {
-            let _ = std::fs::remove_file(spec);
-        }
-    }
-
-    /// End every menu, including the processes that draw them.
-    fn close_all_menus(&mut self) {
-        if self.wants_screen_picture() {
-            self.backdrop_cache.refresh(self.desktop);
-        }
-        for (_, mut menu) in std::mem::take(&mut self.menu_popups) {
-            menu.hide();
-        }
-        for (_, spec) in std::mem::take(&mut self.menu_specs) {
-            let _ = std::fs::remove_file(spec);
-        }
-        self.menu_anchors.clear();
-    }
-
-    fn menu_is_visible(&mut self, index: usize) -> bool {
-        self.menu_popups
-            .get_mut(&index)
-            .is_some_and(RichMenu::is_visible)
-    }
-
-    /// Window bookkeeping: a closed menu goes away, a closed document is
-    /// dropped.
-    fn on_window_event(
-        &mut self,
-        window_id: tao::window::WindowId,
-        event: tao::event::WindowEvent,
-    ) {
-        match event {
-            tao::event::WindowEvent::CloseRequested | tao::event::WindowEvent::Destroyed => {
-                if let Some(index) = self.menu_popup_index_by_window(window_id) {
-                    self.menu_popups.remove(&index);
-                    return;
-                }
-                if let Some(id) = self.document_id_by_window(window_id) {
-                    self.documents.remove(&id);
-                    return;
-                }
-                if self
-                    .settings_window
-                    .as_ref()
-                    .is_some_and(|window| window.id() == Some(window_id))
-                {
-                    self.settings_window = None;
-                    log::debug!("configuration window closed");
-                }
-            }
-            tao::event::WindowEvent::Focused(false) => {
-                if let Some(index) = self.menu_popup_index_by_window(window_id) {
-                    if self.focus_guarded(index) {
-                        // The menu takes the focus itself; a loss right after
-                        // it is shown is ours, not the user clicking away.
-                        if let Some(menu) = self.menu_popups.get(&index) {
-                            menu.focus();
-                        }
-                        return;
-                    }
-                    self.close_menu(index);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Ignore focus losses until this menu's windows have settled: mapping or
-    /// re-placing one of our own windows briefly takes the focus away.
-    fn guard_focus(&mut self, index: usize) {
-        self.focus_guards
-            .insert(index, std::time::Instant::now() + FOCUS_GUARD);
-    }
-
-    /// True while a window of this menu may be holding the focus.
-    fn focus_guarded(&self, index: usize) -> bool {
-        self.focus_guards
-            .get(&index)
-            .is_some_and(|until| std::time::Instant::now() < *until)
-    }
-
-    /// Apply `refreshDelay`: a refresh that would land sooner than the delay
-    /// is moved out so the menu stays readable. A forced refresh on open
-    /// (`refreshOnOpen`) already resets the timer, so no delay is needed there.
-    fn delay_refresh_for_menu(&mut self, index: usize) {
-        let Some(state) = self.states().get(index) else {
-            return;
-        };
-        // A forced refresh on open already resets the timer - but only where
-        // it runs; on Linux `refreshOnOpen` cannot run, so the delay still
-        // applies.
-        if state.plugin.metadata.refresh_on_open && !cfg!(target_os = "linux") {
-            return;
-        }
-        // A cron occurrence is a fixed point in time and has no interval to cap
-        // a postponement, so delaying it would move the run past the schedule
-        // and repeated menu opens could starve it.
-        if !state.schedule.is_empty() {
-            return;
-        }
-        let Some(delay) = state
-            .plugin
-            .metadata
-            .refresh_delay_secs
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
-        else {
-            return;
-        };
-        let now = Instant::now();
-        let postponed = scheduler::delay_for_menu(
-            state.next_due,
-            delay,
-            state.plugin.interval,
-            state.last_updated,
-            now,
-        );
-        if postponed != state.next_due {
-            let state = &mut self.states_mut()[index];
-            state.next_due = postponed;
-            logging::plugin_log(
-                &state.plugin.id,
-                log::Level::Debug,
-                format_args!(
-                    "refresh delayed to {delay:?} after the menu opened, next due in {:?}",
-                    postponed.map(|due| due.saturating_duration_since(now))
-                ),
-            );
         }
     }
 
@@ -1990,22 +792,26 @@ impl App {
             for index in 0..self.states().len() {
                 self.states_mut()[index].advance_cycle();
                 if disabled_changed {
-                    self.rebuild_menu(index);
+                    self.presentation
+                        .rebuild_menu(&self.host, self.control.is_some(), index);
                 }
-                self.update_tray(index);
+                self.presentation.update_tray(&self.host, index);
             }
-            self.update_app_tray();
+            self.presentation
+                .update_app_tray(&self.host, self.control.is_some());
         }
         if now.duration_since(self.last_theme_poll) >= Duration::from_secs(5) {
             self.last_theme_poll = now;
             let detected = theme::current();
-            if detected != self.theme {
-                self.theme = detected;
+            if detected != self.presentation.theme() {
+                self.presentation.set_theme(detected);
                 for index in 0..self.states().len() {
-                    self.rebuild_menu(index);
-                    self.update_tray(index);
+                    self.presentation
+                        .rebuild_menu(&self.host, self.control.is_some(), index);
+                    self.presentation.update_tray(&self.host, index);
                 }
-                self.update_app_tray();
+                self.presentation
+                    .update_app_tray(&self.host, self.control.is_some());
             }
         }
     }
@@ -2019,11 +825,14 @@ impl App {
             .iter()
             .enumerate()
             .map(|(index, state)| {
-                let mut environment =
-                    runner::build_env(&state.plugin, RefreshReason::Manual, self.theme);
+                let mut environment = runner::build_env(
+                    &state.plugin,
+                    RefreshReason::Manual,
+                    self.presentation.theme(),
+                );
                 let spec = self.config().environment(
                     self.config()
-                        .plugin_environment(&plugin::environment_key(&state.plugin.display_path)),
+                        .plugin_environment(&state.plugin.paths.name_part.clone()),
                 );
                 for var in spec.vars {
                     let name = var.name.trim();
@@ -2034,19 +843,18 @@ impl App {
                 for (key, value) in runner::build_variables(&state.plugin) {
                     environment.entry(key).or_insert(value);
                 }
-                let rendering = self.renderings.get(index).cloned().flatten();
-                let (name_part, interval_part) = plugin::name_parts(&state.plugin.display_path);
+                let rendering = self.presentation.renderings().get(index).cloned().flatten();
                 control::PluginSnapshot {
                     id: state.plugin.id.clone(),
-                    name: state.plugin.name.clone(),
-                    name_part,
-                    interval_part,
-                    entry: state.plugin.entry.clone(),
-                    display_path: state.plugin.display_path.clone(),
-                    root: state.plugin.root.clone(),
+                    name: state.plugin.paths.name.clone(),
+                    name_part: state.plugin.paths.name_part.clone(),
+                    interval_part: state.plugin.paths.interval_part.clone(),
+                    entry: state.plugin.entry().to_path_buf(),
+                    display_path: state.plugin.display_path().to_path_buf(),
+                    root: state.plugin.root().to_path_buf(),
                     enabled: state.enabled,
                     running: state.running,
-                    interval_secs: state.plugin.interval.map(|d| d.as_secs_f64()),
+                    interval_secs: state.plugin.interval().map(|d| d.as_secs_f64()),
                     // The DTO is bounded: a chatty plugin must not blow the
                     // response past the client's read limit.
                     schedule: clipped(&state.plugin.metadata.schedule, SNAPSHOT_LINE_LIMIT),
@@ -2096,8 +904,8 @@ impl App {
             plugin_dir_override: self.plugin_dir_override.clone(),
             log_path: logging::log_path(),
             log_start: logging::file_start_offset(),
-            theme: format!("{:?}", self.theme).to_ascii_lowercase(),
-            scale: self.scale,
+            theme: format!("{:?}", self.presentation.theme()).to_ascii_lowercase(),
+            scale: self.presentation.scale(),
             launch_defaults: control::LaunchDefaults {
                 environment_command: crate::platform::default_environment_command(),
                 environment_script: crate::platform::default_environment_script(),
@@ -2114,89 +922,6 @@ impl App {
                 .as_ref()
                 .filter(|pending| pending.started.elapsed() < confirm::PENDING_TTL)
                 .map(|pending| pending.summary.clone()),
-        }
-    }
-
-    /// Run a file or directory chooser where a window can own it.
-    /// Show the configuration page in a window of this process, raising the
-    /// open one instead of opening a second.
-    fn open_settings_window(
-        &mut self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-    ) -> ControlResponse {
-        self.open_settings_window_at(target, None, None)
-    }
-
-    /// Open (or raise) the configuration window, on a plugin's detail tab when
-    /// `plugin` is given.
-    fn open_settings_window_at(
-        &mut self,
-        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
-        plugin: Option<&str>,
-        tab: Option<&str>,
-    ) -> ControlResponse {
-        let Some(server) = &self.control else {
-            return ControlResponse::Error {
-                message: "the control server is unavailable; no configuration page to open"
-                    .to_string(),
-            };
-        };
-        let deep_link = plugin.is_some() || tab.is_some();
-        if let Some(window) = &self.settings_window {
-            // An open window is sent to the named place rather than only
-            // raised, so a row that reports problems lands on its diagnostics.
-            if deep_link {
-                match server.settings_url_at(plugin, tab) {
-                    Ok(url) => match window.load(&url) {
-                        Ok(()) => {
-                            window.focus();
-                            log::info!("navigated the open configuration window");
-                            return ControlResponse::Ok;
-                        }
-                        Err(message) => log::warn!("cannot navigate the window: {message}"),
-                    },
-                    Err(message) => return ControlResponse::Error { message },
-                }
-            }
-            window.focus();
-            log::info!("raised the open configuration window");
-            return ControlResponse::Ok;
-        }
-        if crate::webview::settings_window_is_separate() {
-            // The window runs as its own GTK process — a WebKitGTK view inside
-            // the tray's toolkit has taken the whole application down — and it
-            // asks for its page URL itself, so no ticket goes on a command line.
-            // The place it should open waits in the server for that request.
-            if deep_link {
-                server.set_page_hint(plugin.unwrap_or_default(), tab.unwrap_or_default());
-            }
-            return match control::launch_settings_window() {
-                Ok(raised) => {
-                    if raised {
-                        // The raised window keeps its page; the place this
-                        // action named is not going to be used.
-                        server.clear_page_hint();
-                    }
-                    ControlResponse::Ok
-                }
-                Err(message) => ControlResponse::Error { message },
-            };
-        }
-        let url = match server.settings_url_at(plugin, tab) {
-            Ok(url) => url,
-            Err(message) => return ControlResponse::Error { message },
-        };
-        match crate::webview::open_settings(target, &url, self.config().webview_devtools) {
-            Ok(window) => {
-                self.settings_window = Some(window);
-                ControlResponse::Ok
-            }
-            // There is no browser fallback: a page a browser may load needs its
-            // credential in a URL, and a URL is readable by every local user
-            // through the browser's own command line and history.
-            Err(message) => ControlResponse::Error {
-                message: format!("cannot open the configuration window: {message}"),
-            },
         }
     }
 
@@ -2330,7 +1055,7 @@ impl App {
                         Err(message) => return ControlResponse::Error { message },
                     };
                     let allowed = self.config().refresh_env_allowed.iter().any(|allowed| {
-                        allowed.eq_ignore_ascii_case(&self.states()[index].plugin.name)
+                        allowed.eq_ignore_ascii_case(self.states()[index].plugin.name())
                     });
                     if !allowed {
                         return self.begin_variables(index, env.clone(), target);
@@ -2372,8 +1097,13 @@ impl App {
                 let resolved = self
                     .states()
                     .iter()
-                    .find(|existing| existing.plugin.name.eq_ignore_ascii_case(&name))
-                    .map(|existing| (existing.plugin.display_path.clone(), existing.enabled))
+                    .find(|existing| existing.plugin.name().eq_ignore_ascii_case(&name))
+                    .map(|existing| {
+                        (
+                            existing.plugin.display_path().to_path_buf(),
+                            existing.enabled,
+                        )
+                    })
                     .or_else(|| {
                         self.disabled()
                             .iter()
@@ -2688,7 +1418,7 @@ impl App {
     ) -> ControlResponse {
         let plugin = self.states()[index].plugin.clone();
         let kind = confirm::ConfirmationKind::Variables;
-        let name = plugin.name.clone();
+        let name = plugin.name().to_string();
         let plugin_id = plugin.id.clone();
         let id = match self.reserve_confirmation() {
             Ok(id) => id,
@@ -2709,7 +1439,10 @@ impl App {
                 danger: false,
             },
             started: Instant::now(),
-            ready: Some(Ready::Variables { plugin_id, env }),
+            ready: Some(Ready::Variables {
+                plugin_id: plugin_id.as_str().to_string(),
+                env,
+            }),
             exit_after: None,
             named: true,
         });
@@ -2752,7 +1485,9 @@ impl App {
                 }
             }
         };
-        let window = self.open_settings_window_at(target, None, None);
+        let window = self
+            .presentation
+            .open_settings_at(target, self.control.as_ref(), None, None);
         if let ControlResponse::Ok = window {
             log::info!("asking about {asked}");
             return ControlResponse::Confirming { id };
@@ -2911,12 +1646,13 @@ impl App {
                 let index = self
                     .states()
                     .iter()
-                    .position(|state| state.plugin.id == plugin_id);
+                    .position(|state| state.plugin.id == plugin_id.as_str());
                 match index {
                     Some(index) => {
                         // The run consumes the variables by plugin id, so the
                         // insert precedes it.
-                        self.host.set_url_env(plugin_id.clone(), env);
+                        self.host
+                            .set_url_env(crate::plugin::PluginId::from(plugin_id.as_str()), env);
                         self.start_run(index, RefreshReason::Manual);
                         if always_allow {
                             let known = self
@@ -2973,15 +1709,15 @@ impl App {
     fn plugin_index_by_name(&self, name: &str) -> Option<usize> {
         let mut found: Option<usize> = None;
         for (index, state) in self.states().iter().enumerate() {
-            if !state.plugin.name.eq_ignore_ascii_case(name) {
+            if !state.plugin.name().eq_ignore_ascii_case(name) {
                 continue;
             }
             match found {
                 None => found = Some(index),
                 Some(first) => log::debug!(
                     "{name:?} is ambiguous: it also names {}; using {}",
-                    self.states()[index].plugin.display_path.display(),
-                    self.states()[first].plugin.display_path.display()
+                    self.states()[index].plugin.display_path().display(),
+                    self.states()[first].plugin.display_path().display()
                 ),
             }
         }
@@ -3059,7 +1795,10 @@ impl App {
                     };
                 };
                 self.start_run(index, RefreshReason::Manual);
-                let message = format!("restarted plugin {}", self.states_mut()[index].plugin.name);
+                let message = format!(
+                    "restarted plugin {}",
+                    self.states_mut()[index].plugin.name()
+                );
                 log::info!("{message}");
                 ControlResponse::Notice { message }
             }
@@ -3093,8 +1832,8 @@ impl App {
                         let message =
                             format!("renamed plugin {} to {}", path.display(), target.display());
                         log::info!("{message}");
-                        let from = plugin::environment_key(&path);
-                        let to = plugin::environment_key(&target);
+                        let from = plugin::name_parts(&path).0;
+                        let to = plugin::name_parts(&target).0;
                         if from != to && self.config_mut().rename_plugin_environment(&from, &to) {
                             if let Err(e) = self.persist_config() {
                                 log::warn!("cannot write configuration: {e}");
@@ -3108,7 +1847,7 @@ impl App {
             }
             ControlRequest::PluginSource { plugin } => {
                 match self.states().iter().find(|state| state.plugin.id == plugin) {
-                    Some(state) => match plugin::source_text(&state.plugin.entry, 256 * 1024) {
+                    Some(state) => match plugin::source_text(state.plugin.entry(), 256 * 1024) {
                         Ok((text, truncated)) => ControlResponse::Source { text, truncated },
                         Err(message) => ControlResponse::Error { message },
                     },
@@ -3121,7 +1860,7 @@ impl App {
                 self.stop_plugins_at(&path);
                 if self
                     .config_mut()
-                    .forget_plugin_environment(&plugin::environment_key(&path))
+                    .forget_plugin_environment(&plugin::name_parts(&path).0)
                 {
                     if let Err(e) = self.persist_config() {
                         log::warn!("cannot write configuration: {e}");
@@ -3166,7 +1905,7 @@ impl App {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
-                let key = plugin::environment_key(&state.plugin.display_path);
+                let key = state.plugin.paths.name_part.clone();
                 let canonical = match &environment {
                     Some(name) => match self.config().environment_named(name) {
                         // `Default` is what an absent mapping means, so it is
@@ -3207,9 +1946,11 @@ impl App {
                 Ok(message) => {
                     // A mode that no longer paints the screen drops the picture
                     // it kept, and a mode that now wants one takes it.
-                    self.forget_stale_backdrop();
-                    if self.wants_screen_picture() && !self.backdrop_cache.ready() {
-                        self.backdrop_cache.refresh(self.desktop);
+                    self.presentation.forget_stale_backdrop();
+                    if self.presentation.wants_screen_picture()
+                        && !self.presentation.backdrop_ready()
+                    {
+                        self.presentation.refresh_backdrop();
                     }
                     ControlResponse::Notice { message }
                 }
@@ -3228,7 +1969,7 @@ impl App {
                         message: "plugin declares no variables".to_string(),
                     };
                 }
-                let path = state.plugin.vars_path();
+                let path = state.plugin.paths.vars.clone();
                 let result = crate::metadata::ensure_vars_file(&path, variables)
                     .and_then(|path| crate::metadata::read_vars(&path))
                     .and_then(|existing| {
@@ -3237,7 +1978,7 @@ impl App {
                     .and_then(|merged| crate::metadata::write_vars(&path, &merged));
                 match result {
                     Ok(()) => {
-                        let name = self.states_mut()[index].plugin.name.clone();
+                        let name = self.states()[index].plugin.name().to_string();
                         let message = format!("variables saved for {name}");
                         logging::plugin_log(
                             &self.states()[index].plugin.id,
@@ -3250,11 +1991,16 @@ impl App {
                     Err(message) => ControlResponse::Error { message },
                 }
             }
-            ControlRequest::Preview { plugin } => match self.preview_png(&plugin) {
-                Ok((png, width, height)) => ControlResponse::Preview { png, width, height },
-                Err(message) => ControlResponse::Error { message },
-            },
-            ControlRequest::OpenSettings => self.open_settings_window(target),
+            ControlRequest::Preview { plugin } => {
+                match self.presentation.preview_png(&self.host, &plugin) {
+                    Ok((png, width, height)) => ControlResponse::Preview { png, width, height },
+                    Err(message) => ControlResponse::Error { message },
+                }
+            }
+            ControlRequest::OpenSettings => {
+                self.presentation
+                    .open_settings_at(target, self.control.as_ref(), None, None)
+            }
             ControlRequest::SettingsPage { plugin, tab } => {
                 // The window process names no place; the tray's pending hint
                 // says where the click that opened it pointed.
@@ -3305,7 +2051,10 @@ impl App {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
-                let Some(model) = self.menu_model(index) else {
+                let Some(model) =
+                    self.presentation
+                        .model(&self.host, self.control.is_some(), index)
+                else {
                     return ControlResponse::Error {
                         message: "the menu cannot be built".to_string(),
                     };
@@ -3314,13 +2063,13 @@ impl App {
                 // them: it was stored in logical pixels, which is what the tray
                 // host and the Wayland surfaces speak.
                 let anchor = self
-                    .menu_anchors
-                    .get(&index)
+                    .presentation
+                    .menu_anchor(index)
                     .map(|anchor| {
                         if device_pixels {
-                            anchor.scaled(self.monitor_factor)
+                            anchor.scaled(self.presentation.monitor_factor())
                         } else {
-                            *anchor
+                            anchor
                         }
                     })
                     .unwrap_or(menu::html::MenuAnchor::Tray {
@@ -3336,8 +2085,8 @@ impl App {
                     &self.states()[index].plugin,
                     &model.nodes,
                     anchor,
-                    self.theme,
-                    self.scale,
+                    self.presentation.theme(),
+                    self.presentation.scale(),
                     self.config().menu_scale,
                     opaque,
                     crate::webview::system_font_px(),
@@ -3347,22 +2096,27 @@ impl App {
                 );
                 ControlResponse::MenuHtml { html }
             }
-            ControlRequest::Trigger { action } => match self.resolve_trigger(&action) {
-                Some(id) => match self.actions.get(&id).cloned() {
-                    Some(click) => {
-                        self.dispatch(target, click);
-                        ControlResponse::Ok
-                    }
-                    None => ControlResponse::Error {
-                        message: format!("{action:?} names no action"),
+            ControlRequest::Trigger { action } => {
+                match self
+                    .presentation
+                    .resolve_trigger(&self.host, self.control.is_some(), &action)
+                {
+                    Some(id) => match self.presentation.action(&id) {
+                        Some(click) => {
+                            self.dispatch(target, click);
+                            ControlResponse::Ok
+                        }
+                        None => ControlResponse::Error {
+                            message: format!("{action:?} names no action"),
+                        },
                     },
-                },
-                None => ControlResponse::Error {
-                    message: format!(
+                    None => ControlResponse::Error {
+                        message: format!(
                         "no action named {action:?}: pass an action id, or <plugin>:<row title>"
                     ),
-                },
-            },
+                    },
+                }
+            }
             ControlRequest::Url { url } => {
                 // The tray's own record of what arrived, before it is judged:
                 // the client that sent it may have had no console, and the
@@ -3444,22 +2198,22 @@ impl App {
                 },
             },
             ControlRequest::MenuBackdrop { monitor } => {
-                if self.wants_screen_picture() && !self.backdrop_cache.ready() {
+                if self.presentation.wants_screen_picture() && !self.presentation.backdrop_ready() {
                     // The grab for this menu is in flight (or was never asked
                     // for): wait for it rather than answer "no picture" while
                     // the menu is already opening. Bounded, because the portal
                     // may be waiting for the person to allow it.
-                    self.backdrop_cache.refresh(self.desktop);
+                    self.presentation.refresh_backdrop();
                     let waited = self
-                        .backdrop_cache
-                        .wait_ready(std::time::Duration::from_millis(900));
+                        .presentation
+                        .wait_backdrop(std::time::Duration::from_millis(900));
                     if !waited {
                         log::debug!("no screen picture after 900 ms; the menu opens transparent");
                     }
                 }
                 ControlResponse::Backdrop {
-                    uri: if self.wants_screen_picture() {
-                        self.backdrop_cache.uri(monitor, 640)
+                    uri: if self.presentation.wants_screen_picture() {
+                        self.presentation.backdrop_uri(monitor, 640)
                     } else {
                         None
                     },
@@ -3479,7 +2233,10 @@ impl App {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
-                let Some(model) = self.menu_model(index) else {
+                let Some(model) =
+                    self.presentation
+                        .model(&self.host, self.control.is_some(), index)
+                else {
                     return ControlResponse::Error {
                         message: "the menu cannot be built".to_string(),
                     };
@@ -3487,11 +2244,11 @@ impl App {
                 ControlResponse::Rows {
                     rows: menu::html::body(
                         &model.nodes,
-                        self.theme,
-                        self.scale,
+                        self.presentation.theme(),
+                        self.presentation.scale(),
                         self.config().hide_empty_icon_column,
                     ),
-                    dark: self.theme.is_dark(),
+                    dark: self.presentation.theme().is_dark(),
                 }
             }
             ControlRequest::MenuEvent { plugin, message } => {
@@ -3555,19 +2312,14 @@ impl App {
                         message: "menu_renderer is native".to_string(),
                     };
                 }
-                if self.rich_menu_failures.contains(&index) {
+                if self.presentation.rich_menu_failed(index) {
                     return ControlResponse::Error {
                         message: "cannot open the rich menu".to_string(),
                     };
                 }
-                let Some(model) = self.menu_model(index) else {
-                    return ControlResponse::Error {
-                        message: "cannot build the menu".to_string(),
-                    };
-                };
-                let anchor = self.anchor(index, None);
-                self.show_rich_menu(target, index, &model, anchor);
-                if self.menu_popups.contains_key(&index) {
+                self.presentation
+                    .present_menu_at_icon(&self.host, target, index);
+                if self.presentation.has_popup(index) {
                     ControlResponse::Ok
                 } else {
                     ControlResponse::Error {
@@ -3603,24 +2355,18 @@ impl App {
         self.store.save(next)?;
         logging::set_level(&self.config().log_level);
         self.warn_about_rich_availability();
-        self.scale =
-            crate::tray::render::scale_for(Some(self.monitor_scale), self.config().tray_scale);
+        let scale = crate::tray::render::scale_for(
+            Some(self.presentation.monitor_scale()),
+            self.config().tray_scale,
+        );
+        self.presentation
+            .set_scale(scale, self.presentation.monitor_scale());
         self.reload_plugins();
         // The scales are part of what is drawn: re-render every icon, and let
-        // the next menu be built with the new menu_scale.
-        for index in 0..self.states().len() {
-            if let Some(slot) = self.menu_signatures.get_mut(index) {
-                *slot = 0;
-            }
-            self.update_tray(index);
-        }
-        for index in self.menu_popups.keys().copied().collect::<Vec<_>>() {
-            self.close_menu(index);
-        }
-        // The app's own icon is drawn at the same scale, so it is rebuilt too.
-        self.app_tray = None;
-        self.app_menu_key = None;
-        self.update_app_tray();
+        // the next menu be built with the new menu_scale. The app's own icon is
+        // drawn at the same scale, so it is rebuilt too.
+        self.presentation
+            .rescale(&self.host, self.control.is_some());
         if startup_wanted != previous_startup {
             crate::autostart::set_enabled(startup_wanted).map_err(|e| {
                 format!(
@@ -3649,54 +2395,7 @@ impl App {
         log::info!("{message}");
         Ok(message)
     }
-
-    fn preview_png(&self, id: &str) -> Result<(Vec<u8>, u32, u32), String> {
-        let Some(state) = self.states().iter().find(|state| state.plugin.id == id) else {
-            return Err(format!("unknown plugin: {id}"));
-        };
-        let Some(line) = state.current_header() else {
-            return Err("no current header".to_string());
-        };
-        // The preview is what the tray shows: one glyph on a compact item, the
-        // line with its text where the item carries a title.
-        let compact = crate::tray::compact_items(self.config());
-        let slot = if compact {
-            (22.0 * self.scale).round().max(1.0) as u32
-        } else {
-            (15.0 * self.scale).round().max(1.0) as u32
-        };
-        let view = crate::present::row(
-            line,
-            &crate::present::tray_context(
-                self.theme,
-                self.scale,
-                Some(state.plugin.working_dir()),
-                slot,
-                &state.plugin.id,
-            ),
-        );
-        let image = if compact {
-            crate::tray::render::compact_image(&view, self.theme, self.scale)
-        } else {
-            crate::tray::render::render_line(&view, self.theme, self.scale).map(|r| r.image)
-        };
-        let image = image.ok_or_else(|| "empty tray line".to_string())?;
-        let width = image.width();
-        let height = image.height();
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(image)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .map_err(|e| format!("cannot encode preview: {e}"))?;
-        Ok((bytes, width, height))
-    }
 }
-
-/// How long after the menu is presented a focus loss is treated as our own
-/// window mapping rather than the user clicking elsewhere.
-const FOCUS_GUARD: Duration = Duration::from_millis(400);
 
 /// Characters kept from one rendered string in a snapshot.
 const SNAPSHOT_LINE_LIMIT: usize = 1024;
@@ -3902,7 +2601,7 @@ fn bounded_run(run: &scheduler::LastRun) -> scheduler::LastRun {
     bounded
 }
 
-fn click_policy(refresh_on_open: bool, header_action: bool) -> (bool, bool) {
+pub(crate) fn click_policy(refresh_on_open: bool, header_action: bool) -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
         let _ = refresh_on_open;
@@ -4250,7 +2949,13 @@ pub fn run(
                 else {
                     return;
                 };
-                app.settle_run(index, event_loop);
+                app.presentation.settle(
+                    &app.host,
+                    app.control.as_ref(),
+                    app.control.is_some(),
+                    event_loop,
+                    index,
+                );
             }
             Event::UserEvent(UserEvent::StreamFrame {
                 plugin,
@@ -4265,7 +2970,13 @@ pub fn run(
                 else {
                     return;
                 };
-                app.settle_run(index, event_loop);
+                app.presentation.settle(
+                    &app.host,
+                    app.control.as_ref(),
+                    app.control.is_some(),
+                    event_loop,
+                    index,
+                );
             }
             Event::UserEvent(UserEvent::StreamEnded {
                 plugin,
@@ -4284,7 +2995,13 @@ pub fn run(
                 ) else {
                     return;
                 };
-                app.settle_run(index, event_loop);
+                app.presentation.settle(
+                    &app.host,
+                    app.control.as_ref(),
+                    app.control.is_some(),
+                    event_loop,
+                    index,
+                );
             }
             Event::UserEvent(UserEvent::Refresh { plugin, reason }) => {
                 match app.host.position(&plugin) {
@@ -4293,21 +3010,18 @@ pub fn run(
                 }
             }
             Event::UserEvent(UserEvent::PortalShortcut(chord)) => {
-                let action_id = app
-                    .hotkeys
-                    .as_ref()
-                    .and_then(|registry| registry.action_for_chord(&chord));
-                match action_id.and_then(|id| app.actions.get(&id).cloned()) {
+                let action_id = app.presentation.action_for_chord(&chord);
+                match action_id.and_then(|id| app.presentation.action(&id)) {
                     Some(action) => app.dispatch(event_loop, action),
                     None => log::debug!("portal shortcut {chord} has no action"),
                 }
             }
             Event::UserEvent(UserEvent::Hotkey(id)) => {
-                let Some(action_id) = app.hotkeys.as_ref().and_then(|r| r.action_for(id)) else {
+                let Some(action_id) = app.presentation.action_for(id) else {
                     log::debug!("global shortcut {id} has no registration");
                     return;
                 };
-                match app.actions.get(&action_id).cloned() {
+                match app.presentation.action(&action_id) {
                     Some(action) => app.dispatch(event_loop, action),
                     None => log::debug!("global shortcut {action_id} has no action"),
                 }
@@ -4380,67 +3094,27 @@ pub fn run(
                 }
             }
             Event::UserEvent(UserEvent::OpenWebView { plugin, request }) => {
-                app.open_webview(event_loop, plugin, request);
+                app.presentation
+                    .open_webview(event_loop, &app.host, plugin, request);
             }
             Event::UserEvent(UserEvent::WebviewIpc { plugin, message }) => {
                 app.on_webview_ipc(event_loop, &plugin, &message);
             }
             Event::UserEvent(UserEvent::WebviewZoom { plugin }) => {
-                if let Some(document) = app.documents.get(&plugin) {
-                    crate::webview::apply_zoom(document);
-                }
+                app.presentation.apply_document_zoom(&plugin);
             }
             Event::WindowEvent {
                 window_id, event, ..
-            } => app.on_window_event(window_id, event),
+            } => app.presentation.on_window_event(window_id, event),
             Event::UserEvent(UserEvent::MenuProcessEnded { plugin }) => {
-                let Some(index) = app
-                    .states()
-                    .iter()
-                    .position(|state| state.plugin.id == plugin)
-                else {
-                    return;
-                };
                 // A process spawned since is a different menu and stays. An
                 // entry whose process is gone can never be presented again, so
                 // keeping it would silently eat every later click.
-                let stale = app
-                    .menu_popups
-                    .get_mut(&index)
-                    .is_some_and(|menu| !menu.reusable() && !menu.is_visible());
-                if stale {
-                    app.menu_popups.remove(&index);
-                    if let Some(spec) = app.menu_specs.remove(&index) {
-                        let _ = std::fs::remove_file(spec);
-                    }
-                }
+                app.presentation
+                    .forget_dead_menu_process(&app.host, &plugin);
             }
             Event::UserEvent(UserEvent::MenuProcessFailed { plugin }) => {
-                let Some(index) = app
-                    .states()
-                    .iter()
-                    .position(|state| state.plugin.id == plugin)
-                else {
-                    return;
-                };
-                if let Some(menu) = app.menu_popups.remove(&index) {
-                    drop(menu);
-                }
-                if let Some(spec) = app.menu_specs.remove(&index) {
-                    let _ = std::fs::remove_file(spec);
-                }
-                if app.rich_menu_failures.insert(index) {
-                    logging::plugin_log(
-                        &plugin,
-                        log::Level::Warn,
-                        format_args!(
-                            "the rich menu could not open here; the native menu is used from now on"
-                        ),
-                    );
-                    app.show_native_menu(index);
-                } else {
-                    log::warn!("no menu could be shown for {plugin}");
-                }
+                app.presentation.menu_process_failed(&app.host, &plugin);
             }
             Event::UserEvent(UserEvent::Control { request, reply }) => {
                 // A chooser can stay open for minutes, so it runs off this
@@ -4504,7 +3178,7 @@ pub fn run(
 /// macOS and Windows tray reports device pixels, a Wayland host reports logical
 /// ones — and `page_device_pixels` which frame the page lays out in. This is the
 /// single place that reconciles them.
-fn page_anchor(
+pub(crate) fn page_anchor(
     anchor: crate::webview::Anchor,
     monitor: (f64, f64, f64, f64),
     factor: f64,
@@ -4570,7 +3244,7 @@ fn page_anchor(
 ///
 /// Only rows with an action answer: a `--trigger` that hit a label with nothing
 /// behind it would report success and do nothing.
-fn entry_named(nodes: &[menu::MenuNode], needle: &str) -> Option<String> {
+pub(crate) fn entry_named(nodes: &[menu::MenuNode], needle: &str) -> Option<String> {
     let needle = needle.to_lowercase();
     for node in nodes {
         match node {
@@ -4603,7 +3277,7 @@ fn known_plugin_keys(config: &Config, disabled: &[plugin::DisabledPlugin]) -> Ha
     every.overrides.clear();
     plugin::discover(&every)
         .iter()
-        .map(|plugin| plugin::environment_key(&plugin.display_path))
+        .map(|plugin| plugin.paths.name_part.clone())
         .chain(disabled.iter().map(|plugin| plugin.name_part.clone()))
         .collect()
 }
@@ -4663,7 +3337,7 @@ mod tests {
         };
         let discovered: Vec<String> = plugin::discover(&config)
             .into_iter()
-            .map(|plugin| plugin.name)
+            .map(|plugin| plugin.name().to_string())
             .collect();
         assert_eq!(discovered, ["kept"], "the override hides `hidden`");
         let keys = known_plugin_keys(&config, &[]);

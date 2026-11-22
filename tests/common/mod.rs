@@ -76,14 +76,21 @@ pub fn plugin_with(
     metadata: Metadata,
 ) -> Plugin {
     let entry = PathBuf::from(id);
+    let id = trayscripter::plugin::PluginId::from_path(&entry);
+    let mut paths = trayscripter::plugin::PluginPaths::new(
+        &id,
+        entry.clone(),
+        entry,
+        root.to_path_buf(),
+        None,
+        &metadata,
+    );
+    paths.name = name.to_string();
+    paths.interval = interval;
     Plugin {
-        id: id.to_string(),
-        name: name.to_string(),
-        entry: entry.clone(),
-        display_path: entry,
+        id,
+        paths,
         bundle: None,
-        root: root.to_path_buf(),
-        interval,
         metadata,
     }
 }

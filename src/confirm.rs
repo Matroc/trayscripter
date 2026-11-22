@@ -61,7 +61,7 @@ pub struct ConfirmationSummary {
     /// The file name that will be created (not for `Variables`).
     pub name: String,
     /// The plugin whose run the variables affect (`Variables` only).
-    pub plugin: Option<String>,
+    pub plugin: Option<crate::plugin::PluginId>,
     /// The http(s) source; `None` when the code came with the link.
     pub source: Option<String>,
     /// A plugin already sits at `name`.

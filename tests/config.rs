@@ -168,7 +168,7 @@ fn discover_uses_configured_root() {
     };
     let plugins = plugin::discover(&config);
     assert_eq!(plugins.len(), 1);
-    assert_eq!(plugins[0].name, "a");
+    assert_eq!(plugins[0].name(), "a");
 }
 
 #[test]
