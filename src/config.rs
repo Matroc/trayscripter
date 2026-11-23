@@ -38,8 +38,8 @@ pub struct Config {
     /// default environment.
     pub plugin_environments: BTreeMap<String, String>,
     /// The host command that opens a window for a `terminal=true` action. Must
-    /// contain `{launcher}`; `{cwd}` is optional. An `osascript` line runs
-    /// `presentation_script` as AppleScript.
+    /// name `{script}`, the body file written for that window; `{cwd}` is
+    /// optional. An `osascript` line runs `presentation_script` as AppleScript.
     pub presentation_command: String,
     /// The body that window runs, as a template. `{run}` is the environment
     /// command line, so presentation wraps environment.
@@ -70,6 +70,9 @@ pub struct Config {
     /// asking again. Compared case-insensitively.
     pub refresh_env_allowed: Vec<String>,
     pub overrides: Vec<Override>,
+    /// The errors a load found and could not repair. Not part of the file.
+    #[serde(skip)]
+    pub problems: Vec<Problem>,
 }
 
 /// A named place a script runs: the environment pair and the pair its `bash=`
@@ -79,14 +82,15 @@ pub struct Config {
 pub struct Environment {
     #[serde(default)]
     pub name: String,
-    /// The argv templates that start the body, separated by `;` and tried in
-    /// order. Empty runs the launcher directly. `{stdin}` gives the body to the
-    /// child on stdin instead of naming a file.
+    /// The argv templates that start the body file, separated by `;` and tried
+    /// in order. `{script}` names that file; a template that omits it leaves
+    /// the body unread, which the audit reports. Empty runs the body directly.
     #[serde(default = "crate::platform::default_environment_command")]
     pub command: String,
-    /// The body that starts a plugin or a `bash=` action, as a template. It
-    /// decides where the script runs: the local shell, MSYS2, WSL2, a
-    /// container, a remote host.
+    /// The body that runs the plugin, as a template: it decides where the
+    /// plugin runs — the local shell, MSYS2, WSL2, a container, a remote host.
+    /// It names the plugin with `{plugin}`, its directory with `{plugin_dir}`,
+    /// and its arguments with `{args}`.
     #[serde(default = "crate::platform::default_environment_script")]
     pub script: String,
     /// Directories prepended to a script process's `PATH`, separated by `;` on
@@ -94,7 +98,7 @@ pub struct Environment {
     /// usual Unix tools, which live in an MSYS2 or Git-for-Windows `usr\bin`;
     /// naming that directory here keeps it out of the tray's own `PATH`, where
     /// it would shadow Windows' `find.exe` and `sort.exe`.
-    #[serde(default)]
+    #[serde(default = "crate::platform::default_environment_path")]
     pub path: String,
     /// Variables exported on top of the built-in set.
     #[serde(default)]
@@ -142,7 +146,7 @@ impl Environment {
             name: DEFAULT_ENVIRONMENT_NAME.to_string(),
             command: crate::platform::default_environment_command(),
             script: crate::platform::default_environment_script(),
-            path: String::new(),
+            path: crate::platform::default_environment_path(),
             vars: Vec::new(),
             action_uses_environment: true,
             action_command: String::new(),
@@ -260,6 +264,21 @@ impl Config {
         }
     }
 
+    /// The first reason the environment a plugin would use cannot run
+    /// anything, or `None` when it is sound.
+    ///
+    /// A plugin whose environment is broken is blocked rather than run: the
+    /// entry stays in the file so the page can show it, and no run starts in
+    /// it. A *missing* environment is not broken: that mapping falls back to
+    /// `Default`, which is what a deleted entry means.
+    pub fn environment_problem(&self, name: Option<&str>) -> Option<Problem> {
+        let entry = name
+            .and_then(|name| self.environment_named(name))
+            .or_else(|| self.environments.iter().find(|entry| entry.is_default()))
+            .or_else(|| self.environments.first())?;
+        environment_errors(entry).into_iter().next()
+    }
+
     /// The environment name a plugin's key was mapped to.
     pub fn plugin_environment(&self, key: &str) -> Option<&str> {
         let name = self.plugin_environments.get(key)?.trim();
@@ -310,71 +329,116 @@ impl Config {
     pub fn forget_plugin_environment(&mut self, key: &str) -> bool {
         self.plugin_environments.remove(key).is_some()
     }
+}
 
-    /// Check every launch template: a placeholder that is unknown, misspelled
-    /// or from the other layer is reported before a plugin runs.
-    pub fn validate_templates(&self) -> Result<(), String> {
-        use crate::exec::Context;
-        // The first entry is the default, so it carries the reserved name and
-        // the later ones must be usable as names.
-        if self
-            .environments
-            .first()
-            .is_some_and(|entry| !entry.is_default())
-        {
-            return Err(format!(
-                "the first environment must be named {DEFAULT_ENVIRONMENT_NAME:?}"
-            ));
-        }
-        for (index, entry) in self.environments.iter().enumerate().skip(1) {
-            let name = entry.name.trim();
-            if name.is_empty() {
-                return Err("an environment needs a name".to_string());
-            }
-            if name.chars().count() > MAX_ENVIRONMENT_NAME {
-                return Err(format!("an environment name is too long: {name}"));
-            }
-            if name.chars().any(char::is_control) {
-                return Err(format!(
-                    "an environment name must not contain control characters: {name:?}"
-                ));
-            }
-            if entry.is_default() {
-                return Err(format!(
-                    "{DEFAULT_ENVIRONMENT_NAME:?} is a reserved environment name"
-                ));
-            }
-            let earlier = &self.environments[..index];
-            if earlier
-                .iter()
-                .any(|other| other.name.trim().eq_ignore_ascii_case(name))
-            {
-                return Err(format!("environment names must be unique: {name}"));
+/// Apply `fresh` over `existing`, leaving every item that already says the
+/// same thing untouched.
+fn merge_document(existing: &mut toml_edit::DocumentMut, fresh: &toml_edit::DocumentMut) {
+    for (key, item) in fresh.iter() {
+        match existing.get_mut(key) {
+            Some(current) => merge_item(current, item),
+            None => {
+                existing.insert(key, item.clone());
             }
         }
-        for (name, text) in [
-            ("presentation_command", &self.presentation_command),
-            ("presentation_script", &self.presentation_script),
-        ] {
-            crate::exec::validate_in(text, Context::Presentation)
-                .map_err(|e| format!("{name}: {e}"))?;
-        }
-        if !self.presentation_command.contains("{launcher}") {
-            return Err("presentation_command must contain {launcher}".to_string());
-        }
-        for entry in &self.environments {
-            for (field, text) in [
-                ("command", &entry.command),
-                ("script", &entry.script),
-                ("action_command", &entry.action_command),
-                ("action_script", &entry.action_script),
-            ] {
-                crate::exec::validate_in(text, Context::Environment)
-                    .map_err(|e| format!("environment {:?}: {field}: {e}", entry.name))?;
-            }
-        }
-        Ok(())
     }
+}
+
+/// Merge one item: the same text is kept as it is, a table merges key by key so
+/// a setting outside the table keeps its own formatting, and an array of tables
+/// is taken as a whole.
+fn merge_item(existing: &mut toml_edit::Item, fresh: &toml_edit::Item) {
+    if items_equal(existing, fresh) {
+        return;
+    }
+    match (existing, fresh) {
+        (toml_edit::Item::Table(current), toml_edit::Item::Table(next)) => {
+            let stale: Vec<String> = current
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .filter(|key| next.get(key).is_none())
+                .collect();
+            for key in stale {
+                current.remove(&key);
+            }
+            for (key, item) in next.iter() {
+                match current.get_mut(key) {
+                    Some(current) => merge_item(current, item),
+                    None => {
+                        current.insert(key, item.clone());
+                    }
+                }
+            }
+        }
+        (toml_edit::Item::Value(current), toml_edit::Item::Value(next)) => {
+            let mut next = next.clone();
+            // A changed scalar keeps where it sat on its line.
+            *next.decor_mut() = current.decor().clone();
+            *current = next;
+        }
+        (existing, fresh) => *existing = fresh.clone(),
+    }
+}
+
+/// Whether two items say the same thing, whatever shape they are written in:
+/// `[plugin_environments]` and `plugin_environments = {}` are the same setting.
+fn items_equal(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
+    match (a.as_table_like(), b.as_table_like()) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, item)| right.get(key).is_some_and(|other| items_equal(item, other)))
+        }
+        _ => a.to_string().trim() == b.to_string().trim(),
+    }
+}
+
+/// One thing wrong with a configuration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Problem {
+    /// The setting or entry it is about.
+    pub key: String,
+    /// The sentence the page shows.
+    pub message: String,
+}
+
+/// What a configuration is wrong about, split by what can be done.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Audit {
+    /// A value that can be replaced and still be sane; the load replaces it.
+    pub errors: Vec<Problem>,
+    /// A value the load replaces with the platform default.
+    pub repairs: Vec<Problem>,
+}
+
+/// Every template of `entry` that cannot be rendered, with the layer it
+/// belongs to in the key: these are errors, never repairs, because replacing a
+/// template changes where the user's plugins run.
+fn environment_errors(entry: &Environment) -> Vec<Problem> {
+    let mut errors = Vec::new();
+    for (field, text, context) in [
+        ("command", &entry.command, crate::exec::Context::Command),
+        ("script", &entry.script, crate::exec::Context::Body),
+        (
+            "action_command",
+            &entry.action_command,
+            crate::exec::Context::Command,
+        ),
+        (
+            "action_script",
+            &entry.action_script,
+            crate::exec::Context::Body,
+        ),
+    ] {
+        if let Err(e) = crate::exec::validate_in(text, context) {
+            errors.push(Problem {
+                key: format!("environments.{}.{field}", entry.name),
+                message: format!("environment {:?}: {field}: {e}", entry.name),
+            });
+        }
+    }
+    errors
 }
 
 /// `value` unless it is blank, in which case `fallback`.
@@ -383,49 +447,6 @@ fn non_empty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
         fallback
     } else {
         value
-    }
-}
-
-/// Validate and repair an environment's four templates: a bad command or body
-/// becomes the platform default, a bad action template becomes empty (inherit).
-fn repair_environment(
-    label: &str,
-    command: &mut String,
-    script: &mut String,
-    action_command: &mut String,
-    action_script: &mut String,
-) {
-    let platform = Environment::default_entry();
-    for (field, value, fallback) in [
-        ("command", command, platform.command),
-        ("script", script, platform.script),
-        ("action_command", action_command, String::new()),
-        ("action_script", action_script, String::new()),
-    ] {
-        if let Err(e) = crate::exec::validate_in(value, crate::exec::Context::Environment) {
-            log::warn!("{label}: {field}: {e}; using {fallback:?}");
-            *value = fallback;
-        }
-    }
-}
-
-/// The presentation pair, which is not per environment.
-fn repair_presentation(label: &str, command: &mut String, script: &mut String) {
-    let platform_command = crate::platform::default_presentation_command();
-    let platform_script = crate::platform::default_presentation_script();
-    if let Err(e) = crate::exec::validate_in(command, crate::exec::Context::Presentation) {
-        log::warn!("{label}: presentation_command: {e}; using {platform_command:?}");
-        *command = platform_command.clone();
-    }
-    if let Err(e) = crate::exec::validate_in(script, crate::exec::Context::Presentation) {
-        log::warn!("{label}: presentation_script: {e}; using {platform_script:?}");
-        *script = platform_script;
-    }
-    if !command.contains("{launcher}") {
-        log::warn!(
-            "{label}: presentation_command must contain {{launcher}}; using {platform_command:?}"
-        );
-        *command = platform_command;
     }
 }
 
@@ -455,6 +476,7 @@ impl Default for Config {
             webview_devtools: false,
             refresh_env_allowed: Vec::new(),
             overrides: Vec::new(),
+            problems: Vec::new(),
         }
     }
 }
@@ -471,15 +493,15 @@ pub struct Override {
 /// dropped here; `Config::normalize` reports it once when the configuration is
 /// loaded.
 pub struct Overrides {
-    compiled: Vec<(globset::GlobMatcher, Option<bool>)>,
+    compiled: Vec<(crate::glob::Glob, Option<bool>)>,
 }
 
 impl Overrides {
     pub fn new(overrides: &[Override]) -> Self {
         let compiled = overrides
             .iter()
-            .filter_map(|over| match globset::Glob::new(&over.path) {
-                Ok(glob) => Some((glob.compile_matcher(), over.enabled)),
+            .filter_map(|over| match crate::glob::Glob::new(&over.path) {
+                Ok(glob) => Some((glob, over.enabled)),
                 Err(_) => None,
             })
             .collect();
@@ -490,7 +512,7 @@ impl Overrides {
         let relative = relative.to_string_lossy().replace('\\', "/");
         let mut enabled = true;
         for (matcher, value) in &self.compiled {
-            if matcher.is_match(canonical) || matcher.is_match(&relative) {
+            if matcher.is_match(canonical) || matcher.is_match_str(&relative) {
                 if let Some(value) = value {
                     enabled = *value;
                 }
@@ -535,28 +557,82 @@ impl Config {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let document: toml::Value = toml::from_str(&text)
-            .with_context(|| format!("invalid configuration file {}", path.display()))?;
-        let config: Config = document
-            .try_into()
+        let config: Config = toml_edit::de::from_str(&text)
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
         Ok(config)
     }
 
-    /// Write the configuration as TOML, replacing the file atomically.
+    /// Write the configuration, replacing the file atomically.
+    ///
+    /// An existing file is edited rather than regenerated: every setting whose
+    /// value did not change keeps its text, its spacing and its comment, and
+    /// the top comment block survives a save that touched one key. An entry of
+    /// `[[environments]]` or `[[overrides]]` that changed is written fresh,
+    /// because an array of tables has no identity to match entries by.
     pub fn write_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             crate::fsutil::create_private_dir(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_file_name(".config.toml.tmp");
+        // The pretty form: tables as `[table]` sections and an array of tables
+        // as `[[table]]` entries, which is what a reader edits by hand.
+        let fresh = toml_edit::ser::to_string_pretty(self)?
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| anyhow::anyhow!("cannot encode the configuration: {e}"))?;
+        let mut document = match std::fs::read_to_string(path) {
+            Ok(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("invalid configuration file {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("cannot read configuration file {}", path.display())))
+            }
+        };
+        merge_document(&mut document, &fresh);
+        let text = document.to_string();
+        // One name per write: two saves into the same directory at once — the
+        // settings window and a test — must not share a temporary file.
+        static SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "config.toml".to_string());
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}-{}.tmp",
+            std::process::id(),
+            SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         crate::fsutil::write_private(&tmp, text.as_bytes())
             .with_context(|| format!("cannot write {}", tmp.display()))?;
         std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
     }
 
+    /// Every problem this configuration has: what a load can repair, and what
+    /// only the reader can.
+    ///
+    /// The repairs are the work [`Config::repair`] would do, run on a copy, so
+    /// the page and the load cannot disagree about what is wrong. The errors
+    /// are read first: a repair that drops an entry would otherwise hide why.
+    pub fn audit(&self) -> Audit {
+        let mut probe = self.clone();
+        let errors = probe.errors();
+        let repairs = probe.repair();
+        Audit { errors, repairs }
+    }
+
+    /// Apply every repair, logging each one, and keep the errors that remain.
     pub fn normalize(&mut self) {
+        let repairs = self.repair();
+        for problem in &repairs {
+            log::warn!("{}: {}", problem.key, problem.message);
+        }
+        self.problems = self.errors();
+    }
+
+    /// Replace what can be replaced, answering what was replaced.
+    fn repair(&mut self) -> Vec<Problem> {
+        let mut repairs: Vec<Problem> = Vec::new();
         for dir in &mut self.plugin_dirs {
             *dir = expand_path(dir);
         }
@@ -564,24 +640,24 @@ impl Config {
             self.plugin_dirs = vec![crate::platform::default_plugin_dir()];
         }
         if !self.settings_scale.is_finite() || self.settings_scale <= 0.0 {
-            log::warn!(
-                "settings_scale must be positive, got {}; using 1.0",
-                self.settings_scale
-            );
+            repairs.push(Problem {
+                key: "settings_scale".to_string(),
+                message: format!("must be positive, got {}; using 1.0", self.settings_scale),
+            });
             self.settings_scale = 1.0;
         }
         if !self.menu_scale.is_finite() || self.menu_scale <= 0.0 {
-            log::warn!(
-                "menu_scale must be positive, got {}; using 1.0",
-                self.menu_scale
-            );
+            repairs.push(Problem {
+                key: "menu_scale".to_string(),
+                message: format!("must be positive, got {}; using 1.0", self.menu_scale),
+            });
             self.menu_scale = 1.0;
         }
         if !self.tray_scale.is_finite() || self.tray_scale <= 0.0 {
-            log::warn!(
-                "tray_scale must be positive, got {}; using 1.0",
-                self.tray_scale
-            );
+            repairs.push(Problem {
+                key: "tray_scale".to_string(),
+                message: format!("must be positive, got {}; using 1.0", self.tray_scale),
+            });
             self.tray_scale = 1.0;
         }
         // An environment is named, so a name the page and the mapping can both
@@ -600,17 +676,20 @@ impl Config {
                 None
             };
             if let Some(reason) = problem {
-                log::warn!("environment {:?}: {reason}; ignored", entry.name);
+                repairs.push(Problem {
+                    key: format!("environments.{}", entry.name),
+                    message: format!("{reason}; ignored"),
+                });
                 continue;
             }
             if kept
                 .iter()
                 .any(|other| other.name.eq_ignore_ascii_case(&entry.name))
             {
-                log::warn!(
-                    "environment {:?} appears more than once; keeping the first",
-                    entry.name
-                );
+                repairs.push(Problem {
+                    key: format!("environments.{}", entry.name),
+                    message: "appears more than once; keeping the first".to_string(),
+                });
                 continue;
             }
             kept.push(entry);
@@ -636,30 +715,18 @@ impl Config {
         }
         if !kept.iter().any(Environment::is_default) {
             kept.insert(0, Environment::default_entry());
-            log::warn!("no Default environment; added one");
+            repairs.push(Problem {
+                key: "environments".to_string(),
+                message: "no Default environment; added one".to_string(),
+            });
         }
         if let Some(index) = kept.iter().position(Environment::is_default) {
             let entry = kept.remove(index);
             kept.insert(0, entry);
         }
         self.environments = kept;
-        // A template with an unknown placeholder cannot run a plugin, so a bad
-        // one falls back to the platform default instead of failing every run
-        // with the same error.
-        repair_presentation(
-            DEFAULT_ENVIRONMENT_NAME,
-            &mut self.presentation_command,
-            &mut self.presentation_script,
-        );
-        for entry in &mut self.environments {
-            repair_environment(
-                &entry.name,
-                &mut entry.command,
-                &mut entry.script,
-                &mut entry.action_command,
-                &mut entry.action_script,
-            );
-        }
+        // Templates are left as written: `audit` reports an unknown
+        // placeholder as an error, and a broken environment runs nothing.
         // A mapping names an environment that has to exist: one that does not
         // is reported once and leaves the plugin in the default, and the
         // default itself is what an absent mapping means.
@@ -674,77 +741,194 @@ impl Config {
                 continue;
             }
             if self.environment_named(&value).is_none() {
-                log::warn!(
-                    "plugin_environments: {key}: environment {value:?} does not exist; the default is used"
-                );
+                repairs.push(Problem {
+                    key: format!("plugin_environments.{key}"),
+                    message: format!("environment {value:?} does not exist; the default is used"),
+                });
                 continue;
             }
             mappings.insert(key, value);
         }
         self.plugin_environments = mappings;
         if self.timeout_secs == 0 {
-            log::warn!("timeout_secs must be positive; using 120");
+            repairs.push(Problem {
+                key: "timeout_secs".to_string(),
+                message: "must be positive; using 120".to_string(),
+            });
             self.timeout_secs = 120;
         } else if self.timeout_secs > 86_400 {
-            log::warn!("timeout_secs is too large; using 86400");
+            repairs.push(Problem {
+                key: "timeout_secs".to_string(),
+                message: "is too large; using 86400".to_string(),
+            });
             self.timeout_secs = 86_400;
         }
         self.menu_shadow = self.menu_shadow.trim().to_ascii_lowercase();
         if !valid_menu_shadow(&self.menu_shadow) {
-            log::warn!(
-                "menu_shadow must be auto, on or off, got {:?}; using auto",
-                self.menu_shadow
-            );
+            repairs.push(Problem {
+                key: "menu_shadow".to_string(),
+                message: format!(
+                    "must be auto, on or off, got {:?}; using auto",
+                    self.menu_shadow
+                ),
+            });
             self.menu_shadow = "auto".to_string();
         }
         self.menu_backdrop = self.menu_backdrop.trim().to_ascii_lowercase();
         if !valid_menu_backdrop(&self.menu_backdrop) {
-            log::warn!(
-                "menu_backdrop must be auto, screenshot or transparent, got {:?}; using auto",
-                self.menu_backdrop
-            );
+            repairs.push(Problem {
+                key: "menu_backdrop".to_string(),
+                message: format!(
+                    "must be auto, screenshot or transparent, got {:?}; using auto",
+                    self.menu_backdrop
+                ),
+            });
             self.menu_backdrop = "auto".to_string();
         }
         self.menu_surface = self.menu_surface.trim().to_ascii_lowercase();
         if !valid_menu_surface(&self.menu_surface) {
-            log::warn!(
-                "menu_surface must be auto, layer-shell, fullscreen or x11, got {:?}; using auto",
-                self.menu_surface
-            );
+            repairs.push(Problem {
+                key: "menu_surface".to_string(),
+                message: format!(
+                    "must be auto, layer-shell, fullscreen or x11, got {:?}; using auto",
+                    self.menu_surface
+                ),
+            });
             self.menu_surface = "auto".to_string();
         }
         // The surfaces a rich menu can be drawn on are Linux concepts: layer
         // shell, fullscreen and X11 are what a compositor or an X server offer.
         // Elsewhere the menu is a window of its own and the choice means nothing.
         if self.menu_surface != "auto" && !cfg!(target_os = "linux") {
-            log::warn!(
-                "menu_surface = {:?} only applies to Linux; ignored on this platform",
-                self.menu_surface
-            );
+            repairs.push(Problem {
+                key: "menu_surface".to_string(),
+                message: format!(
+                    "{:?} only applies to Linux; ignored on this platform",
+                    self.menu_surface
+                ),
+            });
         }
         self.menu_renderer = self.menu_renderer.trim().to_ascii_lowercase();
         if !valid_menu_renderer(&self.menu_renderer) {
-            log::warn!(
-                "menu_renderer must be auto, native or rich, got {:?}; using auto",
-                self.menu_renderer
-            );
+            repairs.push(Problem {
+                key: "menu_renderer".to_string(),
+                message: format!(
+                    "must be auto, native or rich, got {:?}; using auto",
+                    self.menu_renderer
+                ),
+            });
             self.menu_renderer = "auto".to_string();
         }
         for over in &self.overrides {
-            if let Err(e) = globset::Glob::new(&over.path) {
-                log::warn!("invalid override glob {}: {e}; ignored", over.path);
+            if let Err(e) = crate::glob::Glob::new(&over.path) {
+                repairs.push(Problem {
+                    key: "overrides".to_string(),
+                    message: format!("invalid override glob {}: {e}; ignored", over.path),
+                });
             }
         }
         let access = self.url_access.trim().to_ascii_lowercase();
         if valid_url_access(&access) {
             self.url_access = access;
         } else {
-            log::warn!(
-                "url_access {:?} is not all, cli, internal or off; using off",
-                self.url_access
-            );
+            repairs.push(Problem {
+                key: "url_access".to_string(),
+                message: format!(
+                    "{:?} is not all, cli, internal or off; using off",
+                    self.url_access
+                ),
+            });
             self.url_access = "off".to_string();
         }
+        repairs
+    }
+
+    /// The problems a repair cannot fix: a template with an unknown
+    /// placeholder, an environment name that cannot be used or is reserved,
+    /// duplicate names, and a first entry that is not the default.
+    fn errors(&self) -> Vec<Problem> {
+        use crate::exec::Context;
+        let mut errors = Vec::new();
+        if self
+            .environments
+            .first()
+            .is_some_and(|entry| !entry.is_default())
+        {
+            errors.push(Problem {
+                key: "environments".to_string(),
+                message: format!(
+                    "the first environment must be named {DEFAULT_ENVIRONMENT_NAME:?}"
+                ),
+            });
+        }
+        for (index, entry) in self.environments.iter().enumerate().skip(1) {
+            let name = entry.name.trim();
+            if name.is_empty() {
+                errors.push(Problem {
+                    key: "environments".to_string(),
+                    message: "an environment needs a name".to_string(),
+                });
+                continue;
+            }
+            if name.chars().count() > MAX_ENVIRONMENT_NAME {
+                errors.push(Problem {
+                    key: format!("environments.{name}"),
+                    message: format!("an environment name is too long: {name}"),
+                });
+            }
+            if name.chars().any(char::is_control) {
+                errors.push(Problem {
+                    key: format!("environments.{name}"),
+                    message: format!(
+                        "an environment name must not contain control characters: {name:?}"
+                    ),
+                });
+            }
+            if entry.is_default() {
+                errors.push(Problem {
+                    key: format!("environments.{name}"),
+                    message: format!("{DEFAULT_ENVIRONMENT_NAME:?} is a reserved environment name"),
+                });
+            }
+            if self.environments[..index]
+                .iter()
+                .any(|other| other.name.trim().eq_ignore_ascii_case(name))
+            {
+                errors.push(Problem {
+                    key: format!("environments.{name}"),
+                    message: format!("environment names must be unique: {name}"),
+                });
+            }
+        }
+        for (name, text, context) in [
+            (
+                "presentation_command",
+                &self.presentation_command,
+                Context::PresentationCommand,
+            ),
+            (
+                "presentation_script",
+                &self.presentation_script,
+                Context::PresentationScript,
+            ),
+        ] {
+            if let Err(e) = crate::exec::validate_in(text, context) {
+                errors.push(Problem {
+                    key: name.to_string(),
+                    message: format!("{name}: {e}"),
+                });
+            }
+        }
+        if !self.presentation_command.contains("{script}") {
+            errors.push(Problem {
+                key: "presentation_command".to_string(),
+                message: "presentation_command must name the body it opens: {script}".to_string(),
+            });
+        }
+        for entry in &self.environments {
+            errors.extend(environment_errors(entry));
+        }
+        errors
     }
 
     /// Apply `--plugin-dir` overrides.

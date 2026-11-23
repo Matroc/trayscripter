@@ -76,6 +76,10 @@ pub struct PluginState {
     pub last_updated: Option<Instant>,
     pub run_seq: u64,
     pub last_run: Option<LastRun>,
+    /// Set when the environment this plugin would run in cannot run anything:
+    /// the sentence shown in its menu and on its Status tab. A blocked plugin
+    /// is never scheduled.
+    pub blocked: Option<String>,
 }
 
 impl PluginState {
@@ -97,6 +101,7 @@ impl PluginState {
             last_updated: None,
             run_seq: 0,
             last_run: None,
+            blocked: None,
         }
     }
 
@@ -114,7 +119,15 @@ impl PluginState {
     }
 
     fn now_due(&self, now: Instant) -> bool {
-        self.enabled && !self.running && self.next_due.is_some_and(|due| due <= now)
+        self.enabled
+            && !self.running
+            && self.blocked.is_none()
+            && self.next_due.is_some_and(|due| due <= now)
+    }
+
+    /// Whether the plugin cannot run because its environment is broken.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.is_some()
     }
 
     pub fn current_header(&self) -> Option<&crate::model::MenuLine> {

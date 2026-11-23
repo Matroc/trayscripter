@@ -373,10 +373,10 @@ fn run_bash_in(
             ),
         }
     }
-    let mut prepared = match (crate::exec::Environment {
+    let prepared = match (crate::exec::Environment {
         template: launch.body,
         command: launch.command,
-        script: &script,
+        plugin: &script,
         cwd: context.plugin.working_dir(),
         args: &[],
         dirs: &dirs,
@@ -402,7 +402,7 @@ fn run_bash_in(
     spec.timeout = Duration::from_secs(context.config.timeout_secs.max(1));
     crate::platform::hide_console(&mut spec.command);
 
-    let mut running = match crate::exec::spawn_launcher(&mut spec) {
+    let running = match crate::exec::spawn_launcher(&mut spec) {
         Ok(running) => running,
         Err(e) => {
             crate::logging::plugin_log(
@@ -414,9 +414,6 @@ fn run_bash_in(
         }
     };
     let pid = running.pid();
-    if let Some(body) = prepared.stdin_body.take() {
-        running.write_stdin(body.as_bytes());
-    }
     context.registry.add(pid);
     // An action is the user's own command: nothing cancels it but its timeout.
     let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -716,9 +713,9 @@ mod tests {
         let config = crate::config::Config {
             environments: vec![crate::config::Environment {
                 action_uses_environment: false,
-                action_command: "{launcher}".into(),
+                action_command: "sh {script}".into(),
                 action_script: format!(
-                    "#!/bin/sh\nprintf own > {}\nexec {{script}} {{args}}\n",
+                    "#!/bin/sh\nprintf own > {}\nexec {{plugin}} {{args}}\n",
                     crate::runner::shell_quote(&marker.to_string_lossy())
                 ),
                 ..crate::config::Environment::default_entry()

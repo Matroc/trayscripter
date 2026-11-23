@@ -59,23 +59,29 @@ The preview dialog states what will be installed (`src/settings.rs`, `confirmati
 - A red frame and the sentence `"…" is not text or an image. A plugin can run anything it ships, so install it only if you trust whoever sent you this link.` when the package holds a binary (`src/confirm.rs`, `binary_warning`).
 - **Install** and **Cancel**. A package is capped at 256 files, 8 MiB per file and 32 MiB in total; exceeding a cap refuses the install with a sentence (`src/package.rs`).
 
+## Configuration errors
+
+The settings page checks the draft before it saves. A value the program cannot run with — an unknown placeholder in a template, an environment name that is reserved or used twice, a first environment that is not `Default` — is listed beside the fields and `Save and reload` does nothing until it is fixed. A value the program can replace with a working one (a scale that is not positive, an unknown menu renderer, a mapping to an environment that no longer exists) is repaired on the way to the file, and the status line says what was written instead. The configuration file is edited, not regenerated: a setting you did not change keeps its text and its comments.
+
 ## Environments tab
 
 An environment is a named place a script runs: the runner that starts it, the body that starts it, extra `PATH` directories and variables, plus the pair a `bash=` action uses when it does not reuse the environment's own. The first entry is **Default**; it cannot be deleted and every plugin without a mapping runs there (`src/config.rs`, `Environment`). The left column lists the environments and the detail pane edits one; **Add environment** copies the default's fields as a starting point.
 
 The preset row fills all three templates for a known target: the local shell, MSYS2, Git for Windows, Cygwin, WSL2, Docker, SSH or PuTTY on the platforms that offer them (`src/settings.rs`, `environmentPresets`). Editing a field afterwards leaves the preset as custom. Recipes and the exact placeholders each target needs are in [the environments guide](environments.md).
 
+An environment that cannot run anything is never used silently: its templates are kept as written, **Save and reload** reports the placeholder that is wrong, and every plugin mapped to it stops instead of running. Such a plugin shows an error glyph in the plugin list, its menu says `not run: environment "X": …` as a disabled row, and its **Status** tab repeats the sentence in the **not run** row (`src/host/mod.rs`, `block_if_broken`; `src/menu/mod.rs`). A mapping to an environment that no longer exists is different: that falls back to **Default**.
+
 ### command
 
-The runner: argv templates separated by `;`, tried in order, with the first that starts winning. Empty runs the launcher directly. `{launcher}` names the generated wrapper script, `{launcher_dir}` and `{launcher_name}` its directory and file name, and `{stdin}` hands the body to the child on stdin instead of naming a file (`src/config.rs`, `Environment::command`; `src/exec.rs`). The default is the platform's own: `{launcher}` on Linux and macOS, and on Windows the first of Git's bash, MSYS2's bash and any `bash` on `PATH` (`src/platform/`).
+The runner: argv templates separated by `;`, tried in order, with the first that starts winning. Empty runs the body file directly. `{script}` names that file — the rendered body, written under the cache directory — and `{script_dir}`, `{script_name}`, `{script_posix}` its directory, its file name and its WSL2 form; `{script_text}` is the body itself as one quoted argument, for a command that carries it to another machine (`ssh user@host sh -c {script_text}`) (`src/config.rs`, `Environment::command`; `src/exec.rs`). The default is the platform's own: `sh {script}` on Linux and macOS, and on Windows the first of Git's bash, MSYS2's bash and any `bash` on `PATH` (`src/platform/`).
 
-A wrong value is visible at once: every plugin in that environment fails to start, and **Output & logs** shows the status and the runner's stderr. A template with an unknown placeholder is rejected by **Save and reload** with the placeholder named.
+A wrong value is visible at once: every plugin in that environment fails to start, and **Output & logs** shows the status and the runner's stderr. A template with an unknown placeholder is rejected by **Save and reload** with the placeholder named, and the environment runs nothing until it is fixed.
 
 ### script
 
-The body that starts a plugin or a `bash=` action. It accepts `{script}`, `{script_dir}`, `{script_name}`, `{args}`, `{shebang}`, `{cwd}`, `{path}` and `{command}`, and `:raw` disables quoting; the full table is in [the environments guide](environments.md). The default is `#!/bin/sh\nexec {shebang} {script} {args}\n` (`src/platform/mod.rs`).
+The body that runs the plugin, or a `bash=` action. It names the plugin itself — `{plugin}`, `{plugin_dir}`, `{plugin_name}`, `{plugin_posix}` — and its `{args}`, `{shebang}`, `{cwd}`, `{path}`, `{command}`; `:raw` disables quoting. `{script_body}` inserts the plugin's own text instead, for a target that cannot read this disk. The full table is in [the environments guide](environments.md). The default is `#!/bin/sh\nexec {shebang} {plugin} {args}\n` (`src/platform/mod.rs`), which runs the plugin where it lives, so `$0` and a helper file beside it work.
 
-A wrong body runs the script in the wrong place or cannot find it: the plugin's last error names the body that failed. A body that is not a valid template falls back to the platform default and the repair is logged (`src/config.rs`, `repair_environment`).
+A wrong body runs the plugin in the wrong place or cannot find it: the plugin's last error names the body that failed. A body that is not a valid template is an error, not a repair: the environment runs nothing and the page says which placeholder is wrong, so a plugin is never silently moved to another target (`src/config.rs`, `Config::audit`). A name that belongs to another layer is reported with where it belongs (`{script}` inside a body is `{plugin}`), and a `{launcher}` written for an older configuration is reported as `{script}`.
 
 ### path
 
@@ -191,9 +197,9 @@ A hand-edited value this build does not know is repaired to `off`, so a typo nev
 
 ### presentation_command
 
-The shell line that opens a window for a `terminal=true` action. It must contain `{launcher}`; `{cwd}` is optional. An `osascript` line runs `presentation_script` as AppleScript instead of shell text (`src/config.rs`, `presentation_command`). The default is the platform's: `osascript {launcher}` on macOS with the Terminal.app body, the first installed terminal on Linux, and Windows Terminal or `cmd /c start` on Windows (`src/platform/`).
+The shell line that opens a window for a `terminal=true` action. It must name `{script}`, the body file written for that window; `{cwd}` is optional. An `osascript` line runs `presentation_script` as AppleScript instead of shell text (`src/config.rs`, `presentation_command`). The default is the platform's: `osascript {script}` on macOS with the Terminal.app body, the first installed terminal on Linux, and Windows Terminal or `cmd /c start` on Windows (`src/platform/`).
 
-A line without `{launcher}` is repaired to the platform default with a warning, so the action opens a window that cannot run anything. A window that opens and closes at once is usually a command the terminal rejects; the environment itself is not involved.
+A line that does not name `{script}` is an error: the action would open a window that cannot run anything, so **Save and reload** refuses the value and the environment stays as it was. A window that opens and closes at once is usually a command the terminal rejects; the environment itself is not involved.
 
 ### presentation_script
 

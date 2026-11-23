@@ -1,0 +1,179 @@
+:root{--u:calc(0.1vw);--fg:#e9e9ec;--bg:#18181a;--panel:#212124;--line:#37373c;
+--muted:#9b9ba3;--accent:#3b82f6;--error:#f87171;--warn:#fbbf24;--ok:#4ade80}
+*{box-sizing:border-box}
+input,select,textarea,button,option{font-family:inherit;font-size:inherit;line-height:inherit}
+html,body{height:100%}
+body{margin:0;font-size:1.3vw;
+line-height:1.45;
+font-family:system-ui,sans-serif;color:var(--fg);background:var(--bg);
+display:flex;flex-direction:column;overflow:hidden}
+/* A CSS pixel can be worth a fraction of a device pixel (WebKitGTK reading a
+   broken screen resolution on Wayland). The engine's own zoom cannot express the
+   correction it would need, so the page does it: lay out over 1/k of the viewport
+   and magnify by k. At k = 1 this is exactly the plain layout. */
+#app{display:flex;flex-direction:column;height:100%;min-height:0}
+header{display:flex;align-items:center;gap:calc(6 * var(--u));padding:calc(8 * var(--u)) calc(12 * var(--u));border-bottom:calc(1 * var(--u)) solid var(--line)}
+header .brand{font-weight:600;margin-right:calc(10 * var(--u))}
+nav{display:flex;gap:calc(2 * var(--u))}
+nav button{background:none;border:calc(1 * var(--u)) solid transparent;color:var(--muted);padding:calc(3 * var(--u)) calc(10 * var(--u));
+border-radius:calc(6 * var(--u));font:inherit;cursor:pointer}
+nav button[aria-selected=true]{color:var(--fg);background:var(--panel);border-color:var(--line)}
+.spacer{flex:1}
+.messages{padding:0 calc(12 * var(--u))}
+.messages:empty{display:none}
+.messages div{padding:calc(6 * var(--u)) 0;border-bottom:calc(1 * var(--u)) solid var(--line);font-size:calc(12 * var(--u))}
+.messages .err{color:var(--error)}
+.messages .warn{color:var(--warn)}
+.messages .ok{color:var(--ok)}
+.toolbar{display:flex;gap:calc(6 * var(--u));align-items:center;padding:calc(8 * var(--u)) calc(12 * var(--u));border-bottom:calc(1 * var(--u)) solid var(--line);
+flex-wrap:wrap}
+main{flex:1;min-height:0;display:flex;flex-direction:column}
+main.pane{overflow:auto;padding:0}
+.split{flex:1;min-height:0;display:flex}
+button.action{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);color:var(--fg);
+padding:calc(4 * var(--u)) calc(10 * var(--u));border-radius:calc(6 * var(--u));font:inherit;cursor:pointer;white-space:nowrap}
+button.action:hover:not([disabled]){border-color:var(--accent)}
+button.action[disabled]{opacity:.45;cursor:default}
+button.tab{background:none;border:calc(1 * var(--u)) solid transparent;color:var(--muted);padding:calc(3 * var(--u)) calc(9 * var(--u));
+border-radius:calc(6 * var(--u));font:inherit;cursor:pointer}
+button.tab[aria-selected=true]{color:var(--fg);border-color:var(--line);background:var(--panel)}
+aside{width:calc(300 * var(--u));flex:none;border-right:calc(1 * var(--u)) solid var(--line);overflow:auto;padding:calc(6 * var(--u)) 0}
+aside .group{padding:calc(8 * var(--u)) calc(12 * var(--u)) calc(2 * var(--u));color:var(--muted);font-size:calc(11 * var(--u));text-transform:none}
+aside .item{display:block;width:100%;text-align:left;background:none;border:0;color:var(--fg);
+font:inherit;padding:calc(5 * var(--u)) calc(12 * var(--u));cursor:pointer;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
+aside .item:hover{background:var(--panel)}
+aside .item[aria-selected=true]{background:var(--accent);color:#fff}
+aside .item .marker{display:inline-block;width:1em;color:var(--muted)}
+/* A failing plugin and a plugin whose output the parser had to correct are
+   told apart at a glance, the same way the management menu draws them. */
+aside .item .marker.error{color:var(--error)}
+aside .item .marker.warning{color:var(--warn)}
+aside .item[aria-selected=true] .marker{color:#fff}
+aside .item .interval{color:var(--muted);font-size:calc(11 * var(--u))}
+aside .item[aria-selected=true] .interval{color:#eef}
+aside .empty{padding:calc(8 * var(--u)) calc(12 * var(--u));color:var(--muted)}
+section.detail{flex:1;min-width:0;display:flex;flex-direction:column}
+.detail-head{padding:calc(12 * var(--u)) calc(16 * var(--u)) 0}
+.detail-head h2{margin:0 0 calc(2 * var(--u));font-size:calc(16 * var(--u))}
+.detail-head .path{color:var(--muted);font-size:calc(12 * var(--u));word-break:break-all}
+.detail-actions{display:flex;gap:calc(6 * var(--u));flex-wrap:wrap;padding:calc(10 * var(--u)) calc(16 * var(--u))}
+.detail-tabs{display:flex;gap:calc(2 * var(--u));padding:0 calc(16 * var(--u));border-bottom:calc(1 * var(--u)) solid var(--line)}
+.detail-body{flex:1;min-height:0;overflow:auto;padding:calc(12 * var(--u)) calc(16 * var(--u))}
+/* Only the detail body is width-limited; the settings and logs views use the
+   whole window. */
+.pane{max-width:none}
+.detail-body .pane{max-width:calc(900 * var(--u))}
+/* An environment is edited in full-width fields, so its pane is not limited the
+   way a plugin's detail is. */
+.detail-body .pane.wide{max-width:none}
+main.pane{max-width:none}
+h3{font-size:calc(13 * var(--u));margin:calc(16 * var(--u)) 0 calc(6 * var(--u))}
+h3:first-child{margin-top:0}
+dl.grid{display:grid;grid-template-columns:max-content 1fr;gap:calc(3 * var(--u)) calc(14 * var(--u));margin:0 0 calc(10 * var(--u))}
+dl.grid dt{color:var(--muted);font-size:calc(12 * var(--u))}
+dl.grid dd{margin:0;font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));word-break:break-all}
+table{width:100%;border-collapse:collapse;font-size:calc(12 * var(--u))}
+th,td{text-align:left;padding:calc(4 * var(--u)) calc(8 * var(--u));border-bottom:calc(1 * var(--u)) solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500}
+pre{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);border-radius:calc(6 * var(--u));padding:calc(8 * var(--u));
+overflow:auto;max-height:calc(220 * var(--u));font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));margin:0 0 calc(8 * var(--u));
+white-space:pre-wrap;overflow-wrap:anywhere}
+pre.tall{max-height:calc(340 * var(--u));min-height:calc(90 * var(--u))}
+pre.code{max-height:calc(300 * var(--u));min-height:calc(90 * var(--u))}
+pre.code .src{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+pre.code .ln{display:inline-block;width:calc(16 * var(--u));margin-right:calc(4 * var(--u));
+color:var(--muted);text-align:right;user-select:none}
+pre.code .warn-line{background:rgba(248,113,113,.16)}
+pre.code .warn-line .ln{color:var(--error)}
+.edit{margin-bottom:calc(10 * var(--u))}
+.edit .row{margin-bottom:calc(4 * var(--u))}
+.edit input.text{width:calc(240 * var(--u))}
+.edit .toggle{display:inline-flex;align-items:center;gap:calc(6 * var(--u));cursor:pointer}
+.edit .toggle input{width:auto;margin:0}
+pre.fill{flex:1;max-height:none;min-height:calc(120 * var(--u))}
+/* The whole plugin source, as the prompt shows it. No max-height: the page
+   scrolls, and the buttons below the code must be reachable without scrolling a
+   box inside a box. */
+.confirm-source{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(8 * var(--u));margin:0 0 calc(10 * var(--u));
+font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));white-space:pre-wrap;
+overflow-wrap:anywhere}
+table.vars{width:100%;border-collapse:collapse}
+table.vars td{padding:calc(3 * var(--u)) 0}
+.confirm-danger{border:calc(2 * var(--u)) solid var(--error);background:color-mix(in srgb, var(--error) 12%, transparent);
+padding:calc(8 * var(--u));border-radius:calc(4 * var(--u));font-weight:600;margin:0 0 calc(10 * var(--u))}
+.file-list{width:100%;border-collapse:collapse;margin:0 0 calc(10 * var(--u))}
+.file-list td,.file-list th{padding:calc(4 * var(--u)) calc(8 * var(--u)) calc(4 * var(--u)) 0;
+border-bottom:calc(1 * var(--u)) solid var(--line);text-align:left}
+.file-list td:first-child{font-family:ui-monospace,monospace}
+.logs-view{display:flex;flex-direction:column;gap:calc(6 * var(--u));flex:1;min-height:0;padding:calc(12 * var(--u)) calc(16 * var(--u))}
+.logs-view pre{flex:1;min-height:calc(120 * var(--u));max-height:none;overflow:auto;margin:0}
+/* The tray icon is a transparent PNG in the theme's text colour, so it needs a
+   background that contrasts with both black and white glyphs. */
+.preview-box{display:inline-block;padding:calc(6 * var(--u));border:calc(1 * var(--u)) solid var(--line);border-radius:calc(6 * var(--u));
+background:repeating-conic-gradient(#9aa0a6 0% 25%, #d5d8dc 0% 50%) 50%/calc(12 * var(--u)) calc(12 * var(--u))}
+img.preview{image-rendering:pixelated;display:block}
+/* A setting is one row: its name, its control, then what it does. A hairline
+   and a tint on hover or keyboard focus tie the three together without
+   drawing a table. */
+/* Flex rows that wrap: at any viewport width a field can never sit on top of
+   its neighbour — the description drops to its own line first. */
+.setting{display:flex;flex-wrap:wrap;gap:calc(4 * var(--u)) calc(16 * var(--u));align-items:center;font-size:calc(12 * var(--u));
+padding:calc(5 * var(--u)) calc(8 * var(--u));border-radius:calc(6 * var(--u));
+border-bottom:calc(1 * var(--u)) solid color-mix(in srgb,var(--line) 45%,transparent)}
+.setting:last-child{border-bottom:0}
+.setting:hover{background:color-mix(in srgb,var(--fg) 5%,transparent)}
+.setting:focus-within{background:color-mix(in srgb,var(--accent) 10%,transparent);
+box-shadow:inset 0 0 0 calc(1 * var(--u)) color-mix(in srgb,var(--accent) 45%,transparent)}
+.setting .name{color:var(--fg);font-weight:500;flex:0 0 calc(170 * var(--u))}
+.setting .control{display:flex;align-items:center;gap:calc(6 * var(--u));flex:0 1 auto}
+.setting .help{flex:1 1 calc(220 * var(--u));min-width:0}
+.setting .control>input,.setting .control>select{width:18em}
+.setting .control>textarea{width:calc(430 * var(--u));min-height:calc(140 * var(--u));
+font-family:ui-monospace,monospace;white-space:pre;resize:vertical}
+.setting .control>textarea.code{min-height:calc(300 * var(--u))}
+/* A body or a runner gets the row to itself and the full width: it is the text
+   read and edited most, and a long line belongs on one screen. */
+.setting.stacked .control{flex:1 1 100%}
+.setting.stacked .control>textarea{width:100%}
+.setting .control>input.text.narrow{width:7em}
+.setting .control>input.text.wide{width:26em}
+.setting .toggle{display:inline-flex;align-items:center;gap:calc(7 * var(--u));cursor:pointer}
+.setting .toggle input{width:auto;margin:0}
+.setting .help{color:var(--muted);font-size:calc(11 * var(--u));display:flex;flex-direction:column;
+align-items:flex-start;gap:calc(4 * var(--u));flex:1 1 calc(220 * var(--u));min-width:0}
+.setting .help button{font-size:calc(11 * var(--u));padding:calc(2 * var(--u)) calc(8 * var(--u))}
+input.text{font:inherit;color:var(--fg);background:var(--bg);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(5 * var(--u)) calc(7 * var(--u))}
+input.text.wide{width:calc(420 * var(--u))}
+input.text.narrow{width:calc(120 * var(--u))}
+input.text.mid{width:calc(260 * var(--u))}
+textarea.text{font:inherit;color:var(--fg);background:var(--bg);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(5 * var(--u)) calc(7 * var(--u))}
+.row{display:flex;gap:calc(6 * var(--u));align-items:center;flex-wrap:wrap;margin-bottom:calc(6 * var(--u))}
+.row .label{min-width:calc(150 * var(--u))}
+.row .index{min-width:calc(150 * var(--u));color:var(--muted);font-size:calc(12 * var(--u))}
+.hint{color:var(--muted);font-size:calc(12 * var(--u))}
+.error,.err{color:var(--error)}
+input.invalid,select.invalid,textarea.invalid{border-color:var(--error);color:var(--error)}
+.warn{color:var(--warn)}
+.override select{font:inherit;color:var(--fg);background:var(--bg);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(6 * var(--u));padding:calc(4 * var(--u)) calc(6 * var(--u))}
+details{border:calc(1 * var(--u)) solid var(--line);border-radius:calc(6 * var(--u));padding:calc(4 * var(--u)) calc(10 * var(--u));margin-bottom:calc(8 * var(--u))}
+details summary{cursor:pointer;color:var(--muted);font-size:calc(12 * var(--u))}
+details pre{border:0;background:none;padding:calc(6 * var(--u)) 0;margin:0}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;
+justify-content:center}
+.modal .box{background:var(--panel);border:calc(1 * var(--u)) solid var(--line);border-radius:calc(10 * var(--u));
+padding:calc(16 * var(--u)) calc(18 * var(--u));max-width:calc(520 * var(--u));box-shadow:0 calc(20 * var(--u)) calc(50 * var(--u)) rgba(0,0,0,.4)}
+.modal .box h2{margin:0 0 calc(8 * var(--u));font-size:calc(14 * var(--u))}
+.modal .box .path{font-family:ui-monospace,monospace;font-size:calc(12 * var(--u));word-break:break-all;
+margin-bottom:calc(12 * var(--u))}
+.modal .box .row{justify-content:flex-end}
+#toast{position:fixed;right:calc(14 * var(--u));bottom:calc(14 * var(--u));background:var(--panel);border:calc(1 * var(--u)) solid var(--line);
+border-radius:calc(8 * var(--u));padding:calc(8 * var(--u)) calc(12 * var(--u));max-width:calc(420 * var(--u));visibility:hidden;z-index:10}
+#toast[data-kind=error]{border-color:var(--error)}
+
+/* A narrow viewport (a small window, or a surface reporting a larger device
+   scale than the layout expects) must still lay out readably. */

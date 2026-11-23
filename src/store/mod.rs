@@ -68,36 +68,42 @@ impl ConfigStore {
 
     /// Adopt a configuration and write it.
     ///
-    /// The draft is repaired and checked first, so a value that cannot be
-    /// written is refused instead of silently changed on disk.
-    pub fn save(&mut self, mut next: Config) -> Result<(), String> {
-        // Before normalisation: it repairs a bad template with the platform
-        // default, which would hide the problem from the person who typed it.
-        next.validate_templates()?;
+    /// The draft is audited first: a value the page must not write silently —
+    /// a template with an unknown placeholder, a reserved or duplicated
+    /// environment name — is refused with the audit's own sentences, and
+    /// nothing touches the file. Repairs are applied on the way to disk and
+    /// are the caller's to show.
+    pub fn save(&mut self, mut next: Config) -> Result<crate::config::Audit, crate::config::Audit> {
+        let audit = next.audit();
+        if !audit.errors.is_empty() {
+            return Err(audit);
+        }
         next.normalize();
         if !crate::config::valid_log_level(&next.log_level) {
-            return Err(format!(
-                "invalid log level {:?}; use trace, debug, info, warn or error",
-                next.log_level
-            ));
+            return Err(crate::config::Audit {
+                errors: vec![crate::config::Problem {
+                    key: "log_level".to_string(),
+                    message: format!(
+                        "{:?} is not trace, debug, info, warn or error",
+                        next.log_level
+                    ),
+                }],
+                repairs: audit.repairs,
+            });
         }
-        if !crate::config::valid_menu_renderer(&next.menu_renderer) {
-            return Err("menu_renderer must be auto, native or rich".to_string());
-        }
-        if !crate::config::valid_menu_surface(&next.menu_surface) {
-            return Err("menu_surface must be auto, layer-shell, fullscreen or x11".to_string());
-        }
-        if !crate::config::valid_menu_shadow(&next.menu_shadow) {
-            return Err("menu_shadow must be auto, on or off".to_string());
-        }
-        if !crate::config::valid_url_access(&next.url_access) {
-            return Err("url_access must be all, cli, internal or off".to_string());
-        }
-        next.write_to(&self.path).map_err(|e| format!("{e:#}"))?;
+
+        next.write_to(&self.path)
+            .map_err(|e| crate::config::Audit {
+                errors: vec![crate::config::Problem {
+                    key: self.path.display().to_string(),
+                    message: format!("cannot write the configuration: {e:#}"),
+                }],
+                repairs: Vec::new(),
+            })?;
         self.file_dirs = next.plugin_dirs.clone();
         self.config = next;
         self.config.set_plugin_dirs(self.override_dirs.clone());
-        Ok(())
+        Ok(audit)
     }
 }
 
@@ -157,8 +163,51 @@ mod tests {
             log_level: "loud".to_string(),
             ..Config::default()
         };
-        assert!(store.save(broken).is_err());
+        let audit = store.save(broken).unwrap_err();
+        assert_eq!(audit.errors.len(), 1, "{audit:?}");
+        assert_eq!(audit.errors[0].key, "log_level");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A save edits the document: a comment on a setting the save did not touch
+    /// is still there, and so is the top block.
+    #[test]
+    fn a_save_keeps_the_comments_it_did_not_change() {
+        let path = temp_path("comments");
+        std::fs::write(
+            &path,
+            "# top comment, written by hand\nlog_level = \"info\" # beside the value\n\
+             # about the scale below\ntray_scale = 1.0\n",
+        )
+        .unwrap();
+        let mut store = ConfigStore::new(Config::default(), path.clone(), Vec::new(), Vec::new());
+        let draft = Config {
+            tray_scale: 1.5,
+            ..Config::default()
+        };
+        store.save(draft).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment, written by hand"), "{text}");
+        assert!(text.contains("# beside the value"), "{text}");
+        assert!(text.contains("# about the scale below"), "{text}");
+        assert!(text.contains("tray_scale = 1.5"), "{text}");
+        assert!(text.contains("log_level = \"info\""), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Saving the configuration a second time changes not one byte: a page
+    /// that is opened and closed must not rewrite the reader's file, and a
+    /// second save must not re-flow what the first wrote.
+    #[test]
+    fn an_unchanged_save_is_byte_identical() {
+        let path = temp_path("identical");
+        let mut store = ConfigStore::new(Config::default(), path.clone(), Vec::new(), Vec::new());
+        store.save(Config::default()).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("tray_scale"), "{first}");
+        store.save(store.file_config()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -56,7 +56,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         return cancelled_result();
     }
 
-    let mut prepared = match prepared_command(req, Stdio::null()) {
+    let prepared = match prepared_command(req, Stdio::null()) {
         Ok(prepared) => prepared,
         Err(e) => {
             return RunResult {
@@ -71,7 +71,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
 
     let mut spec = ProcessSpec::new(prepared.command, req.plugin.working_dir().to_path_buf());
     spec.timeout = Duration::from_secs(req.cfg.timeout_secs.max(1));
-    let mut running = match crate::exec::spawn_launcher(&mut spec) {
+    let running = match crate::exec::spawn_launcher(&mut spec) {
         Ok(running) => running,
         Err(e) => {
             return RunResult {
@@ -83,14 +83,27 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
             };
         }
     };
-    if let Some(body) = prepared.stdin_body.take() {
-        running.write_stdin(body.as_bytes());
-    }
 
     let pid = running.pid();
+    let started = running.started();
     store_slot(child_slot, req.seq, pid);
     let outcome = running.wait_timeout(&req.cancel);
     clear_slot(child_slot, req.seq, pid);
+    if !outcome.success() {
+        // A plugin that dies without a status was killed by a signal: the log
+        // is where the difference between "exited 1" and "SIGPIPE" shows.
+        crate::logging::plugin_log(
+            &req.plugin.id,
+            log::Level::Debug,
+            format_args!(
+                "run ended {:?} in {:?} (timeout {}, cancelled {})",
+                outcome.status,
+                started.elapsed(),
+                outcome.timed_out,
+                req.cancel.load(Ordering::SeqCst)
+            ),
+        );
+    }
     if req.cancel.load(Ordering::SeqCst) {
         return cancelled_result();
     }
@@ -176,10 +189,9 @@ pub(crate) fn prepared_command(
     }
     // The environment's own table sits above the built-in set and below what
     // the refresh URL passed and what the plugin declared.
-    let spec = req.cfg.environment(
-        req.cfg
-            .plugin_environment(&crate::plugin::environment_key(req.plugin.display_path())),
-    );
+    let spec = req
+        .cfg
+        .environment(req.cfg.plugin_environment(&req.plugin.paths.name_part));
     for var in spec.vars {
         let name = var.name.trim();
         if !crate::config::env_name_ok(name) {
@@ -216,11 +228,6 @@ pub(crate) fn prepared_command(
         command.process_group(0);
     }
 
-    // The body is the child's input when the environment command asked for it
-    // there, so it owns stdin instead of the caller's choice.
-    if prepared.stdin_body.is_some() {
-        command.stdin(Stdio::piped());
-    }
     Ok(prepared)
 }
 
@@ -358,13 +365,13 @@ pub fn build_variables(plugin: &Plugin) -> BTreeMap<String, String> {
 }
 
 fn build_command(req: &RunRequest) -> Result<crate::exec::Prepared, String> {
-    let key = crate::plugin::environment_key(req.plugin.display_path());
+    let key = req.plugin.paths.name_part.clone();
     let launch = req.cfg.environment(req.cfg.plugin_environment(&key)).script;
     let dirs = launch.dirs();
     crate::exec::Environment {
         template: launch.body,
         command: launch.command,
-        script: req.plugin.entry(),
+        plugin: req.plugin.entry(),
         cwd: req.plugin.working_dir(),
         args: &req.item_args,
         dirs: &dirs,

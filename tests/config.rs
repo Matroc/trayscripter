@@ -188,13 +188,23 @@ fn the_launch_templates_default_to_the_platform_ones() {
         default.script,
         trayscripter::platform::default_environment_script()
     );
+    // The PATH addition is the platform's, so a Windows default finds the bash
+    // that starts the body without the command naming absolute paths.
+    assert_eq!(
+        default.path,
+        trayscripter::platform::default_environment_path()
+    );
     assert_eq!(
         config.presentation_command,
         trayscripter::platform::default_presentation_command()
     );
-    assert!(config.presentation_command.contains("{launcher}"));
+    assert!(config.presentation_command.contains("{script}"));
     assert!(default.action_uses_environment);
-    assert!(config.validate_templates().is_ok());
+    assert!(
+        config.audit().errors.is_empty(),
+        "{:?}",
+        config.audit().errors
+    );
 }
 
 #[test]
@@ -203,25 +213,26 @@ fn an_explicit_template_is_kept() {
     let path = dir.join("config.toml");
     common::write_raw(
         &path,
-        "presentation_command = \"alacritty -e {launcher}\"\n\
+        "presentation_command = \"alacritty -e {script}\"\n\
          \n\
          [[environments]]\n\
          name = \"Default\"\n\
-         command = \"wsl -- sh {launcher_posix}\"\n",
+         command = \"wsl -- sh {script_posix}\"\n",
     );
     let config = Config::load(Some(&path)).unwrap();
-    assert_eq!(config.presentation_command, "alacritty -e {launcher}");
+    assert_eq!(config.presentation_command, "alacritty -e {script}");
     assert_eq!(
         config.environment(None).script.command,
-        "wsl -- sh {launcher_posix}"
+        "wsl -- sh {script_posix}"
     );
 }
 
 /// A template with an unknown placeholder cannot run anything, so it is
-/// replaced by the platform default instead of failing every plugin the same
-/// way.
+/// kept as written and reported, never replaced by a platform default: a
+/// template decides where a plugin runs, and a silent substitution would move
+/// it without the user saying so.
 #[test]
-fn a_broken_template_normalises_to_the_default() {
+fn a_broken_template_is_reported_and_kept() {
     let mut config = Config {
         presentation_command: "open -a Terminal".into(),
         presentation_script: "{command}".into(),
@@ -232,23 +243,16 @@ fn a_broken_template_normalises_to_the_default() {
         }],
         ..Config::default()
     };
+    let audit = config.audit();
+    assert_eq!(audit.errors.len(), 4, "{:?}", audit.errors);
+    assert!(audit.repairs.is_empty(), "{:?}", audit.repairs);
     config.normalize();
-    let default = &config.environments[0];
-    assert_eq!(
-        default.command,
-        trayscripter::platform::default_environment_command()
-    );
-    assert_eq!(
-        config.presentation_command,
-        trayscripter::platform::default_presentation_command()
-    );
-    assert_eq!(
-        config.presentation_script,
-        trayscripter::platform::default_presentation_script()
-    );
-    // `{command}` belongs to the environment layer, so the action body loses it.
-    assert!(default.action_script.is_empty());
-    assert!(config.validate_templates().is_ok());
+    let broken = &config.environments[0];
+    assert_eq!(broken.command, "bash {bogus}");
+    // `{run}` belongs to a presentation body, so the action body is an error.
+    assert_eq!(broken.action_script, "{run}");
+    assert_eq!(config.presentation_command, "open -a Terminal");
+    assert_eq!(config.presentation_script, "{command}");
 }
 
 #[test]
@@ -265,18 +269,22 @@ fn an_empty_plugin_dir_list_restores_the_default() {
 }
 
 #[test]
-fn a_presentation_command_without_the_launcher_is_rejected() {
+fn a_presentation_command_without_the_body_is_rejected() {
     let mut config = Config {
         presentation_command: "open -a Terminal {cwd}".into(),
         ..Config::default()
     };
     assert_eq!(
-        config.validate_templates().unwrap_err(),
-        "presentation_command must contain {launcher}"
+        config.audit().errors[0].message,
+        "presentation_command must name the body it opens: {script}"
     );
     config.normalize();
-    assert!(config.presentation_command.contains("{launcher}"));
-    assert!(config.validate_templates().is_ok());
+    // Nothing replaces it: the error stays until the user names the body.
+    assert_eq!(config.presentation_command, "open -a Terminal {cwd}");
+    assert!(
+        !config.audit().errors.is_empty(),
+        "the missing {{script}} is still reported"
+    );
 }
 
 #[test]
@@ -284,7 +292,7 @@ fn writing_a_config_round_trips_the_templates() {
     let dir = common::temp_dir("config-write");
     let path = dir.join("config.toml");
     let config = Config {
-        presentation_command: "my-terminal -e {launcher}".into(),
+        presentation_command: "my-terminal -e {script}".into(),
         tray_compact: true,
         run_at_startup: true,
         url_access: "cli".into(),
@@ -377,7 +385,7 @@ fn the_environment_path_splits_on_the_platform_separator() {
 fn actions_inherit_the_environment_unless_they_override_it() {
     let inherited = Config {
         environments: vec![Environment {
-            command: "docker run {launcher}".into(),
+            command: "docker run {script}".into(),
             ..Environment::default_entry()
         }],
         ..Config::default()
@@ -388,7 +396,7 @@ fn actions_inherit_the_environment_unless_they_override_it() {
     let overridden = Config {
         environments: vec![Environment {
             action_uses_environment: false,
-            action_command: "docker run {launcher}".into(),
+            action_command: "docker run {script}".into(),
             action_script: "#!/bin/sh\nexec {script}\n".into(),
             path: "/opt/bin".into(),
             ..Environment::default_entry()
@@ -396,7 +404,7 @@ fn actions_inherit_the_environment_unless_they_override_it() {
         ..Config::default()
     };
     let spec = overridden.environment(None);
-    assert_eq!(spec.action.command, "docker run {launcher}");
+    assert_eq!(spec.action.command, "docker run {script}");
     assert_eq!(spec.action.body, "#!/bin/sh\nexec {script}\n");
     assert_eq!(spec.action.path, "/opt/bin");
 
@@ -421,7 +429,7 @@ fn environments_round_trip_through_toml() {
     let path = dir.join("config.toml");
     let mut docker = Environment::default_entry();
     docker.name = "docker".into();
-    docker.command = "docker run {launcher}".into();
+    docker.command = "docker run {script}".into();
     docker.script = "#!/bin/sh\nexec {script}\n".into();
     let config = Config {
         environments: vec![Environment::default_entry(), docker],
@@ -458,14 +466,14 @@ fn an_unknown_environment_mapping_falls_back_to_the_default() {
 fn environment_lookup_is_case_insensitive() {
     let mut docker = Environment::default_entry();
     docker.name = "docker".into();
-    docker.command = "docker run {launcher}".into();
+    docker.command = "docker run {script}".into();
     let config = Config {
         environments: vec![Environment::default_entry(), docker],
         ..Config::default()
     };
     assert_eq!(
         config.environment(Some("DOCKER")).script.command,
-        "docker run {launcher}"
+        "docker run {script}"
     );
     assert!(config.environment_named("DoCkEr").is_some());
     assert!(config.environment_named("nope").is_none());
@@ -514,11 +522,7 @@ fn invalid_environment_names_are_refused() {
     for (name, expected) in cases {
         let mut config = named_config("docker");
         config.environments.push(environment(&name));
-        assert_eq!(
-            config.validate_templates().unwrap_err(),
-            expected,
-            "{name:?}"
-        );
+        assert_eq!(config.audit().errors[0].message, expected, "{name:?}");
     }
 }
 
@@ -526,7 +530,7 @@ fn invalid_environment_names_are_refused() {
 fn a_bad_template_inside_an_environment_names_it() {
     let mut config = named_config("docker");
     config.environments[1].command = "x {run}".into();
-    let error = config.validate_templates().unwrap_err();
+    let error = config.audit().errors.remove(0).message;
     assert!(
         error.starts_with("environment \"docker\": command: unknown placeholder {run}"),
         "{error}"
@@ -566,7 +570,7 @@ fn environment(name: &str) -> Environment {
 /// The default entry, one named `docker`, and no mappings.
 fn named_config(name: &str) -> Config {
     let mut entry = environment(name);
-    entry.command = "docker run {launcher}".into();
+    entry.command = "docker run {script}".into();
     Config {
         environments: vec![Environment::default_entry(), entry],
         ..Config::default()

@@ -11,6 +11,23 @@ noted; the entry waits for the second acknowledgement.
 
 ## P1
 
+### Two configuration saves into one directory shared a temporary file
+
+- Symptom: a second save from the settings window (or a test, or the CLI) into a
+  directory that had another save in flight failed with
+  `cannot write <path>/config.toml: No such file or directory`, and the first
+  save's rename had already consumed the temporary file.
+- Mechanism: the temporary file was `.config.toml.tmp` in the target's
+  directory, so every save anywhere shared one name; the writer renames it away
+  and the loser finds nothing to rename.
+- Fix: the temporary name carries the target's file name, the process id and a
+  counter, so each write has its own path while the rename stays on the same
+  filesystem.
+- Regression: `src/store/mod.rs` runs four saves in parallel-safe temporary
+  directories; before the fix three of them failed with the rename error.
+- Status: fixed.
+
+
 ### `exitafter` overflow took the whole tray down
 
 - Symptom: `setephemeralplugin?…&exitafter=18446744073709551615` kills the tray

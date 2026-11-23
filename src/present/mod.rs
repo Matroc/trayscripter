@@ -6,8 +6,10 @@
 //! now ask [`resolve::row`] instead, so a renderer draws what it is given and
 //! the precedence lives in one place.
 
+pub mod item;
 pub mod presentation;
 pub mod resolve;
+pub mod select;
 
 pub use presentation::Presentation;
 

@@ -29,9 +29,9 @@ An environment entry carries these keys (`Environment` in `src/config.rs`,
 | Key | Meaning |
 |---|---|
 | `name` | entry name; `Default` is reserved and matched case-insensitively |
-| `command` | `;`-separated argv templates tried in order; the first whose program resolves runs. Empty runs the launcher directly |
-| `script` | the body written to that launcher; a POSIX shell script unless `command` names another language |
-| `path` | directories prepended to the child's `PATH`, `;` on Windows and `:` elsewhere |
+| `command` | `;`-separated argv templates tried in order; the first whose program resolves runs. `{script}` is the body file this process wrote; empty runs that file directly |
+| `script` | the body, written to a file and started by `command`. It runs the plugin: `{plugin}` is the plugin's own file, so `exec {shebang} {plugin} {args}` runs it where it lives |
+| `path` | directories prepended to the child's `PATH`, `;` on Windows and `:` elsewhere. The default names the bash directories that exist on the machine (`C:/msys64/usr/bin`, `C:/Program Files/Git/usr/bin`, `C:/cygwin64/bin`), so the bash that starts the body is also findable inside it; empty elsewhere |
 | `vars` | variables exported on top of the built-in set, as `{ name, value }` rows |
 | `action_uses_environment` | whether `bash=` actions reuse this pair |
 | `action_command`, `action_script` | the action's own pair, used when the toggle is off; blank inherits |
@@ -41,47 +41,49 @@ Which entry a plugin runs in comes from `[plugin_environments]` (`<name part> =
 with no mapping, or one naming an entry that does not exist, runs in `Default`
 (`Config::environment`, `src/config.rs`).
 
-`command` is split on `;` and each candidate is split into argv with no shell;
-`{stdin}` is the one token removed from the argv, and its presence makes the
-rendered body the child's standard input (`Environment::prepare`,
-`src/exec.rs`). Every other token is rendered with the environment's values.
+`command` is split on `;` and each candidate is split into argv with no shell,
+and every token is rendered with the environment's values. The body is always
+written to a file first (`Environment::prepare`, `src/exec.rs`): a file has no
+argument-length limit, needs no quoting of the body into a command line, and
+leaves the child's stdin free — which a streamable plugin's frames use.
 
 ## Placeholders
 
 A placeholder is `{name}`, optionally with modifiers: `{name:raw}`,
 `{name:slash}`, `{name:raw:slash}`. `${…}` is shell text and is left untouched.
-The names come from `SHARED_NAMES`, `ENVIRONMENT_ONLY` and `PRESENTATION_ONLY`
-in `src/exec.rs`.
+The names come from `COMMAND_NAMES`, `BODY_NAMES` and `PRESENTATION_SCRIPT_NAMES`
+in `src/exec.rs`. A layer names only what it knows: a command knows the body
+file, a body knows the plugin, and a presentation body knows the line the
+window runs.
 
 | Placeholder | Resolves to | Accepted in |
 |---|---|---|
-| `{script}` | path of the plugin or action script | environment, presentation |
-| `{script_dir}` | the script's directory | environment, presentation |
-| `{script_name}` | the script's file name | environment, presentation |
-| `{script_posix}` | the script path as a WSL2 distro sees it (`C:\a\b` → `/mnt/c/a/b`) | environment, presentation |
-| `{script_dir_posix}` | the script's directory in distro form | environment, presentation |
-| `{args}` | the item's arguments, one argv entry each (`param1`, `param2`, … in order); joined with spaces under `:raw` | environment, presentation |
-| `{cwd}` | the working directory the child starts in (a packaged plugin's own directory, else the script's) | environment, presentation |
-| `{cwd_posix}` | the same in distro form | environment, presentation |
-| `{launcher}` | the launcher file this body is written to | environment, presentation |
-| `{launcher_posix}` | the launcher path in distro form | environment, presentation |
-| `{launcher_dir}` | the launcher's directory | environment, presentation |
-| `{launcher_name}` | the launcher's file name | environment, presentation |
-| `{path}` | the entry's `path` directories, joined with `:` | environment, presentation |
-| `{shebang}` | the interpreter as a word: the script's shebang program (`bash`, `python3`, …), else `sh`; the login shell with `-l` for a plugin whose metadata sets `runInBash` | environment, presentation |
-| `{shebang_abs}` | that interpreter resolved on `PATH` or in `path`, else the same word | environment, presentation |
-| `{shebang_raw}` | the script's first line without `#!` | environment, presentation |
-| `{command}` | `{shebang} {script} {args}`, already shell-quoted | environment only |
-| `{stdin}` | an argument removed from `command`: the rendered body goes to the child's stdin instead of a file | environment only |
-| `{script_body}` | the plugin's own text, up to 1 MiB, inserted as written | environment only |
-| `{run}` | the rendered environment command line | presentation only |
+| `{script}` | path of the body file written for this launch | `command`, `presentation_command` |
+| `{script_dir}` | that file's directory | `command`, `presentation_command` |
+| `{script_name}` | that file's name | `command`, `presentation_command` |
+| `{script_posix}` | that path as a WSL2 distro sees it (`C:\a\b` → `/mnt/c/a/b`) | `command`, `presentation_command` |
+| `{script_text}` | the body itself, quoted as one argument — for a command that carries it to another machine (`ssh host sh -c {script_text}`) | `command`, `presentation_command` |
+| `{plugin}` | path of the plugin's own file | `script` only |
+| `{plugin_dir}` | the plugin's directory (its package directory for a package) | `script` only |
+| `{plugin_name}` | the plugin's file name | `script` only |
+| `{plugin_posix}` | the plugin path in distro form | `script` only |
+| `{args}` | the item's arguments, one argv entry each (`param1`, `param2`, … in order); joined with spaces under `:raw` | `script` only |
+| `{cwd}` | the working directory the child starts in (a packaged plugin's own directory, else the plugin's directory) | `command`, `script` |
+| `{cwd_posix}` | the same in distro form | `command`, `script` |
+| `{path}` | the entry's `path` directories, joined with `:` | `command`, `script` |
+| `{shebang}` | the interpreter as a word: the plugin's shebang program (`bash`, `python3`, …), else `sh`; the login shell with `-l` for a plugin whose metadata sets `runInBash` | `script` only |
+| `{shebang_abs}` | that interpreter resolved on `PATH` or in `path`, else the same word | `script` only |
+| `{shebang_raw}` | the plugin's first line without `#!` | `script` only |
+| `{command}` | `{shebang} {plugin} {args}`, already shell-quoted | `script` only |
+| `{script_body}` | the plugin's own text, up to 1 MiB, inserted as written — for a target that cannot read this disk and cannot be sent the body | `script` only |
+| `{run}` | the rendered environment command line | `presentation_script` only |
 
 Modifiers:
 
 | Modifier | Effect |
 |---|---|
 | `:raw` | insert the value with no quoting layer; the default quotes it for the reader |
-| `:slash` | write a path's `\` as `/`; valid only on `script`, `script_dir`, `script_posix`, `cwd`, `cwd_posix`, `launcher`, `launcher_dir`, `launcher_name`, `path` |
+| `:slash` | write a path's `\` as `/`; valid only on the path names above |
 
 Values are quoted for whoever reads the text (`substitute`, `src/exec.rs`): one
 POSIX shell word in a shell body, an AppleScript string literal in an
@@ -93,9 +95,11 @@ entry when a command candidate is started without a shell. `{shebang}`,
 A placeholder used in the wrong layer, an unknown name, an unknown modifier, or
 `:slash` on a name that is not a path is refused by `validate_in`, and the
 configuration page reports it on `Save and reload`; the message lists the names
-that layer accepts. `{stdin}` itself is the exception inside a body: a `script`
-that names it fails with `{stdin} removes an argument from the environment
-command; a script body cannot use it`.
+that layer accepts. A name that belongs to the other layer is refused with
+where it belongs: `{script}` inside a body is `{plugin}`, and the older
+`{launcher}` spelling is refused as `{script}`. A template that names an unknown placeholder is an error,
+not something the load replaces: the environment runs nothing, and the page
+shows the sentence until it is fixed.
 
 ## Recipes
 
@@ -111,22 +115,28 @@ Prerequisites: none. This is the baseline every other recipe departs from.
 
 | Field | Linux, macOS | Windows |
 |---|---|---|
-| `command` | `{launcher}` | `"C:/Program Files/Git/bin/bash.exe" {launcher}; "C:/msys64/usr/bin/bash.exe" {launcher}; bash {launcher}` |
-| `script` | `#!/bin/sh\nexec {shebang} {script} {args}\n` | `#!/bin/sh\nexec {shebang} {script} {args}\n` |
-| `path` | empty | empty |
+| `command` | `sh {script}` | `bash {script}` |
+| `path` | empty | the bash directories that exist (`C:/msys64/usr/bin`, `C:/Program Files/Git/usr/bin`, `C:/cygwin64/bin`) |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
 
 ```toml
 [[environments]]
 name = "Default"
-command = "{launcher}"
-script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+command = "sh {script}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = ""
 ```
 
+On Windows those two are `command = "bash {script}"` and a `path` naming the
+bash directories that exist, so the body can `exec bash` without the command
+listing absolute interpreter paths.
+
 What a plugin sees: its own interpreter from the shebang line, the plugin's
 working directory as `$PWD`, this machine's filesystem, and the arguments it
-was given. On Windows the body is read by the first of Git's bash, MSYS2's bash
-or a `bash` on `PATH` that exists, in that order (`src/platform/windows.rs`).
+was given. The body `exec`s `{plugin}`, the plugin's own file, so `$0`,
+`dirname "$0"` and a helper script beside it all work as they do when the
+plugin is run by hand. On Windows the body is read by the first `bash` the
+environment's `path` finds, else one on `PATH` (`src/platform/windows.rs`).
 
 ### MSYS2
 
@@ -134,15 +144,15 @@ Prerequisites: MSYS2 installed at `C:/msys64`, with its `bash` package.
 
 | Field | Value |
 |---|---|
-| `command` | `C:/msys64/usr/bin/bash.exe {launcher}` |
-| `script` | `#!/bin/sh\nexec {shebang} {script} {args}\n` |
+| `command` | `C:/msys64/usr/bin/bash.exe {script}` |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
 | `path` | `C:/msys64/usr/bin` |
 
 ```toml
 [[environments]]
 name = "msys2"
-command = "C:/msys64/usr/bin/bash.exe {launcher}"
-script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+command = "C:/msys64/usr/bin/bash.exe {script}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = "C:/msys64/usr/bin"
 ```
 
@@ -158,15 +168,15 @@ tools in `usr/bin`.
 
 | Field | Value |
 |---|---|
-| `command` | `"C:/Program Files/Git/bin/bash.exe" {launcher}` |
-| `script` | `#!/bin/sh\nexec {shebang} {script} {args}\n` |
+| `command` | `"C:/Program Files/Git/bin/bash.exe" {script}` |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
 | `path` | `C:/Program Files/Git/usr/bin` |
 
 ```toml
 [[environments]]
 name = "git-bash"
-command = "\"C:/Program Files/Git/bin/bash.exe\" {launcher}"
-script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+command = "\"C:/Program Files/Git/bin/bash.exe\" {script}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = "C:/Program Files/Git/usr/bin"
 ```
 
@@ -180,15 +190,15 @@ Prerequisites: Cygwin installed at `C:/cygwin64`, with its `bash` package.
 
 | Field | Value |
 |---|---|
-| `command` | `C:/cygwin64/bin/bash.exe {launcher}` |
-| `script` | `#!/bin/sh\nexec {shebang} {script} {args}\n` |
+| `command` | `C:/cygwin64/bin/bash.exe {script}` |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
 | `path` | `C:/cygwin64/bin` |
 
 ```toml
 [[environments]]
 name = "cygwin"
-command = "C:/cygwin64/bin/bash.exe {launcher}"
-script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
+command = "C:/cygwin64/bin/bash.exe {script}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = "C:/cygwin64/bin"
 ```
 
@@ -199,20 +209,22 @@ disk, the plugin directory as the working directory, and the item arguments.
 
 Prerequisites: `wsl` on `PATH` and a default distribution with `sh`. The body
 names the script in the distro's own form, so `{script_posix}` is what makes
-this work: the default body's `{script}` is a Windows path the distro cannot
-open.
+this work: inside a body `{plugin}` is a Windows path the distro cannot open,
+while `{plugin_posix}` is the `/mnt/…` form it can. The body file itself
+(`{script_posix}`) is written under the cache directory, which WSL2 also sees
+under `/mnt/…`.
 
 | Field | Value |
 |---|---|
-| `command` | `wsl -- sh {launcher_posix}` |
-| `script` | `#!/bin/sh\nexec {shebang} {script_posix} {args}\n` |
+| `command` | `wsl -- sh {script_posix}` |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin_posix} {args}\n` |
 | `path` | empty |
 
 ```toml
 [[environments]]
 name = "wsl2"
-command = "wsl -- sh {launcher_posix}"
-script = "#!/bin/sh\nexec {shebang} {script_posix} {args}\n"
+command = "wsl -- sh {script_posix}"
+script = "#!/bin/sh\nexec {shebang} {plugin_posix} {args}\n"
 path = ""
 ```
 
@@ -224,20 +236,20 @@ plugin directory under `/mnt/<drive>/…`, and the item arguments. The Windows
 
 Prerequisites: a Docker-compatible CLI on `PATH` and the image named in
 `command` (`alpine` in the preset) pulled or pullable. The plugin directory is
-mounted at `/w` and made the working directory; the launcher directory is
-mounted read-only at `/l`.
+mounted at `/w` and made the working directory, and the directory holding the
+body file is mounted read-only at `/b`.
 
 | Field | Linux, macOS | Windows |
 |---|---|---|
-| `command` | `docker run --rm -v {launcher_dir}:/l:ro -v {cwd}:/w -w /w alpine sh /l/{launcher_name}` | `docker run --rm -v {launcher_dir:slash}:/l:ro -v {cwd:slash}:/w -w /w alpine sh /l/{launcher_name}` |
-| `script` | `#!/bin/sh\nexec sh ./{script_name} {args}\n` | `#!/bin/sh\nexec sh ./{script_name} {args}\n` |
+| `command` | `docker run --rm -v {script_dir}:/b:ro -v {cwd}:/w -w /w alpine sh /b/{script_name}` | `docker run --rm -v {script_dir:slash}:/b:ro -v {cwd:slash}:/w -w /w alpine sh /b/{script_name}` |
+| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
 | `path` | empty | empty |
 
 ```toml
 [[environments]]
 name = "docker"
-command = "docker run --rm -v {launcher_dir}:/l:ro -v {cwd}:/w -w /w alpine sh /l/{launcher_name}"
-script = "#!/bin/sh\nexec sh ./{script_name} {args}\n"
+command = "docker run --rm -v {script_dir}:/b:ro -v {cwd}:/w -w /w alpine sh /b/{script_name}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = ""
 ```
 
@@ -247,35 +259,37 @@ backslashes:
 ```toml
 [[environments]]
 name = "docker"
-command = "docker run --rm -v {launcher_dir:slash}:/l:ro -v {cwd:slash}:/w -w /w alpine sh /l/{launcher_name}"
-script = "#!/bin/sh\nexec sh ./{script_name} {args}\n"
+command = "docker run --rm -v {script_dir:slash}:/b:ro -v {cwd:slash}:/w -w /w alpine sh /b/{script_name}"
+script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
 path = ""
 ```
 
 What a plugin sees: the image's `sh` and whatever the image ships, `/w` as the
-working directory (the plugin directory, with the script as
-`./{script_name}`), the launcher at `/l/{launcher_name}`, and the item
-arguments. Only the working directory and the launcher directory cross into
-the container, so a plugin that reads a file outside them sees nothing there.
+working directory (the plugin directory, the same path it has on the host),
+the body at `/b/{script_name}`, and the item arguments. `{plugin}` is the
+host's absolute path, which is why the body runs the plugin through `/w`: a
+plugin that needs its siblings uses the working directory. Only those two
+directories cross into the container.
 Substitute `podman` for `docker` and the same arguments work, because the
 engine's `run`, `-v` and `-w` syntax is shared.
 
 ### SSH
 
 Prerequisites: an `ssh` client, a reachable host, and `sh` there. The host
-cannot read this disk, so `{script_body}` travels: the body makes the plugin's
-own text the child's input, and `{stdin}` hands that body to `sh`.
+cannot read this disk, so the body is the plugin's own text
+(`script = "{script_body}"`) and the command carries it as one quoted argument
+(`{script_text}`): `ssh` runs `sh -c` with the text, and `$0` is `sh` there.
 
 | Field | Value |
 |---|---|
-| `command` | `ssh user@host sh {stdin}` |
+| `command` | `ssh user@host sh -c {script_text}` |
 | `script` | `{script_body}` |
 | `path` | empty |
 
 ```toml
 [[environments]]
 name = "ssh"
-command = "ssh user@host sh {stdin}"
+command = "ssh user@host sh -c {script_text}"
 script = "{script_body}"
 path = ""
 ```
@@ -294,14 +308,14 @@ no terminal for that prompt.
 
 | Field | Value |
 |---|---|
-| `command` | `plink user@host sh {stdin}` |
+| `command` | `plink user@host sh -c {script_text}` |
 | `script` | `{script_body}` |
 | `path` | empty |
 
 ```toml
 [[environments]]
 name = "putty"
-command = "plink user@host sh {stdin}"
+command = "plink user@host sh -c {script_text}"
 script = "{script_body}"
 path = ""
 ```
@@ -312,7 +326,7 @@ directory and stdout; the script's text is what crosses.
 ## Presentation presets
 
 The presentation pair is global. `presentation_command` must contain
-`{launcher}`; `{run}` is the rendered environment line, so an action in any
+`{script}`; `{run}` is the rendered environment line, so an action in any
 recipe above still opens a window on this desktop. A preset also fills
 `presentation_script`: `#!/bin/sh\nexec {run:raw}\n` (shell), `@echo off\n{run:raw}\n`
 (batch), or the Terminal.app AppleScript body (`TERMINAL_APP_BODY` in
@@ -323,26 +337,26 @@ recipe above still opens a window on this desktop. A preset also fills
 | Preset | Platforms | `presentation_command` |
 |---|---|---|
 | Default | all | the platform's own value, below |
-| Terminal.app — waits for its shell, then runs the action | macOS | `osascript {launcher}` |
-| kitty — tab in a running instance, else a new window | Linux, macOS | `kitten @ launch --type=tab {launcher} 2>/dev/null \|\| kitty --detach {launcher}` |
-| Ghostty — new window | Linux | `ghostty -e {launcher}` |
-| Ghostty — new window (macOS) | macOS | `open -na Ghostty.app --args -e {launcher}` |
-| WezTerm — new window | Linux, macOS | `wezterm start -- {launcher}` |
-| Alacritty — new window | Linux, macOS | `alacritty -e {launcher}` |
-| GNOME Terminal — new window | Linux | `gnome-terminal -- {launcher}` |
-| Konsole — new window | Linux | `konsole -e {launcher}` |
-| foot — new window | Linux | `foot {launcher}` |
-| xterm — new window | Linux | `xterm -e {launcher}` |
-| Windows Terminal — new window | Windows | `wt -d {cwd} cmd /c {launcher}` (batch body) |
+| Terminal.app — waits for its shell, then runs the action | macOS | `osascript {script}` |
+| kitty — tab in a running instance, else a new window | Linux, macOS | `kitten @ launch --type=tab {script} 2>/dev/null \|\| kitty --detach {script}` |
+| Ghostty — new window | Linux | `ghostty -e {script}` |
+| Ghostty — new window (macOS) | macOS | `open -na Ghostty.app --args -e {script}` |
+| WezTerm — new window | Linux, macOS | `wezterm start -- {script}` |
+| Alacritty — new window | Linux, macOS | `alacritty -e {script}` |
+| GNOME Terminal — new window | Linux | `gnome-terminal -- {script}` |
+| Konsole — new window | Linux | `konsole -e {script}` |
+| foot — new window | Linux | `foot {script}` |
+| xterm — new window | Linux | `xterm -e {script}` |
+| Windows Terminal — new window | Windows | `wt -d {cwd} cmd /c {script}` (batch body) |
 
 The Default row is `default_presentation_command` per platform: `osascript
-{launcher}` on macOS; `$TERMINAL -e {launcher}` when `TERMINAL` is set on
-Linux, otherwise the first installed of `x-terminal-emulator -e {launcher}`,
-`gnome-terminal -- {launcher}`, `konsole -e {launcher}`, `alacritty -e
-{launcher}`, `kitty {launcher}`, `wezterm start -- {launcher}`, `foot
-{launcher}`, `xterm -e {launcher}`, falling back to `x-terminal-emulator -e
-{launcher}`; `wt -d {cwd} cmd /c {launcher}` on Windows when `wt` is installed,
-else `cmd /c start "" /k {launcher}`.
+{script}` on macOS; `$TERMINAL -e {script}` when `TERMINAL` is set on
+Linux, otherwise the first installed of `x-terminal-emulator -e {script}`,
+`gnome-terminal -- {script}`, `konsole -e {script}`, `alacritty -e
+{script}`, `kitty {script}`, `wezterm start -- {script}`, `foot
+{script}`, `xterm -e {script}`, falling back to `x-terminal-emulator -e
+{script}`; `wt -d {cwd} cmd /c {script}` on Windows when `wt` is installed,
+else `cmd /c start "" /k {script}`.
 
 ## Testing an environment
 
@@ -370,7 +384,7 @@ Two minutes, once per environment:
 3. Run it once from the command line and read the output:
    `trayscripter --dump probe.1m.sh`. A runner that is not found is logged
    rather than reported in the menu, so start the tray once with
-   `--log-level debug` and read the `environment: <launcher> via <program>`
+   `--log-level debug` and read the `environment: <plugin> via <program>`
    line to see which candidate was chosen.
 
 A wrong environment shows up in one of three ways: an empty output with `no

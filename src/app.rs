@@ -186,6 +186,15 @@ fn source_of(body: crate::url::EphemeralBody) -> crate::url::PluginSource {
     }
 }
 
+/// Why a configuration save did not happen.
+enum SaveFailure {
+    /// The draft itself: the page lists these beside the fields.
+    Problems(crate::config::Audit),
+    /// Something the save started and could not finish (autostart, the URL
+    /// handler); a sentence for the status line.
+    Message(String),
+}
+
 /// A prompt waiting for its answer.
 struct PendingConfirmation {
     summary: confirm::ConfirmationSummary,
@@ -477,7 +486,7 @@ impl App {
                 };
                 let metadata = self.states()[index].plugin.metadata.clone();
                 if !metadata.about_url.is_empty() {
-                    if let Err(e) = crate::platform::open_url(&metadata.about_url) {
+                    if let Err(e) = crate::platform::opener().open_url(&metadata.about_url) {
                         logging::plugin_log(
                             &plugin,
                             log::Level::Warn,
@@ -668,7 +677,8 @@ impl App {
             // The app tray icon.
             #[cfg(not(target_os = "linux"))]
             if tray::PRESENT_MENUS_OURSELVES {
-                self.show_app_menu();
+                self.presentation
+                    .show_app_menu(&self.host, self.control.is_some());
             }
             return;
         };
@@ -713,7 +723,14 @@ impl App {
         {
             // Nothing opened the menu: present it with current content.
             if opens && tray::PRESENT_MENUS_OURSELVES {
-                self.present_menu(target, index, Some((click.x, click.y)));
+                self.presentation.present_menu(
+                    &self.host,
+                    self.control.as_ref(),
+                    self.control.is_some(),
+                    target,
+                    index,
+                    Some((click.x, click.y)),
+                );
             }
         }
         #[cfg(target_os = "linux")]
@@ -723,8 +740,13 @@ impl App {
             let _ = opens;
             // The host has no native menu for a rich plugin on an X11 session,
             // so the popup is drawn at the click position instead.
-            self.presentation
-                .click_menu(&self.host, target, index, (click.x, click.y));
+            self.presentation.click_menu(
+                &self.host,
+                self.control.as_ref(),
+                target,
+                index,
+                (click.x, click.y),
+            );
         }
     }
 
@@ -854,6 +876,7 @@ impl App {
                     root: state.plugin.root().to_path_buf(),
                     enabled: state.enabled,
                     running: state.running,
+                    blocked: state.blocked.clone(),
                     interval_secs: state.plugin.interval().map(|d| d.as_secs_f64()),
                     // The DTO is bounded: a chatty plugin must not blow the
                     // response past the client's read limit.
@@ -909,6 +932,7 @@ impl App {
             launch_defaults: control::LaunchDefaults {
                 environment_command: crate::platform::default_environment_command(),
                 environment_script: crate::platform::default_environment_script(),
+                environment_path: crate::platform::default_environment_path(),
                 presentation_command: crate::platform::default_presentation_command(),
                 presentation_script: crate::platform::default_presentation_script(),
             },
@@ -931,44 +955,20 @@ impl App {
     /// KDE's or GNOME's own and needs no GSettings schema of ours. It takes no
     /// application state, which is what lets a worker thread run it while the tray
     /// keeps refreshing.
-    fn choose(kind: &str) -> Result<Option<std::path::PathBuf>, String> {
-        // The platform's own chooser: the XDG desktop portal on Linux, so the
-        // dialog is KDE's or GNOME's own and needs no GSettings schema of ours.
-        let directory = kind == kind_directory();
-        log::info!(
-            "opening the {} chooser",
-            if directory { "directory" } else { "file" }
-        );
-        let mut dialog = rfd::FileDialog::new().set_title(if directory {
-            "Choose a directory"
+    fn choose(kind: &str) -> Option<std::path::PathBuf> {
+        let picker = crate::platform::picker();
+        if kind == kind_directory() {
+            log::info!("opening the directory chooser");
+            picker.pick_directory("Choose a directory")
         } else {
-            "Choose a plugin"
-        });
-        if directory {
-            dialog = dialog.set_directory(crate::platform::default_plugin_dir());
-        } else {
-            dialog = dialog.add_filter(
-                "Plugins and packages",
+            log::info!("opening the file chooser");
+            picker.pick_file(
+                "Choose a plugin",
                 &[
                     "sh", "bash", "zsh", "py", "rb", "js", "ts", "mjs", "pl", "php", "swift", "zip",
                 ],
-            );
+            )
         }
-        let started = std::time::Instant::now();
-        let picked = if directory {
-            dialog.pick_folder()
-        } else {
-            dialog.pick_file()
-        };
-        match &picked {
-        Some(path) => log::info!("chooser returned {}", path.display()),
-        // Nothing at once is not somebody cancelling: no dialog opened.
-        None if started.elapsed() < std::time::Duration::from_secs(1) => log::warn!(
-            "no chooser opened: the XDG desktop portal is not running and zenity is not installed, so type the path in the field instead"
-        ),
-        None => log::info!("chooser cancelled"),
-    }
-        Ok(picked)
     }
 
     /// Answer a picker request on a worker thread.
@@ -978,9 +978,8 @@ impl App {
         } else {
             kind_file()
         };
-        match Self::choose(kind) {
-            Ok(path) => ControlResponse::Path { path },
-            Err(message) => ControlResponse::Error { message },
+        ControlResponse::Path {
+            path: Self::choose(kind),
         }
     }
 
@@ -1149,7 +1148,8 @@ impl App {
             Command::Notify(notification) => {
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
-                    let outcome = crate::notify::send(&notification)
+                    let outcome = crate::platform::notifier()
+                        .send(&notification)
                         .map(|()| "notification shown".to_string());
                     let _ = proxy.send_event(UserEvent::SchemeApplied {
                         outcome,
@@ -1496,7 +1496,7 @@ impl App {
             || Err("this session cannot show the confirmation a URL install needs".to_string()),
             |server| {
                 let url = server.confirm_url(id)?;
-                crate::platform::open_url(&url)
+                crate::platform::opener().open_url(&url)
             },
         );
         match result {
@@ -1942,7 +1942,19 @@ impl App {
                     None => ControlResponse::Ok,
                 }
             }
+            ControlRequest::ValidateDraft { config } => {
+                let audit = config.audit();
+                ControlResponse::Problems {
+                    errors: audit.errors,
+                    repairs: audit.repairs,
+                }
+            }
             ControlRequest::SaveConfig { config } => match self.save_config(*config) {
+                Err(SaveFailure::Problems(audit)) => ControlResponse::Problems {
+                    errors: audit.errors,
+                    repairs: audit.repairs,
+                },
+                Err(SaveFailure::Message(message)) => ControlResponse::Error { message },
                 Ok(message) => {
                     // A mode that no longer paints the screen drops the picture
                     // it kept, and a mode that now wants one takes it.
@@ -1954,7 +1966,6 @@ impl App {
                     }
                     ControlResponse::Notice { message }
                 }
-                Err(message) => ControlResponse::Error { message },
             },
             ControlRequest::SaveVariables { plugin, values } => {
                 let Some(index) = self.states().iter().position(|s| s.plugin.id == plugin) else {
@@ -2026,13 +2037,11 @@ impl App {
             // map a dialog whose parent is not topmost (`Tried to map a popup
             // with a non-top most parent`). The configuration window is a real
             // window, so it runs the chooser when it exists.
-            ControlRequest::PickFile => match Self::choose(kind_file()) {
-                Ok(path) => ControlResponse::Path { path },
-                Err(message) => ControlResponse::Error { message },
+            ControlRequest::PickFile => ControlResponse::Path {
+                path: Self::choose(kind_file()),
             },
-            ControlRequest::PickDirectory => match Self::choose(kind_directory()) {
-                Ok(path) => ControlResponse::Path { path },
-                Err(message) => ControlResponse::Error { message },
+            ControlRequest::PickDirectory => ControlResponse::Path {
+                path: Self::choose(kind_directory()),
             },
             // The menu process draws what the tray knows: the document once,
             // the rows while it is open, and the actions it reports.
@@ -2317,8 +2326,12 @@ impl App {
                         message: "cannot open the rich menu".to_string(),
                     };
                 }
-                self.presentation
-                    .present_menu_at_icon(&self.host, target, index);
+                self.presentation.present_menu_at_icon(
+                    &self.host,
+                    self.control.as_ref(),
+                    target,
+                    index,
+                );
                 if self.presentation.has_popup(index) {
                     ControlResponse::Ok
                 } else {
@@ -2336,7 +2349,7 @@ impl App {
         self.store.persist()
     }
 
-    fn save_config(&mut self, mut next: Config) -> Result<String, String> {
+    fn save_config(&mut self, mut next: Config) -> Result<String, SaveFailure> {
         let previous_startup = self.config().run_at_startup;
         let previous_access = self.config().url_access_level();
         // A mapping names a plugin that has to be here, so one that names none
@@ -2352,7 +2365,9 @@ impl App {
         }
         let startup_wanted = next.run_at_startup;
         let access_wanted = next.url_access_level();
-        self.store.save(next)?;
+        if let Err(audit) = self.store.save(next) {
+            return Err(SaveFailure::Problems(audit));
+        }
         logging::set_level(&self.config().log_level);
         self.warn_about_rich_availability();
         let scale = crate::tray::render::scale_for(
@@ -2368,12 +2383,14 @@ impl App {
         self.presentation
             .rescale(&self.host, self.control.is_some());
         if startup_wanted != previous_startup {
-            crate::autostart::set_enabled(startup_wanted).map_err(|e| {
-                format!(
-                    "cannot {} running at startup: {e}",
-                    if startup_wanted { "enable" } else { "disable" }
-                )
-            })?;
+            crate::platform::autostart()
+                .set_enabled(startup_wanted)
+                .map_err(|e| {
+                    SaveFailure::Message(format!(
+                        "cannot {} running at startup: {e}",
+                        if startup_wanted { "enable" } else { "disable" }
+                    ))
+                })?;
         }
         if access_wanted != previous_access {
             let result = match access_wanted {
@@ -2381,14 +2398,14 @@ impl App {
                 _ => crate::url::unregister_scheme(),
             };
             result.map_err(|e| {
-                format!(
+                SaveFailure::Message(format!(
                     "cannot {} the URL handler: {e}",
                     if access_wanted == crate::url::Access::All {
                         "register"
                     } else {
                         "unregister"
                     }
-                )
+                ))
             })?;
         }
         let message = "configuration reloaded".to_string();
@@ -2627,7 +2644,7 @@ fn kind_directory() -> &'static str {
 
 /// Open one of the application's own paths with the platform opener.
 fn open_path(path: &std::path::Path) -> ControlResponse {
-    match crate::platform::open_url(&path.to_string_lossy()) {
+    match crate::platform::opener().open_url(&path.to_string_lossy()) {
         Ok(()) => ControlResponse::Ok,
         Err(message) => ControlResponse::Error { message },
     }
@@ -2804,7 +2821,7 @@ pub fn run(
     let scale = crate::tray::render::scale_for(Some(monitor_scale), config.tray_scale);
     // A notification's click is only delivered to a delegate that was in place
     // before it was posted.
-    crate::notify::prepare();
+    crate::platform::notifier().prepare();
     let proxy = event_loop.create_proxy();
     let control = match ControlServer::start(proxy.clone()) {
         Ok(server) => Some(server),
@@ -2830,7 +2847,7 @@ pub fn run(
     // not fatal. Only macOS is quiet about it: a development build there has no
     // bundle, so it would say so on every start.
     let quiet = cfg!(target_os = "macos");
-    if let Err(e) = crate::autostart::set_enabled(config.run_at_startup) {
+    if let Err(e) = crate::platform::autostart().set_enabled(config.run_at_startup) {
         let message = format!(
             "cannot {} running at startup: {e}",
             if config.run_at_startup {

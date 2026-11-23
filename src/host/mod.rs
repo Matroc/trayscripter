@@ -32,6 +32,10 @@ pub struct PluginHost {
     /// Environment a `refreshplugin?…` URL passed for the next run of a plugin,
     /// consumed when that run starts.
     pending_url_env: BTreeMap<crate::plugin::PluginId, BTreeMap<String, String>>,
+    /// Root for a run's cache and body files, or the platform's own. A test
+    /// names one so it never writes to the user's cache, and a sandbox without
+    /// a home directory still has somewhere to put a body.
+    cache_root: Option<PathBuf>,
 }
 
 impl PluginHost {
@@ -43,7 +47,11 @@ impl PluginHost {
     ) -> Self {
         let states = plugin::discover(config)
             .into_iter()
-            .map(|plugin| PluginState::new(plugin, true))
+            .map(|plugin| {
+                let mut state = PluginState::new(plugin, true);
+                block_if_broken(&mut state, config);
+                state
+            })
             .collect();
         let disabled = plugin::discover_disabled(config);
         Self {
@@ -53,7 +61,14 @@ impl PluginHost {
             theme,
             notify,
             pending_url_env: BTreeMap::new(),
+            cache_root: None,
         }
+    }
+
+    /// Put every run's cache and body files under `root`, which a test names.
+    pub fn with_cache_root(mut self, root: Option<PathBuf>) -> Self {
+        self.cache_root = root;
+        self
     }
 
     pub fn plugins(&self) -> &[PluginState] {
@@ -119,6 +134,7 @@ impl PluginHost {
     /// whose output matters.
     pub fn start_run(&mut self, index: usize, reason: RefreshReason) {
         let config = self.config.clone();
+        let cache_root = self.cache_root.clone();
         let Some(state) = self.states.get_mut(index) else {
             return;
         };
@@ -162,7 +178,7 @@ impl PluginHost {
                     seq,
                     cancel,
                     data_root: None,
-                    cache_root: None,
+                    cache_root: cache_root.clone(),
                     url_env: url_env.clone(),
                 },
                 child,
@@ -204,7 +220,7 @@ impl PluginHost {
                 seq,
                 cancel,
                 data_root: None,
-                cache_root: None,
+                cache_root: cache_root.clone(),
                 url_env,
             };
             let result = runner::run(&request, &child);
@@ -278,7 +294,9 @@ impl PluginHost {
         // A forced refresh on open already resets the timer - but only where
         // it runs; on Linux `refreshOnOpen` cannot run, so the delay still
         // applies.
-        if state.plugin.metadata.refresh_on_open && !cfg!(target_os = "linux") {
+        if state.plugin.metadata.refresh_on_open
+            && !crate::present::select::capabilities().host_opens_menu
+        {
             return;
         }
         // A cron occurrence is a fixed point in time and has no interval to cap
@@ -401,9 +419,17 @@ impl PluginHost {
                 Some(mut state) => {
                     state.set_plugin(plugin);
                     state.enabled = true;
+                    // The environment it runs in may be one that a save just
+                    // fixed, or broke: the answer is recomputed, not kept from
+                    // the discovery that saw the old configuration.
+                    block_if_broken(&mut state, &self.config);
                     states.push(state);
                 }
-                None => states.push(PluginState::new(plugin, true)),
+                None => {
+                    let mut state = PluginState::new(plugin, true);
+                    block_if_broken(&mut state, &self.config);
+                    states.push(state);
+                }
             }
         }
         self.states = states;
@@ -416,6 +442,16 @@ impl PluginHost {
         log::info!("{message}");
         message
     }
+}
+
+/// Mark a plugin whose environment cannot run anything, so no run starts in
+/// it and the UI can say why. The check is cheap — four templates — and runs
+/// once per discovery rather than once per tick.
+fn block_if_broken(state: &mut PluginState, config: &Config) {
+    let name = config.plugin_environment(&state.plugin.paths.name_part);
+    state.blocked = config
+        .environment_problem(name)
+        .map(|problem| problem.message);
 }
 
 #[cfg(all(test, unix))]
@@ -447,18 +483,17 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A configuration whose environment runs the script itself, so a run does
-    /// not depend on the launcher a platform's preset writes or on a cache
-    /// directory existing: this test measures the host, not the launch
-    /// templates.
+    /// A configuration whose environment runs the plugin through a body file,
+    /// written under the test's own cache directory: this test measures the
+    /// host, not the platform's launch presets.
     fn config(dir: &Path) -> Config {
         let mut config = Config {
             plugin_dirs: vec![dir.to_path_buf()],
             ..Config::default()
         };
         config.environments = vec![crate::config::Environment {
-            command: "{script}".to_string(),
-            script: "{script}".to_string(),
+            command: "sh {script}".to_string(),
+            script: "exec {plugin}".to_string(),
             ..crate::config::Environment::default_entry()
         }];
         crate::plugin::ensure_plugin_dirs(&config);
@@ -470,14 +505,81 @@ mod tests {
     /// discovery, a run, its result and a reload are all testable here.
     fn host(config: &Config) -> (PluginHost, mpsc::Receiver<UserEvent>) {
         let (tx, rx) = mpsc::channel();
+        let root = config
+            .plugin_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(std::env::temp_dir);
         let host = PluginHost::new(
             config,
             Theme::Light,
             Arc::new(move |event| {
                 let _ = tx.send(event);
             }),
-        );
+        )
+        // Body files go under the test's own directory: a sandbox with no home
+        // directory (a Nix build) has no cache directory to write to.
+        .with_cache_root(Some(root.join(".cache")));
         (host, rx)
+    }
+
+    /// A reload re-reads the environment a plugin runs in: fixing the broken
+    /// template has to unblock it, and breaking a working one has to block it.
+    #[test]
+    fn a_reload_reevaluates_a_blocked_plugin() {
+        let dir = temp_dir("reblock");
+        write_plugin(&dir.join("a.1m.sh"));
+        let mut config = config(&dir);
+        config.environments = vec![crate::config::Environment {
+            command: "bash {bogus}".to_string(),
+            ..crate::config::Environment::default_entry()
+        }];
+        let (mut host, _events) = host(&config);
+        assert!(host.plugins()[0].is_blocked());
+
+        let fixed = crate::config::Config {
+            plugin_dirs: config.plugin_dirs.clone(),
+            ..crate::config::Config::default()
+        };
+        host.set_config(&fixed);
+        host.reload(&[]);
+        assert!(
+            !host.plugins()[0].is_blocked(),
+            "a fixed environment has to unblock the plugin: {:?}",
+            host.plugins()[0].blocked
+        );
+
+        // And the other way round: a broken environment blocks a plugin that
+        // was running fine.
+        config.environments[0].command = "bash {bogus}".to_string();
+        host.set_config(&config);
+        host.reload(&[]);
+        assert!(host.plugins()[0].is_blocked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A broken environment blocks its plugin instead of running it: the
+    /// state carries the sentence, and the scheduler never hands it out.
+    #[test]
+    fn a_broken_environment_blocks_the_plugin_it_would_run() {
+        let dir = temp_dir("blocked");
+        write_plugin(&dir.join("a.1m.sh"));
+        let mut config = config(&dir);
+        config.environments = vec![crate::config::Environment {
+            command: "bash {bogus}".to_string(),
+            ..crate::config::Environment::default_entry()
+        }];
+        let (host, _events) = host(&config);
+        let state = &host.plugins()[0];
+        let blocked = state.blocked.as_ref().expect("the plugin is blocked");
+        assert!(blocked.contains("{bogus}"), "{blocked}");
+        assert!(state.is_blocked());
+        assert!(
+            host.due(Instant::now() + Duration::from_secs(3600))
+                .is_empty(),
+            "a blocked plugin is never due"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -585,11 +687,14 @@ mod tests {
         host.reload(&[]);
         assert_eq!(host.plugins().len(), 1);
         let plugin = &host.plugins()[0].plugin;
-        assert_eq!(plugin.id.as_str(), second.to_string_lossy());
+        // The id is the canonical path, and on macOS `/var` is a symlink to
+        // `/private/var`, so the expectation is canonicalised too.
+        let renamed = second.canonicalize().unwrap();
+        assert_eq!(plugin.id.as_str(), renamed.to_string_lossy());
         assert_eq!(plugin.paths.name_part, "b");
         assert_eq!(
             plugin.paths.vars,
-            second.with_file_name("b.1m.sh.vars.json"),
+            renamed.with_file_name("b.1m.sh.vars.json"),
             "the vars file is the one beside the script that exists"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -12,7 +12,10 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+pub mod seams;
+
 pub use imp::default_environment_command;
+pub use imp::default_environment_path;
 pub use imp::default_plugin_dir;
 pub use imp::default_presentation_command;
 pub use imp::default_presentation_script;
@@ -21,10 +24,113 @@ pub use imp::display_env;
 pub use imp::open_url;
 pub use imp::os_version;
 
+/// The desktop's own notification service, prepared for posting.
+pub fn notifier() -> &'static dyn seams::Notifier {
+    &NOTIFIER
+}
+
+/// Run at login through the platform's own mechanism.
+pub fn autostart() -> &'static dyn seams::Autostart {
+    &AUTOSTART
+}
+
+/// The desktop's opener for a URL or a path.
+pub fn opener() -> &'static dyn seams::Opener {
+    &OPENER
+}
+
+/// The system's global-shortcut registration, when this session has one.
+pub fn hotkeys(
+    notify: impl Fn(&str) + Send + Sync + 'static,
+) -> Option<Box<dyn seams::HotkeyHost>> {
+    crate::hotkey::Registry::new(notify)
+        .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
+        .ok()
+        .map(|registry| Box::new(registry) as Box<dyn seams::HotkeyHost>)
+}
+
+/// The desktop's file and directory chooser.
+pub fn picker() -> &'static dyn seams::FilePicker {
+    &PICKER
+}
+
+static NOTIFIER: DesktopNotifier = DesktopNotifier;
+static AUTOSTART: DesktopAutostart = DesktopAutostart;
+static OPENER: DesktopOpener = DesktopOpener;
+static PICKER: DesktopPicker = DesktopPicker;
+
+/// The notification service this build posts through.
+struct DesktopNotifier;
+
+impl seams::Notifier for DesktopNotifier {
+    fn prepare(&self) {
+        crate::notify::prepare();
+    }
+
+    fn send(&self, notification: &crate::url::Notification) -> Result<(), String> {
+        crate::notify::send(notification)
+    }
+}
+
+/// Login items and autostart entries.
+struct DesktopAutostart;
+
+impl seams::Autostart for DesktopAutostart {
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        crate::autostart::set_enabled(enabled)
+    }
+}
+
+/// The platform's own URL opener.
+struct DesktopOpener;
+
+impl seams::Opener for DesktopOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        crate::platform::open_url(url)
+    }
+}
+
+/// The platform's own chooser. On Linux it is the XDG desktop portal, so the
+/// dialog is KDE's or GNOME's own and needs no GSettings schema of ours.
+struct DesktopPicker;
+
+impl seams::FilePicker for DesktopPicker {
+    fn pick_file(&self, title: &str, filters: &[&str]) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if !filters.is_empty() {
+            dialog = dialog.add_filter("Plugins and packages", filters);
+        }
+        let started = std::time::Instant::now();
+        chooser(dialog.pick_file(), started)
+    }
+
+    fn pick_directory(&self, title: &str) -> Option<PathBuf> {
+        let dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .set_directory(crate::platform::default_plugin_dir());
+        let started = std::time::Instant::now();
+        chooser(dialog.pick_folder(), started)
+    }
+}
+
+/// Report what the chooser did. Returning faster than a dialog can be drawn
+/// means none opened at all — not a cancellation, and the person needs to know
+/// why, because the field they were pointing at is still empty.
+fn chooser(picked: Option<PathBuf>, started: std::time::Instant) -> Option<PathBuf> {
+    match &picked {
+        Some(path) => log::info!("chooser returned {}", path.display()),
+        None if started.elapsed() < std::time::Duration::from_secs(1) => log::warn!(
+            "no chooser opened: the XDG desktop portal is not running and zenity is not installed, so type the path in the field instead"
+        ),
+        None => log::info!("chooser cancelled"),
+    }
+    picked
+}
+
 /// The default environment body: a POSIX shell script, which is what every
 /// environment that can run a plugin reads.
 pub fn default_environment_script() -> String {
-    "#!/bin/sh\nexec {shebang} {script} {args}\n".to_string()
+    "#!/bin/sh\nexec {shebang} {plugin} {args}\n".to_string()
 }
 
 /// Path of the central application log file.

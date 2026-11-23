@@ -145,6 +145,20 @@ enum Backend {
     Portal(crate::portal::shortcuts::Bindings),
 }
 
+impl crate::platform::seams::HotkeyHost for Registry {
+    fn sync(&mut self, wanted: &BTreeMap<String, Shortcut>) {
+        Registry::sync(self, wanted);
+    }
+
+    fn action_for(&self, id: u32) -> Option<String> {
+        Registry::action_for(self, id)
+    }
+
+    fn action_for_chord(&self, chord: &str) -> Option<String> {
+        Registry::action_for_chord(self, chord)
+    }
+}
+
 pub struct Registry {
     backend: Backend,
     /// chord → what it does, for both dispatch paths.

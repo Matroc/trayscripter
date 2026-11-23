@@ -22,8 +22,9 @@ use crate::logging;
 use crate::menu::{self, ClickAction};
 use crate::model::has_action;
 
+use crate::present::item::{self as items, ItemHost};
 use crate::theme::Theme;
-use crate::tray::{self, Tray};
+use crate::tray;
 
 /// the actions.
 enum RichMenu {
@@ -84,8 +85,8 @@ const FOCUS_GUARD: Duration = Duration::from_millis(400);
 /// Every surface this process draws for the plugins it watches.
 pub struct Presentation {
     // ---- tray items ----
-    trays: Vec<Option<Tray>>,
-    app_tray: Option<Tray>,
+    trays: Vec<Option<Box<dyn crate::present::item::Item>>>,
+    app_tray: Option<Box<dyn crate::present::item::Item>>,
     /// Dispatch ids of every built menu.
     actions: HashMap<String, ClickAction>,
     /// Rendered content hash per plugin, so an unchanged menu is not replaced.
@@ -102,7 +103,7 @@ pub struct Presentation {
     shortcuts: Vec<BTreeMap<String, crate::hotkey::Shortcut>>,
     /// Platform shortcut registrations; `None` when the platform cannot
     /// provide them.
-    hotkeys: Option<crate::hotkey::Registry>,
+    hotkeys: Option<Box<dyn crate::platform::seams::HotkeyHost>>,
     /// Plugins whose menu open started a `refreshOnOpen` run; that run's
     /// completion presents the menu. The click anchor is kept for that, `None`
     /// when the host anchors the menu itself.
@@ -169,11 +170,9 @@ impl Presentation {
             pending_app_menu: None,
             app_menu_key: None,
             shortcuts: Vec::new(),
-            hotkeys: crate::hotkey::Registry::new(move |chord: &str| {
+            hotkeys: crate::platform::hotkeys(move |chord: &str| {
                 let _ = hotkey_proxy.send_event(UserEvent::PortalShortcut(chord.to_string()));
-            })
-            .map_err(|e| log::warn!("global hotkeys unavailable: {e}"))
-            .ok(),
+            }),
             pending_menu_open: HashMap::new(),
             documents: HashMap::new(),
             settings_window: None,
@@ -267,17 +266,31 @@ impl Presentation {
     }
 
     /// Present a plugin's menu at the tray icon's own anchor, without a click.
+    ///
+    /// The control server is what a menu process needs on Linux (it fetches the
+    /// rows and reports the chosen one), so it is passed through rather than
+    /// dropped: without it the caller falls back to a native menu nobody shows.
     pub fn present_menu_at_icon(
         &mut self,
         host: &PluginHost,
+        control: Option<&ControlServer>,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
         index: usize,
     ) {
-        let Some(model) = self.menu_model(host, true, index) else {
+        let control_available = control.is_some();
+        let Some(model) = self.menu_model(host, control_available, index) else {
             return;
         };
         let anchor = self.anchor(index, None);
-        self.show_rich_menu(host, None, true, target, index, &model, anchor);
+        self.show_rich_menu(
+            host,
+            control,
+            control_available,
+            target,
+            index,
+            &model,
+            anchor,
+        );
     }
 
     /// A plugin's menu model, for a caller that needs the rows (the control
@@ -331,16 +344,26 @@ impl Presentation {
     pub fn click_menu(
         &mut self,
         host: &PluginHost,
+        control: Option<&ControlServer>,
         target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
         index: usize,
         click: (f64, f64),
     ) {
-        let Some(model) = self.menu_model(host, true, index) else {
+        let control_available = control.is_some();
+        let Some(model) = self.menu_model(host, control_available, index) else {
             return;
         };
         if self.rich_renders(index, &model) {
             let anchor = crate::webview::Anchor::Click(click);
-            self.show_rich_menu(host, None, true, target, index, &model, anchor);
+            self.show_rich_menu(
+                host,
+                control,
+                control_available,
+                target,
+                index,
+                &model,
+                anchor,
+            );
         }
     }
 
@@ -552,7 +575,7 @@ impl Presentation {
             let Some(menu) = self.build_app_menu(host, control_available) else {
                 return;
             };
-            self.app_tray = tray::create_app(
+            self.app_tray = items::items().create_app(
                 self.theme,
                 self.scale,
                 menu,
@@ -704,22 +727,24 @@ impl Presentation {
             } else {
                 tray.set_menu(None);
             }
-            self.apply_click_policy(host, index, tray);
+            self.apply_click_policy(host, index, tray.as_ref());
         } else {
-            let tray = tray::create(
-                &host.plugins()[index],
-                self.theme,
-                self.scale,
-                tray::Presentation {
-                    compact: crate::tray::compact_items(&self.config),
-                    attach_menu,
+            let tray = items::items().create(
+                items::ItemRequest {
+                    state: &host.plugins()[index],
+                    theme: self.theme,
+                    scale: self.scale,
+                    presentation: tray::Presentation {
+                        compact: crate::tray::compact_items(&self.config),
+                        attach_menu,
+                    },
+                    events: &self.tray_events,
+                    activate: &self.activate,
                 },
                 built,
-                &self.tray_events,
-                &self.activate,
             );
             if let Some(tray) = &tray {
-                self.apply_click_policy(host, index, tray);
+                self.apply_click_policy(host, index, tray.as_ref());
             }
             self.trays[index] = tray;
         }
@@ -727,8 +752,7 @@ impl Presentation {
     }
 
     #[cfg(not(target_os = "linux"))]
-    #[cfg(not(target_os = "linux"))]
-    fn apply_pending_menu(&mut self, host: &PluginHost, control_available: bool, index: usize) {
+    fn apply_pending_menu(&mut self, host: &PluginHost, index: usize) {
         let Some((signature, model)) = self.pending_menus.get_mut(index).and_then(Option::take)
         else {
             return;
@@ -790,7 +814,8 @@ impl Presentation {
     /// True where the popup replaces the native menu entirely (Linux X11): the
     /// tray icon then gets no native menu at all.
     fn rich_owns_menu(&self, index: usize, model: &menu::MenuModel) -> bool {
-        cfg!(target_os = "linux") && self.rich_renders(index, model)
+        crate::present::select::capabilities().rich_replaces_native_menu()
+            && self.rich_renders(index, model)
     }
 
     /// Where a plugin's menu belongs: under its tray icon when the platform
@@ -800,7 +825,7 @@ impl Presentation {
             .trays
             .get(index)
             .and_then(Option::as_ref)
-            .and_then(Tray::rect)
+            .and_then(|tray| tray.rect())
         {
             return crate::webview::Anchor::Tray(rect);
         }
@@ -832,7 +857,9 @@ impl Presentation {
                 }
             }
             "transparent" => Backdrop::Transparent,
-            _ if cfg!(target_os = "linux") && crate::webview::screen_grab_possible() => {
+            _ if crate::present::select::capabilities().backdrop_needs_picture
+                && crate::webview::screen_grab_possible() =>
+            {
                 Backdrop::Screenshot
             }
             _ => Backdrop::Transparent,
@@ -898,7 +925,6 @@ impl Presentation {
     }
 
     #[cfg(not(target_os = "linux"))]
-    #[cfg(not(target_os = "linux"))]
     pub fn present_menu(
         &mut self,
         host: &PluginHost,
@@ -924,7 +950,7 @@ impl Presentation {
             );
             return;
         }
-        self.apply_pending_menu(host, control_available, index);
+        self.apply_pending_menu(host, index);
         if let Some(Some(tray)) = self.trays.get(index) {
             tray.show_menu();
         }
@@ -963,7 +989,9 @@ impl Presentation {
                 // The desktop has moved on since this window was created: its
                 // picture is taken per open, not per window.
                 if popup.backdrop == crate::webview::Backdrop::Screenshot {
-                    if let Some(script) = crate::webview::fresh_backdrop_script(monitor) {
+                    if let Some(script) =
+                        crate::webview::fresh_backdrop_script(monitor, self.monitor_factor)
+                    {
                         popup.refresh_backdrop(&script);
                     }
                 }
@@ -1040,6 +1068,7 @@ impl Presentation {
 
     #[cfg(all(feature = "webview", target_os = "linux"))]
     #[cfg(all(feature = "webview", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     fn show_menu_process(
         &mut self,
         host: &PluginHost,
@@ -1051,6 +1080,9 @@ impl Presentation {
         factor: f64,
     ) {
         let plugin = host.plugins()[index].plugin.clone();
+        // The control server is the same fact the rest of the presenter calls
+        // `control_available`; this function only receives its handle.
+        let control_available = control.is_some();
         let Some(server) = control else {
             self.show_native_menu(host, control_available, index);
             return;
@@ -1165,10 +1197,11 @@ impl Presentation {
     }
 
     /// Present the native menu for a plugin whose popup is unavailable.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn show_native_menu(&mut self, host: &PluginHost, control_available: bool, index: usize) {
         #[cfg(not(target_os = "linux"))]
         {
-            self.apply_pending_menu(host, control_available, index);
+            self.apply_pending_menu(host, index);
             if let Some(Some(tray)) = self.trays.get(index) {
                 tray.show_menu();
             }
@@ -1226,7 +1259,7 @@ impl Presentation {
                         format_args!("cannot open a webview: {e}; opening in the browser"),
                     );
                 }
-                if let Err(e) = crate::platform::open_url(&request.url) {
+                if let Err(e) = crate::platform::opener().open_url(&request.url) {
                     log::warn!("cannot open {}: {e}", request.url);
                 }
             }
@@ -1240,7 +1273,6 @@ impl Presentation {
         self.focus_guards.clear();
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[cfg(not(target_os = "linux"))]
     fn apply_pending_app_menu(&mut self, host: &PluginHost, control_available: bool) {
         let Some(signature) = self.pending_app_menu.take() else {
@@ -1256,7 +1288,6 @@ impl Presentation {
         log::debug!("app menu applied on click");
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[cfg(not(target_os = "linux"))]
     pub fn show_app_menu(&mut self, host: &PluginHost, control_available: bool) {
         self.apply_pending_app_menu(host, control_available);
@@ -1367,7 +1398,12 @@ impl Presentation {
         registry.sync(&wanted);
     }
 
-    fn apply_click_policy(&self, host: &PluginHost, index: usize, tray: &Tray) {
+    fn apply_click_policy(
+        &self,
+        host: &PluginHost,
+        index: usize,
+        tray: &dyn crate::present::item::Item,
+    ) {
         if tray::PRESENT_MENUS_OURSELVES {
             // The click handler presents the menu after installing pending
             // content; an attached menu would be shown by the platform first.
@@ -1386,9 +1422,11 @@ impl Presentation {
         if index >= host.plugins().len() {
             return;
         }
-        if !host.plugins()[index].enabled {
+        // A plugin whose environment cannot run anything shows no tray item,
+        // whatever it last drew: its menu still explains itself, through the
+        // app's own item.
+        if !host.plugins()[index].enabled || host.plugins()[index].is_blocked() {
             if let Some(Some(tray)) = self.trays.get_mut(index) {
-                tray.set_visible(false);
                 tray.set_visible(false);
             }
             return;
@@ -1402,7 +1440,7 @@ impl Presentation {
         let scale = self.scale;
         let (state, trays) = (&host.plugins()[index], &mut self.trays);
         if let Some(Some(tray)) = trays.get_mut(index) {
-            tray::update(tray, state, theme, scale, compact);
+            tray.update(state, theme, scale, compact);
             if !tray::PRESENT_MENUS_OURSELVES {
                 let (left, right) = crate::app::click_policy(refresh_on_open, header_action);
                 tray.set_click_policy(left, right);

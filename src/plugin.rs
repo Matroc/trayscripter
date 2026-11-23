@@ -225,7 +225,7 @@ pub fn discover(config: &Config) -> Vec<Plugin> {
 /// an oversized file must not allocate every five seconds.
 const MAX_IGNORE_BYTES: usize = 64 * 1024;
 
-fn load_ignore(root: &Path) -> Vec<globset::GlobMatcher> {
+fn load_ignore(root: &Path) -> Vec<crate::glob::Glob> {
     let path = root.join(".swiftbarignore");
     let Some((bytes, truncated)) = read_capped(&path, MAX_IGNORE_BYTES) else {
         return Vec::new();
@@ -248,8 +248,8 @@ fn load_ignore(root: &Path) -> Vec<globset::GlobMatcher> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| match globset::Glob::new(line) {
-            Ok(glob) => Some(glob.compile_matcher()),
+        .filter_map(|line| match crate::glob::Glob::new(line) {
+            Ok(glob) => Some(glob),
             Err(e) => {
                 log::warn!("invalid .swiftbarignore pattern {line:?}: {e}");
                 None
@@ -261,7 +261,7 @@ fn load_ignore(root: &Path) -> Vec<globset::GlobMatcher> {
 /// What one discovery pass shares across the whole walk.
 struct Discovery<'a> {
     root: &'a Path,
-    ignore: &'a [globset::GlobMatcher],
+    ignore: &'a [crate::glob::Glob],
     config: &'a Config,
     overrides: &'a crate::config::Overrides,
 }
@@ -301,7 +301,7 @@ fn scan_root(
         if discovery
             .ignore
             .iter()
-            .any(|glob| glob.is_match(&relative_match))
+            .any(|glob| glob.is_match_str(&relative_match))
         {
             continue;
         }
@@ -589,10 +589,6 @@ pub fn name_parts(display_path: &Path) -> (String, String) {
 
 /// The key a plugin's environment mapping uses: the name part of its file name,
 /// without interval components, extension or `.disabled` suffix.
-pub fn environment_key(display_path: &Path) -> String {
-    name_parts(display_path).0
-}
-
 /// The directory name a package carries: the name, its interval, an optional
 /// `.swiftbar` suffix, and `.disabled` when it is switched off.
 fn package_name(name: &str, interval: &str, swiftbar: bool, enabled: bool) -> String {
@@ -911,7 +907,7 @@ pub fn discover_disabled(config: &Config) -> Vec<DisabledPlugin> {
 }
 
 /// Collect the `.disabled` entries of one plugin directory.
-fn scan_disabled(root: &Path, ignore: &[globset::GlobMatcher], disabled: &mut Vec<DisabledPlugin>) {
+fn scan_disabled(root: &Path, ignore: &[crate::glob::Glob], disabled: &mut Vec<DisabledPlugin>) {
     let Ok(entries) = fs::read_dir(root) else {
         log::warn!("cannot read directory {}", root.display());
         return;
@@ -925,7 +921,7 @@ fn scan_disabled(root: &Path, ignore: &[globset::GlobMatcher], disabled: &mut Ve
             continue;
         }
         let relative_match = name_str.replace('\\', "/");
-        if ignore.iter().any(|glob| glob.is_match(&relative_match)) {
+        if ignore.iter().any(|glob| glob.is_match_str(&relative_match)) {
             continue;
         }
         let Some(stripped) = name_str.strip_suffix(".disabled") else {
@@ -946,7 +942,7 @@ fn scan_disabled(root: &Path, ignore: &[globset::GlobMatcher], disabled: &mut Ve
             continue;
         }
         let name = stripped.split('.').next().unwrap_or_default().to_string();
-        let name_part = environment_key(named);
+        let name_part = name_parts(named).0;
         disabled.push(DisabledPlugin {
             name,
             name_part,

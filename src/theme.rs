@@ -89,9 +89,108 @@ pub fn current() -> Theme {
 
 /// The desktop's own answer, or the light theme when it cannot be asked.
 fn detect() -> Theme {
-    match dark_light::detect() {
-        Ok(dark_light::Mode::Dark) => Theme::Dark,
-        Ok(dark_light::Mode::Light | dark_light::Mode::Unspecified) | Err(_) => Theme::Light,
+    imp::detect().unwrap_or(Theme::Light)
+}
+
+/// The desktop's setting, read where the platform keeps it.
+///
+/// Each platform asks its own source: the portal on Linux (the same D-Bus
+/// interface the screenshot code already speaks, so no extra client), the
+/// preference domain on macOS, the personalisation value in the registry on
+/// Windows. `None` is "could not ask", which the caller treats as light.
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::Theme;
+
+    pub(super) fn detect() -> Option<Theme> {
+        crate::portal::runtime().block_on(async {
+            let connection = zbus::Connection::session().await.ok()?;
+            let proxy = zbus::Proxy::new(
+                &connection,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+            )
+            .await
+            .ok()?;
+            let value: zbus::zvariant::OwnedValue = proxy
+                .call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
+                .await
+                .ok()?;
+            // `org.freedesktop.appearance color-scheme`: 0 no preference,
+            // 1 prefers dark, 2 prefers light.
+            let scheme = u32::try_from(value).ok()?;
+            Some(match scheme {
+                1 => Theme::Dark,
+                2 => Theme::Light,
+                _ => Theme::Light,
+            })
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::Theme;
+
+    pub(super) fn detect() -> Option<Theme> {
+        // The key is absent in the light theme, and `defaults` then exits 1
+        // with nothing on stdout.
+        let output = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .ok()?;
+        let answer = String::from_utf8_lossy(&output.stdout);
+        Some(if answer.trim().eq_ignore_ascii_case("dark") {
+            Theme::Dark
+        } else {
+            Theme::Light
+        })
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::Theme;
+
+    /// `AppsUseLightTheme`: DWORD 0 is dark, 1 light.
+    pub(super) fn detect() -> Option<Theme> {
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+        };
+        let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut value: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // output buffer is a `u32` and its size is that of a `u32`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (status == 0).then_some(if value == 0 {
+            Theme::Dark
+        } else {
+            Theme::Light
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod imp {
+    use super::Theme;
+
+    pub(super) fn detect() -> Option<Theme> {
+        None
     }
 }
 

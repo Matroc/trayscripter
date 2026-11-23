@@ -119,7 +119,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `runner.rs` | What a run is made of: environment, command, timeout policy, output capture. |
 | `stream.rs` | Long-lived child of a streamable plugin, `~~~` framing, stdin slot. |
 | `scheduler.rs` | Per-plugin state machine, due-time arithmetic and cron integration. |
-| `store/mod.rs` | The loaded configuration and the file it came from: persist, save. |
+| `store/mod.rs` | The loaded configuration and the file it came from: persist, save, and refusing a draft whose audit has errors. |
 | `host/mod.rs` | The plugin set: discovery, reload, each plugin's state, starting and cancelling runs, the due scan. |
 | `install/mod.rs` | Staging a source and writing what it produced: one script, or a package. |
 | `cron.rs` | `<swiftbar.schedule>` parser and next-occurrence search. |
@@ -127,9 +127,13 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `icons.rs` | Phosphor map, alias table, glyph rasterisation, image decoding. |
 | `icons/cache.rs` | Decoded and encoded pictures, kept between builds of the same menu. |
 | `present/mod.rs` | What a row is (`RowView`, `Picture`), resolved once for every presenter. |
+| `present/item/mod.rs` | The tray-item vocabulary: the `Item` handle the app holds, `ItemRequest`, the `ItemHost` that creates items, and `items()` — the one place the backend is chosen. |
+| `present/item/trayicon.rs` | The `tray-icon` item backend (`NSStatusItem` on macOS, `Shell_NotifyIcon` on Windows). |
+| `present/item/sni.rs` | The Linux item: the `StatusNotifierItem` this process owns, its menu-owner respawn, and the pixmap set it publishes. |
+| `present/select.rs` | What this session's presenters can do (`Capabilities`: pictures, item shape, native menu, who opens the menu, whether a backdrop needs a picture) and the `cfg` that answers it. |
 | `present/presentation.rs` | Every surface the user sees: tray items, the app tray, native and rich menus, menu processes, documents, the configuration window, the shortcut registry, and the renderer/placement/backdrop decisions behind them. Reads plugin facts from `PluginHost`. |
 | `present/resolve.rs` | A line's parameters to a row: picture precedence, state, styling, accelerator. |
-| `tray/mod.rs` | The tray icon of one plugin and of the app: platform split, click events, visibility and tooltip. |
+| `tray/mod.rs` | Tray policy: the click and event types, `compact_items`, `tooltip`, `row_for`/`app_row`, and the engine item's body until it moves behind `present::item::trayicon`. |
 | `tray/render.rs` | Header line to RGBA tray icon, at one size or a set of sizes. |
 | `tray/sni.rs` | Linux `StatusNotifierItem`: the item itself, its pixmap set and its published menu. |
 | `menu/mod.rs` | Menu model (pure data), its native conversion, and id mapping. |
@@ -146,7 +150,8 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
 | `terminal.rs` | Action script generation and terminal command templates. |
 | `settings.rs` | Configuration page: the HTML shell, its stylesheet and script, the form's field list, the per-plugin views (status form, output with diagnostics, source) and the one-second poll. |
-| `platform/mod.rs` | `cfg` dispatch for OS-specific operations. |
+| `platform/mod.rs` | `cfg` dispatch for OS-specific operations, and the one place the desktop's services are chosen. |
+| `platform/seams.rs` | The small platform seams as traits: `Notifier`, `Autostart`, `Opener`, `FilePicker`, `HotkeyHost`. |
 | `platform/unix.rs` | `xdg-open`, OS version, terminal default. |
 | `platform/macos.rs` | URL opening, OS version, terminal default. |
 | `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
@@ -159,7 +164,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 
 Plugin roots come from `plugin_dirs`, or `--plugin-dir` when supplied. Each root is walked depth-first with `read_dir`. Entries whose file name starts with `.` are skipped. Symlinks are followed, and a `HashSet` of canonical paths breaks cycles and deduplicates.
 
-A `.swiftbarignore` file in a plugin root contains one `globset::Glob` per line; blank lines and lines starting with `#` are ignored. Patterns match the path relative to that plugin root using `/` separators; matching entries are skipped with their subtree.
+A `.swiftbarignore` file in a plugin root contains one glob per line (`src/glob.rs`); blank lines and lines starting with `#` are ignored. Patterns match the path relative to that plugin root using `/` separators; matching entries are skipped with their subtree.
 
 An entry whose file name ends in `.disabled` is skipped before the file/directory branch, so a disabled bundle is never traversed.
 
@@ -226,7 +231,7 @@ A body item with no action and no children is rendered disabled. Callers use `mo
 
 The script is `plugin.entry`, with item arguments appended for item actions.
 
-A run is composed from the environment pair the plugin's environment names: its `script` is the body that starts the script, its `command` is the argv template that body runs under, and its `path` is prepended to the child's `PATH`. `Config::environment(name)` resolves the name (a `[plugin_environments]` mapping, else the `Default` entry) into an `EnvironmentSpec`, whose `script`/`action` pairs and `vars` table are then all a launch reads. Both templates are rendered by `src/exec.rs`, and the result is a launcher file under the cache directory (`trayscripter/run`), one per spawn because `{args}` varies per activation. Placeholders are rendered with POSIX shell quoting for a body, `cmd.exe` quoting for a Windows line, AppleScript string literals for an `osascript` body, and no quoting at all for an argv entry.
+A run is composed from the environment pair the plugin's environment names: its `script` is the body that starts the script, its `command` is the argv template that body runs under, and its `path` is prepended to the child's `PATH`. `Config::environment(name)` resolves the name (a `[plugin_environments]` mapping, else the `Default` entry) into an `EnvironmentSpec`, whose `script`/`action` pairs and `vars` table are then all a launch reads. Both templates are rendered by `src/exec.rs`, and the body is written to a file under the cache directory (`trayscripter/run`), one per spawn because `{args}` varies per activation. The file is the transport: it has no argument-length limit, needs no quoting of the body into a command line, and leaves the child's stdin free for a streamable plugin's frames. Placeholders are rendered with POSIX shell quoting for a body, `cmd.exe` quoting for a Windows line, AppleScript string literals for an `osascript` body, and no quoting at all for an argv entry.
 
 - Interpreter: `run_in_bash=true` (the default) names the login shell — `$SHELL`'s basename on Unix, `bash` on Windows — with `-l` for the shells that read their profile that way; the tray's own `PATH` is minimal, and the profile is where the user's comes from. `run_in_bash=false` (or a shebang that names an interpreter) uses the script's own first line: `{shebang}` is the interpreter name, `{shebang_abs}` its resolved path, `{shebang_raw}` the line itself. A shebang naming anything but a plain word is refused and `sh` is used, because the name goes into a shell command unquoted.
 - Candidates: the `;`-separated entries of `environment_command` are tried in order, the first whose program resolves through `environment_path` and `PATH` winning; an unresolvable or unparsable one is logged at debug and skipped. All failing is an error naming `environment_command`/`environment_path`. An empty command runs the launcher itself.
@@ -292,7 +297,7 @@ After `RunDone` the output or error is stored, the output is parsed, and the tra
 
 The event loop runs a 1-second tick thread for due plugins and uses `ControlFlow::WaitUntil` for the next deadline. Every 5 seconds the header index advances modulo the number of header lines when there is more than one; trays and the app-level sentinel visibility are refreshed. A theme change also rebuilds menus so theme-dependent icons update. Disabling from a menu renames the plugin file to `<name>.disabled` and reloads; enabling happens in the configuration window and reverses the rename.
 
-`theme::current()` wraps `dark_light::detect()`; `Unspecified` maps to `Light`. The theme is polled every 5 seconds; a change rebuilds menus and re-renders tray icons. `Theme::text_color()` supplies the monochrome colour.
+`theme::current()` asks the platform: the portal `Settings` interface on Linux, `defaults read -g AppleInterfaceStyle` on macOS, `AppsUseLightTheme` in the registry on Windows; an answer of "no preference" or a failure maps to `Light`. The theme is polled every 5 seconds; a change rebuilds menus and re-renders tray icons. `Theme::text_color()` supplies the monochrome colour.
 
 ## 11. Tray rendering
 
@@ -493,7 +498,7 @@ settings_scale = 1.0
 always_show_app_tray = false
 run_at_startup = false
 url_access = "all"
-presentation_command = "osascript {launcher}"
+presentation_command = "osascript {script}"
 presentation_script = "on run\n  set target to {run}\n  …\nend run\n"
 menu_renderer = "auto"
 menu_backdrop = "auto"
@@ -506,7 +511,7 @@ overrides = []
 
 [[environments]]
 name = "Default"
-command = "{launcher}"
+command = "sh {script}"
 script = "#!/bin/sh\nexec {shebang} {script} {args}\n"
 path = ""
 vars = [{ name = "DEMO", value = "1" }]
@@ -526,7 +531,9 @@ environment. `action_uses_environment` gives `bash=` actions the plugin's
 environment; when it is false, `action_command` and `action_script` are used,
 and a blank field inherits the environment's.
 
-The placeholder vocabulary is shared and per-layer: `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}`, `{script_dir_posix}`, `{args}`, `{cwd}`, `{cwd_posix}`, `{launcher}`, `{launcher_posix}`, `{launcher_dir}`, `{launcher_name}`, `{path}`, `{shebang}`, `{shebang_abs}` and `{shebang_raw}` in both; `{command}` (the rendered `{shebang} {script} {args}`), `{stdin}` and `{script_body}` (the script's own text, up to 1 MiB, read only for a body that asks for it) in the environment only; `{run}` in the presentation only. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
+The placeholder vocabulary is per layer, and the layer decides what a name means: a command template knows the body file it starts — `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}` and `{script_text}` (the body itself, for a command that carries it elsewhere, e.g. `ssh host sh -c {script_text}`) — plus `{cwd}`, `{cwd_posix}` and `{path}`; a body template knows the plugin — `{plugin}`, `{plugin_dir}`, `{plugin_name}`, `{plugin_posix}` — plus `{args}`, `{cwd}`, `{path}`, `{shebang}`, `{shebang_abs}`, `{shebang_raw}`, `{command}` (the rendered `{shebang} {plugin} {args}`) and `{script_body}` (the plugin's own text, up to 1 MiB, read only for a body that asks for it); a presentation body knows `{run}`. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
+
+`Config::write_to` edits the document instead of regenerating it. The file is parsed as a `toml_edit::DocumentMut`, a fresh document is merged in, and every item that already says the same thing keeps its text, its spacing and its comment — `[plugin_environments]` and `[plugin_environments] = {}` count as the same setting, so a table form is not rewritten into an inline one. An `[[environments]]` or `[[overrides]]` array that changed is written fresh, because an array of tables has no identity to match entries by, so comments inside those entries are dropped. A key absent from the file is added at the end. The temporary file is named per write (target name, process id, counter) and renamed into place, because two saves into one directory at the same moment must not share a path.
 
 Launchers are written to `dirs::cache_dir()/trayscripter/run`, one per spawn, mode 0700 on Unix, and entries older than ten minutes are removed before each write.
 
@@ -540,7 +547,7 @@ Launchers are written to `dirs::cache_dir()/trayscripter/run`, one per spawn, mo
 
 `always_show_app_tray` defaults to `false` (sentinel only when no plugin tray is visible); `true` keeps the app-level tray visible permanently. `plugin_dirs` defaults to the platform plugin directory: `~/Library/Application Support/trayscripter/Plugins` on macOS, `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows. An override is `{ path = "<glob>", enabled = <bool> }`; the glob is matched against the canonical plugin path and against the path relative to its plugin root.
 
-`presentation_command` is a trusted command template for `terminal=true` actions and must contain `{launcher}`. When it is absent or empty it takes the platform default: `osascript {launcher}` on macOS (with the AppleScript body above, which waits for Terminal.app's shell), `$TERMINAL -e {launcher}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator -e`, `gnome-terminal --`, `konsole -e`, `alacritty -e`, `kitty {launcher}`, `wezterm start --`, `foot {launcher}`, `xterm -e`, each in the syntax its program takes, on Linux, and `wt -d {cwd} cmd /c {launcher}` when `wt` exists or `cmd /c start "" /k {launcher}` otherwise on Windows. `environment_command`'s default is `{launcher}` on Unix and, on Windows, Git for Windows' bash, then MSYS2's, then any `bash` on `PATH`. On a first run — no configuration file — the effective configuration is written, so the platform's own templates are there to read and edit.
+`presentation_command` is a trusted command template for `terminal=true` actions and must name `{script}`, the body file written for that window. When it is absent or empty it takes the platform default: `osascript {launcher}` on macOS (with the AppleScript body above, which waits for Terminal.app's shell), `$TERMINAL -e {launcher}` when `TERMINAL` is set, otherwise the first installed of `x-terminal-emulator -e`, `gnome-terminal --`, `konsole -e`, `alacritty -e`, `kitty {launcher}`, `wezterm start --`, `foot {launcher}`, `xterm -e`, each in the syntax its program takes, on Linux, and `wt -d {cwd} cmd /c {launcher}` when `wt` exists or `cmd /c start "" /k {launcher}` otherwise on Windows. `environment_command`'s default is `{launcher}` on Unix and, on Windows, Git for Windows' bash, then MSYS2's, then any `bash` on `PATH`. On a first run — no configuration file — the effective configuration is written, so the platform's own templates are there to read and edit.
 
 The settings window's presets are UI-only data: a label, the platforms it applies to, and the fields it fills. Nothing in the program reads them, so a new preset is a row in the page and a named environment later needs no new mechanism — only a table of environments and a name on the plugin.
 
@@ -649,7 +656,9 @@ the plan files rather than here.
 | The app's own icon comes from `src/appicon.rs`, which the app tray item and every window icon call | One switch for the icon, so changing the artwork cannot leave the tray and the window list disagreeing |
 | A line is resolved once into `RowView` — text, picture, state, styling, accelerator — and every presenter draws that; decoded pictures and their data URIs are cached by file state and by pixels | Each presenter used to answer the picture precedence, the enablement rule and the styling checks for itself, so the rich page, a native menu and the tray bitmap could disagree about one line; and a menu rebuilt on every refresh re-read, re-decoded and re-encoded the same pictures |
 | Every child starts through `process::ProcessSpec`, which owns the process group, the pipes, the timeout and the kill | A spawn that skips the process group leaves a plugin's descendants running, and a kill that misses them holds the output pipe until the reader gives up |
-| The desktop's theme is asked through a bounded wait (250 ms for the first ask); the guess is the light theme and a late answer is adopted by the next poll | `dark_light` reads `org.freedesktop.portal.Settings` with a blocking D-Bus call, and a session bus whose portal cannot be activated answers only when the bus' own activation timeout expires — around 25 seconds. Unbounded, every process start (a menu process, `--render-menu`, `--dump`) paid that, which is what made the suite take minutes on a runner with a bus but no portal |
+| The desktop's theme is asked through a bounded wait (250 ms for the first ask); the guess is the light theme and a late answer is adopted by the next poll | The Linux ask is a blocking D-Bus call to `org.freedesktop.portal.Settings`, and a session bus whose portal cannot be activated answers only when the bus' own activation timeout expires — around 25 seconds. Unbounded, every process start (a menu process, `--render-menu`, `--dump`) paid that, which is what made the suite take minutes on a runner with a bus but no portal |
+| Feature code asks `present::select::capabilities()` instead of `cfg!(target_os …)` — "can an item show a title", "does the host open the menu", "must the backdrop paint a picture" — and the `cfg` that knows lives in `select.rs` and the backend modules | A `cfg!` in a feature branch is a second, silent platform decision that drifts from the backend the rest of the code uses; one table keeps the answer in one place and makes a sixth question a field, not a search |
+| The desktop's own services are reached through one trait each — `Notifier`, `Autostart`, `Opener`, `FilePicker`, `HotkeyHost` — chosen in `platform/mod.rs` | A caller that branches on the platform drifts from the backend the other call sites use, and a new platform then means finding every `cfg` instead of adding one module. The picker is the case that proved it: `rfd` in `app.rs` was invisible to the platform matrix |
 | For the first release one tray item belongs to one plugin, and the app-level item remains the fallback when none is visible | Grouping several plugins under one item turns item ↔ plugin into many-to-one; deciding that before the plugin surface is frozen is cheaper than after |
 
 ## 19. Documentation map

@@ -17,7 +17,7 @@ fn a_plugin_with_no_runner_names_the_settings() {
     let config = dir.join("config.toml");
     common::write_raw(
         &config,
-        "[[environments]]\nname = \"Default\"\ncommand = \"definitely-not-a-shell {launcher}\"\n",
+        "[[environments]]\nname = \"Default\"\ncommand = \"definitely-not-a-shell {script}\"\n",
     );
     let output = Command::new(env!("CARGO_BIN_EXE_trayscripter"))
         .arg("--config")

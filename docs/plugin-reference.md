@@ -821,6 +821,12 @@ A plugin directory is read one level deep, and the tray shows only what the name
 
 Consequences worth knowing: a `.py` file without a `#!` line is an asset, and it could not run either, because nothing names its interpreter; a helper script beside a plugin is an asset only if it sits in a subdirectory or lacks a plugin name, so a plugin with helpers of its own belongs in a package; and a folder of plugins must be added to `plugin_dirs` itself rather than reached through a parent, since nothing below the first level is scanned (`src/plugin.rs`, `scan_root`). `auto_chmod` only ever makes an accepted plugin executable.
 
+### How the plugin is started
+
+The environment decides where the plugin runs, but never changes what the plugin is: the generated body ends by `exec`ing the plugin's own file (`exec {shebang} {plugin} {args}` by default, `src/platform/mod.rs`). So `$0` is the plugin's file, the working directory is its directory, and a helper beside it is reachable the usual way — `"$(dirname "$0")/tool"` or `./tool` — for a local environment and for any target that received the directory (a container with the directory mounted, a host it was copied to).
+
+Two things break that, both opt-in and documented in [the environments guide](environments.md): an environment that inlines the plugin's text into the body instead of naming the file (`script = "{script_body}"`, the remote-without-transfer recipe), where `$0` is the interpreter; and one that sends the body elsewhere without the directory (`ssh user@host sh -c {script_text}`), where no file beside the plugin exists at all. A plugin that must survive both reads its own directory from `SWIFTBAR_PLUGIN_PATH` or `PACKAGE_DIR` instead of `$0`.
+
 ## Packaged plugins
 
 A package is a directory inside a plugin directory. It holds a `plugin.*` entry and whatever files that entry needs. The `.swiftbar` suffix is optional: a directory with a `plugin.*` file is one package with or without it (`src/plugin.rs`).

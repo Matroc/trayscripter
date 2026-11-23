@@ -83,7 +83,7 @@ fn run_stream(
         cache_root: req.cache_root.clone(),
         url_env: req.url_env.clone(),
     };
-    let mut prepared = match runner::prepared_command(&request, Stdio::piped()) {
+    let prepared = match runner::prepared_command(&request, Stdio::piped()) {
         Ok(prepared) => prepared,
         Err(e) => {
             crate::logging::plugin_log(
@@ -101,6 +101,9 @@ fn run_stream(
     };
     let mut spec = ProcessSpec::new(prepared.command, req.plugin.working_dir().to_path_buf());
     spec.timeout = Duration::from_secs(req.cfg.timeout_secs.max(1));
+    // A streamable plugin reads frames on stdin; the body is a file, so the
+    // pipe is its own.
+    spec.stdin_pipe = true;
     let mut child = match crate::process::spawn(spec).map(crate::process::Running::into_child) {
         Ok(child) => child,
         Err(e) => {
@@ -120,16 +123,7 @@ fn run_stream(
 
     let pid = child.id();
     runner::store_slot(&child_slot, request.seq, pid);
-    if let Some(body) = prepared.stdin_body.take() {
-        // The environment command put the body on stdin, so there is no pipe
-        // left for frames from this side.
-        crate::process::write_stdin(&mut child, body.as_bytes());
-        crate::logging::plugin_log(
-            &plugin_id,
-            log::Level::Warn,
-            format_args!("the environment command uses {{stdin}}: streamable input is unavailable"),
-        );
-    } else if let Some(handle) = child.stdin.take() {
+    if let Some(handle) = child.stdin.take() {
         if let Ok(mut slot) = stdin.lock() {
             *slot = Some(handle);
         }

@@ -9,15 +9,16 @@ use std::time::{Duration, SystemTime};
 use trayscripter::exec::{self, Context, Language, Quoting, Values};
 
 fn sample<'a>(
-    script: &'a Path,
+    plugin: &'a Path,
     cwd: &'a Path,
     args: &'a [String],
     dirs: &'a [PathBuf],
 ) -> Values<'a> {
     Values {
-        script,
+        plugin,
         cwd,
-        launcher: Path::new("/l/run-1.sh"),
+        script_file: Path::new("/l/run-1.sh"),
+        script_text: "#!/bin/sh\nexec sh /tmp/a b.sh\n",
         args,
         shebang: "sh",
         shebang_abs: "/bin/sh",
@@ -35,10 +36,10 @@ fn the_default_body_renders_the_interpreter_the_script_and_its_arguments() {
     let script = Path::new("/tmp/a b.sh");
     let values = sample(script, Path::new("/tmp"), &args, &dirs);
     let rendered = exec::substitute(
-        "exec {shebang} {script} {args}",
+        "exec {shebang} {plugin} {args}",
         &values,
         Quoting::Shell,
-        Context::Environment,
+        Context::Body,
     )
     .unwrap();
     assert_eq!(rendered, "exec sh '/tmp/a b.sh' 'x y' 'z'");
@@ -50,23 +51,17 @@ fn the_posix_forms_are_what_a_distro_sees() {
     let script = Path::new("C:\\Users\\a b\\p.sh");
     let values = sample(script, Path::new("C:\\work dir"), &[], &dirs);
     let rendered = exec::substitute(
-        "{script_posix} {cwd_posix}",
+        "{plugin_posix} {cwd_posix}",
         &values,
         Quoting::Shell,
-        Context::Environment,
+        Context::Body,
     )
     .unwrap();
     assert_eq!(rendered, "'/mnt/c/Users/a b/p.sh' '/mnt/c/work dir'");
     // A path that is already a path stays one.
     let unix = sample(Path::new("/tmp/a b.sh"), Path::new("/tmp/w"), &[], &dirs);
     assert_eq!(
-        exec::substitute(
-            "{script_posix}",
-            &unix,
-            Quoting::Shell,
-            Context::Environment
-        )
-        .unwrap(),
+        exec::substitute("{plugin_posix}", &unix, Quoting::Shell, Context::Body).unwrap(),
         "'/tmp/a b.sh'"
     );
 }
@@ -80,7 +75,7 @@ fn a_presentation_body_gets_the_environment_line_as_one_literal() {
         "set target to {run}",
         &values,
         Quoting::AppleScript,
-        Context::Presentation,
+        Context::PresentationScript,
     )
     .unwrap();
     assert_eq!(rendered, "set target to \"wsl -- sh '/mnt/c/x.sh'\"");
@@ -92,22 +87,16 @@ fn raw_inserts_the_value_without_a_quoting_layer() {
     let dirs: Vec<PathBuf> = Vec::new();
     let values = sample(Path::new("/tmp/a b.sh"), Path::new("/tmp"), &args, &dirs);
     assert_eq!(
-        exec::substitute(
-            "{command:raw}",
-            &values,
-            Quoting::Shell,
-            Context::Environment
-        )
-        .unwrap(),
+        exec::substitute("{command:raw}", &values, Quoting::Shell, Context::Body).unwrap(),
         "sh '/tmp/a b.sh' 'x y' 'z'"
     );
     assert_eq!(
-        exec::substitute("{args:raw}", &values, Quoting::Shell, Context::Environment).unwrap(),
+        exec::substitute("{args:raw}", &values, Quoting::Shell, Context::Body).unwrap(),
         "x y z"
     );
     // A quoted line is one word: it is an argument, not a command to run.
     assert_eq!(
-        exec::substitute("{command}", &values, Quoting::Shell, Context::Environment).unwrap(),
+        exec::substitute("{command}", &values, Quoting::Shell, Context::Body).unwrap(),
         "'sh '\\''/tmp/a b.sh'\\'' '\\''x y'\\'' '\\''z'\\'''"
     );
 }
@@ -116,18 +105,23 @@ fn raw_inserts_the_value_without_a_quoting_layer() {
 fn a_placeholder_from_the_other_layer_is_an_error() {
     let dirs: Vec<PathBuf> = Vec::new();
     let values = sample(Path::new("/s.sh"), Path::new("/w"), &[], &dirs);
-    let error = exec::validate_in("{run}", Context::Environment).unwrap_err();
+    let error = exec::validate_in("{run}", Context::Command).unwrap_err();
     assert!(error.contains("unknown placeholder {run}"), "{error}");
-    assert!(error.contains("command, stdin"), "{error}");
+    assert!(error.contains("script, script_dir"), "{error}");
     assert_eq!(
-        exec::substitute("{run}", &values, Quoting::Shell, Context::Environment).unwrap_err(),
+        exec::substitute("{run}", &values, Quoting::Shell, Context::Command).unwrap_err(),
         error
     );
 
-    let error = exec::validate_in("{bogus}", Context::Presentation).unwrap_err();
+    let error = exec::validate_in("{bogus}", Context::PresentationScript).unwrap_err();
     assert!(error.contains("unknown placeholder {bogus}"), "{error}");
     assert!(error.contains("run"), "{error}");
-    assert!(exec::validate_in("{script} {launcher_posix:raw}", Context::Environment).is_ok());
+    assert!(exec::validate_in("{script} {script_posix:raw}", Context::Command).is_ok());
+    // A body names the plugin, never the file the command runs.
+    let rename = exec::validate_in("{script}", Context::Body).unwrap_err();
+    assert!(rename.contains("{plugin}"), "{rename}");
+    let old = exec::validate_in("{launcher}", Context::Command).unwrap_err();
+    assert!(old.contains("called {script} now"), "{old}");
 }
 
 #[test]
@@ -140,41 +134,30 @@ fn slash_applies_to_paths_only_and_converts_separators() {
         &dirs,
     );
     assert_eq!(
-        exec::substitute(
-            "{cwd:slash}",
-            &windows,
-            Quoting::Shell,
-            Context::Environment
-        )
-        .unwrap(),
+        exec::substitute("{cwd:slash}", &windows, Quoting::Shell, Context::Body).unwrap(),
         "'C:/Users/a b/p'"
     );
     assert_eq!(
         exec::substitute(
-            "{script_dir:slash:raw}",
+            "{plugin_dir:slash:raw}",
             &windows,
             Quoting::Shell,
-            Context::Environment
+            Context::Body
         )
         .unwrap(),
         "C:/Users/a b"
     );
     let unix = sample(Path::new("/tmp/x.sh"), Path::new("/tmp/x"), &[], &dirs);
     assert_eq!(
-        exec::substitute("{cwd:slash}", &unix, Quoting::Shell, Context::Environment).unwrap(),
+        exec::substitute("{cwd:slash}", &unix, Quoting::Shell, Context::Body).unwrap(),
         "'/tmp/x'"
     );
 
-    let error = exec::substitute(
-        "{args:slash}",
-        &windows,
-        Quoting::Shell,
-        Context::Environment,
-    )
-    .unwrap_err();
+    let error =
+        exec::substitute("{args:slash}", &windows, Quoting::Shell, Context::Body).unwrap_err();
     assert!(error.contains(":slash converts a path"), "{error}");
     let error =
-        exec::substitute("{cwd:fold}", &windows, Quoting::Shell, Context::Environment).unwrap_err();
+        exec::substitute("{cwd:fold}", &windows, Quoting::Shell, Context::Body).unwrap_err();
     assert!(error.contains("unknown modifier :fold"), "{error}");
 }
 
@@ -186,21 +169,16 @@ fn shell_text_survives_and_unterminated_placeholders_do_not() {
     let values = sample(Path::new("/s.sh"), Path::new("/w"), &[], &dirs);
     assert_eq!(
         exec::substitute(
-            "printf '%s' \"${HOME}/x {script}\"",
+            "printf '%s' \"${HOME}/x {plugin}\"",
             &values,
             Quoting::Shell,
-            Context::Environment
+            Context::Body
         )
         .unwrap(),
         "printf '%s' \"${HOME}/x '/s.sh'\""
     );
-    let error = exec::substitute(
-        "exec {script",
-        &values,
-        Quoting::Shell,
-        Context::Environment,
-    )
-    .unwrap_err();
+    let error =
+        exec::substitute("exec {script", &values, Quoting::Shell, Context::Body).unwrap_err();
     assert!(error.contains("unterminated placeholder"), "{error}");
 }
 
@@ -225,14 +203,9 @@ fn the_environment_line_tries_its_candidates_with_the_window_shell() {
     let dirs: Vec<PathBuf> = Vec::new();
     let values = sample(Path::new("/s.sh"), Path::new("/w"), &[], &dirs);
     let mut here = Values { ..values };
-    here.launcher = Path::new("/l/x.sh");
+    here.script_file = Path::new("/l/x.sh");
     assert_eq!(
-        exec::environment_line(
-            "wsl -- sh {launcher}; bash {launcher}",
-            &here,
-            Quoting::Shell
-        )
-        .unwrap(),
+        exec::environment_line("wsl -- sh {script}; bash {script}", &here, Quoting::Shell).unwrap(),
         "wsl -- sh '/l/x.sh' || bash '/l/x.sh'"
     );
     assert_eq!(
@@ -240,7 +213,7 @@ fn the_environment_line_tries_its_candidates_with_the_window_shell() {
         "'/l/x.sh'"
     );
     assert_eq!(
-        exec::environment_line("wsl -- sh {launcher}", &here, Quoting::AppleScript).unwrap(),
+        exec::environment_line("wsl -- sh {script}", &here, Quoting::AppleScript).unwrap(),
         "\"wsl -- sh '/l/x.sh'\""
     );
 }
@@ -282,18 +255,14 @@ fn the_script_body_is_inserted_as_written() {
     values.script_body = "#!/bin/sh\nprintf '%s\\n' \"$1\"\n";
     // Script text, not a value: no quoting layer even without `:raw`.
     assert_eq!(
-        exec::substitute(
-            "{script_body}",
-            &values,
-            Quoting::Shell,
-            Context::Environment
-        )
-        .unwrap(),
+        exec::substitute("{script_body}", &values, Quoting::Shell, Context::Body).unwrap(),
         "#!/bin/sh\nprintf '%s\\n' \"$1\"\n"
     );
-    assert!(exec::validate_in("{script_body}", Context::Presentation)
-        .unwrap_err()
-        .contains("unknown placeholder {script_body}"));
+    assert!(
+        exec::validate_in("{script_body}", Context::PresentationScript)
+            .unwrap_err()
+            .contains("unknown placeholder {script_body}")
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -348,44 +317,52 @@ fn stale_launchers_are_pruned() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The regression: a launcher the command never names made an environment fail
-/// when its cache directory was unwritable — a build sandbox, or a read-only
-/// home — even though the command runs the script itself and needs no file of
-/// ours. A command that does name `{launcher}` still needs it, and its failure
-/// is still reported.
+/// The body is always written, because the command names it with `{script}`:
+/// a body directory that cannot be created is reported, and a command that
+/// starts the body by its path gets that path in its argv.
 #[test]
-fn an_environment_that_does_not_name_the_launcher_needs_no_directory() {
-    let root = common::temp_dir("exec-no-launcher");
-    // A file where the launcher directory would go: nothing can be created
-    // under it, which is the case the fix is about.
-    let blocked = root.join("blocked");
-    std::fs::write(&blocked, b"not a directory").unwrap();
+fn prepare_writes_the_body_and_names_it_in_the_command() {
+    let root = common::temp_dir("exec-body-file");
+    let dir = root.join("run");
     let script = root.join("p.1m.sh");
     std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
     let dirs: Vec<PathBuf> = Vec::new();
     let args: Vec<String> = Vec::new();
 
-    let direct = exec::Environment {
-        template: "#!/bin/sh\nexec {shebang} {script} {args}\n",
-        command: "{script}",
-        script: &script,
+    // A program every platform has, so the test measures the file and the
+    // argv, not whether a shell happens to be installed.
+    let command = if cfg!(windows) {
+        "cmd /c {script}"
+    } else {
+        "sh {script}"
+    };
+    let environment = exec::Environment {
+        template: "#!/bin/sh\nexec {shebang} {plugin} {args}\n",
+        command,
+        plugin: &script,
         cwd: &root,
         args: &args,
         dirs: &dirs,
         login: false,
     };
-    assert!(
-        direct.prepare(&blocked).is_ok(),
-        "the script runs itself; no launcher has to be written"
-    );
+    let prepared = environment.prepare(&dir).expect("the body is written");
+    let argv: Vec<String> = prepared
+        .command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // Exactly one argument is the body file, wherever the other arguments put
+    // it (`sh` takes it first, `cmd /c` second).
+    let named: Vec<&String> = argv.iter().filter(|arg| arg.ends_with(".sh")).collect();
+    assert_eq!(named.len(), 1, "{argv:?}");
+    let body = std::fs::read_to_string(named[0]).expect("the body file is there");
+    assert!(body.contains("exec sh "), "{body}");
+    assert!(body.contains("p.1m.sh"), "{body}");
 
-    let through_launcher = exec::Environment {
-        command: "{launcher}",
-        ..direct
-    };
-    assert!(
-        through_launcher.prepare(&blocked).is_err(),
-        "a command that runs the launcher has to be able to write it"
-    );
+    // A file where the body directory would go: nothing can be created there,
+    // and prepare says so instead of spawning a command with no body.
+    let blocked = root.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    assert!(environment.prepare(&blocked).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }

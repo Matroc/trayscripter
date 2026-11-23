@@ -11,13 +11,18 @@ pub fn default_plugin_dir() -> PathBuf {
 
 /// Where a script runs by default: the launcher itself, so the local shell is
 /// all that stands between the plugin and its output.
+/// No directory is added by default: a Unix shell already finds its own tools.
+pub fn default_environment_path() -> String {
+    String::new()
+}
+
 pub fn default_environment_command() -> String {
-    "{launcher}".to_string()
+    "sh {script}".to_string()
 }
 
 /// Which window shows a `terminal=true` action.
 pub fn default_presentation_command() -> String {
-    "osascript {launcher}".to_string()
+    "osascript {script}".to_string()
 }
 
 /// The presentation body, as AppleScript.

@@ -7,24 +7,39 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("Plugins")
 }
 
+/// The directories a plugin needs on its own `PATH`: the bash that starts the
+/// body also has to be findable *inside* the body (`exec {shebang} …`), and a
+/// script's tools live beside it. Only directories that exist are named, so a
+/// machine with Git but no MSYS2 does not get a dead entry.
+pub fn default_environment_path() -> String {
+    const CANDIDATES: [&str; 3] = [
+        "C:/msys64/usr/bin",
+        "C:/Program Files/Git/usr/bin",
+        "C:/cygwin64/bin",
+    ];
+    CANDIDATES
+        .iter()
+        .filter(|dir| Path::new(dir).is_dir())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// Where a script runs by default.
 ///
-/// A plugin is a POSIX shell script, so the default names the shells that can
-/// read one: Git for Windows' bash, MSYS2's, then any `bash` on `PATH`. The
-/// candidates are tried in order, so a machine with none of them still gets a
-/// clear error instead of a silent no-op.
+/// A plugin is a POSIX shell script, so the default starts it with a `bash`:
+/// the first one the environment's `path` finds, else any on `PATH`. A machine
+/// with none of them gets a clear error instead of a silent no-op.
 pub fn default_environment_command() -> String {
-    "\"C:/Program Files/Git/bin/bash.exe\" {launcher}; \
-     \"C:/msys64/usr/bin/bash.exe\" {launcher}; bash {launcher}"
-        .to_string()
+    "bash {script}".to_string()
 }
 
 /// Which window shows a `terminal=true` action.
 pub fn default_presentation_command() -> String {
     if find_executable("wt").is_some() {
-        "wt -d {cwd} cmd /c {launcher}".to_string()
+        "wt -d {cwd} cmd /c {script}".to_string()
     } else {
-        "cmd /c start \"\" /k {launcher}".to_string()
+        "cmd /c start \"\" /k {script}".to_string()
     }
 }
 

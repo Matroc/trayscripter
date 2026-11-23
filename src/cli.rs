@@ -240,13 +240,21 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
         let plugin = plugin::load_one(path, config)?;
         let (result, output) = execute(&plugin, config);
         let output = output.ok_or_else(|| {
+            // The stderr is what says why: a plugin killed by a signal, a shell
+            // that cannot find its interpreter, a path that is not there.
+            let stderr = result.stderr.trim();
             anyhow::anyhow!(
-                "{}: no output to render ({})",
+                "{}: no output to render ({}){}",
                 plugin.name(),
                 if result.timed_out {
                     "timed out".to_string()
                 } else {
                     format!("status {:?}", result.status)
+                },
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stderr.lines().next().unwrap_or_default())
                 }
             )
         })?;

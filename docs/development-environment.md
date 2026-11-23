@@ -39,7 +39,17 @@
 
 ## Notes
 
-- The default `rustup` toolchain in this VM is still `1.90.0`, which is older than the crate's `rust-version` (`1.95`). Every command in this document therefore pins the toolchain with `cargo +1.99.1` / `rustc +1.99.1`.
+- The default `rustup` toolchain in this VM is still `1.90.0`, which is older
+  than the crate's `rust-version` (`1.95`). `rust-toolchain.toml` pins `1.99.1`
+  (with `rustfmt` and `clippy`), so plain `cargo`/`rustc` use it; the
+  `+1.99.1` form in older notes still works and means the same thing.
+- Test runs go through `scripts/test.sh`, which reports the cgroup's pid budget
+  before and after and defaults to one test thread. The container's `pids.max`
+  is 2048; three runner tests start a background descendant on purpose, so each
+  run leaves a handful of zombies, and a `pids.max` that fills up turns into
+  `failed to spawn thread: Resource temporarily unavailable` in unrelated
+  suites. Use `--threads N` to run wider, and restart the container (or give it
+  a reaping init) when the budget is exhausted.
 - `libglvnd` provides `libGL.so.1` and `libEGL.so.1` but no `libGL.pc`, so `pkg-config --exists libGL` fails while linking succeeds.
 - There is no Vulkan driver in this VM. The configuration window is a webview page served by the tray app (`wry`/WebKitGTK, the same stack the rich menu uses), so it needs no GPU adapter at all; `tao` still logs renderer noise, and the window opens and renders under `sway` with `WLR_RENDERER=pixman`.
 - WebKitGTK 4.1 is required by the default `webview` feature, not only by planned work: `pkg-config --modversion webkit2gtk-4.1` must print `2.42.5` or a Linux build stops in `webkit2gtk-sys`'s build script. `cargo build --no-default-features` builds without it.
@@ -383,6 +393,24 @@ interpreter at all.
 feature there, so `ring` — which needs clang to assemble its ARM64 code — is not
 in a Windows build. If a Windows build asks for `clang` anyway, the checkout
 predates that split; update `Cargo.toml` and `Cargo.lock` together.
+
+### Windows ARM64: `LNK1140`, and why `/PDB:NONE` is not the workaround
+
+A debug build that overflows the ARM64 linker's program database stops with
+`LNK1140: limit exceeded for program database`. `/PDB:NONE` does not help on
+this `link.exe`: it is read as a *file named `NONE`*, so the link fails with
+`LNK1201: error writing to program database '…\NONE'` while creating it in the
+current directory — the checkout, which on a network drive cannot be written at
+all. The lever is the debug information, per target:
+
+```toml
+# .cargo/config.toml
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "debuginfo=1"]   # file and line, no full type information
+```
+
+`debuginfo=1` keeps file/line backtraces and drops the type records the limit
+is about; `debuginfo=0` is the last resort.
 
 ### Windows: `os error 50` while building on a mapped drive
 

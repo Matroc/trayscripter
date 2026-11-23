@@ -48,3 +48,12 @@ jobs:
           components: rustfmt, clippy
       - run: cargo check --all-targets --no-default-features
       - run: cargo test --no-default-features
+
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bash scripts/test-page.sh

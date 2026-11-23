@@ -412,6 +412,15 @@ pub fn model(
         });
     }
 
+    // A plugin whose environment cannot run anything says so where it would
+    // otherwise say nothing: its own menu, at the top, disabled.
+    if let Some(reason) = &state.blocked {
+        let id = format!("{}:blocked", builder.prefix);
+        let mut entry = MenuEntry::action(id, format!("not run: {reason}"));
+        entry.view.enabled = false;
+        nodes.push(MenuNode::Entry(entry));
+    }
+
     if let Some(output) = &state.output {
         // The first line is the tray icon (SwiftBar keeps it out of the menu);
         // later lines are the cycling states and stay selectable. The icon line

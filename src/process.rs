@@ -57,6 +57,10 @@ pub struct ProcessSpec {
     pub timeout: Duration,
     /// Collect stdout and stderr on pipes and leave stdin open for a body.
     pub capture: bool,
+    /// Give the child a stdin pipe. Only a caller that writes a body needs one;
+    /// everything else gets `/dev/null`, so no child can block on a read and no
+    /// write end is left dangling.
+    pub stdin_pipe: bool,
 }
 
 impl ProcessSpec {
@@ -67,6 +71,7 @@ impl ProcessSpec {
             env: Vec::new(),
             timeout: Duration::from_secs(60),
             capture: true,
+            stdin_pipe: false,
         }
     }
 
@@ -82,10 +87,12 @@ impl ProcessSpec {
     pub fn spawn(&mut self) -> Result<Running, ProcessError> {
         self.command.current_dir(&self.cwd);
         if self.capture {
-            self.command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            if self.stdin_pipe {
+                self.command.stdin(Stdio::piped());
+            } else {
+                self.command.stdin(Stdio::null());
+            }
+            self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
         } else {
             self.command
                 .stdin(Stdio::null())
@@ -459,6 +466,7 @@ mod tests {
     fn the_body_reaches_the_child_on_stdin() {
         let mut spec = ProcessSpec::new(Command::new("sh"), std::env::temp_dir());
         spec.command.arg("-c").arg("cat");
+        spec.stdin_pipe = true;
         let mut running = spawn(spec).expect("the shell starts");
         running.write_stdin(b"#!/bin/sh\necho body\n");
         let outcome = running.wait_timeout(&never());

@@ -264,8 +264,8 @@ fn the_environment_body_wraps_the_plugin() {
     common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
     let config = Config {
         environments: vec![Environment {
-            script: "#!/bin/sh\nprintf 'BODY-RAN\\n'\nexec {shebang} {script} {args}\n".into(),
-            command: "{launcher}".into(),
+            script: "#!/bin/sh\nprintf 'BODY-RAN\\n'\nexec {shebang} {plugin} {args}\n".into(),
+            command: "sh {script}".into(),
             ..Environment::default_entry()
         }],
         ..common::config_for(&root)
@@ -284,7 +284,7 @@ fn a_missing_environment_runner_falls_through_to_the_next() {
     common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
     let config = Config {
         environments: vec![Environment {
-            command: "definitely-not-a-runner {launcher}; {launcher}".into(),
+            command: "definitely-not-a-runner {script}; {script}".into(),
             ..Environment::default_entry()
         }],
         ..common::config_for(&root)
@@ -300,7 +300,7 @@ fn no_runnable_environment_runner_names_the_settings() {
     common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
     let config = Config {
         environments: vec![Environment {
-            command: "definitely-not-a-runner {launcher}".into(),
+            command: "definitely-not-a-runner {script}".into(),
             ..Environment::default_entry()
         }],
         ..common::config_for(&root)
@@ -319,10 +319,10 @@ fn no_runnable_environment_runner_names_the_settings() {
     );
 }
 
-/// `{stdin}` hands the body to the child on its stdin, which is how a remote
-/// shell receives a script without a local file.
+/// The body is a file the command names with `{script}`: the body is the whole
+/// program, and the plugin it would have wrapped never runs.
 #[test]
-fn the_body_reaches_a_runner_that_asks_for_it_on_stdin() {
+fn the_body_file_is_the_program_the_runner_starts() {
     let root = common::temp_dir("runner-stdin");
     let marker = root.join("written");
     common::write(
@@ -334,7 +334,7 @@ fn the_body_reaches_a_runner_that_asks_for_it_on_stdin() {
     );
     let config = Config {
         environments: vec![Environment {
-            command: "sh {stdin}".into(),
+            command: "sh {script}".into(),
             script: format!(
                 "#!/bin/sh\nprintf written > {}\n",
                 trayscripter::runner::shell_quote(&marker.to_string_lossy())
@@ -345,7 +345,10 @@ fn the_body_reaches_a_runner_that_asks_for_it_on_stdin() {
     };
     let result = run(&common::load(&root, "a.sh"), &config, RefreshReason::Manual);
     assert_eq!(result.status, Some(0), "{:?}", result.stderr);
-    assert!(marker.exists(), "the body did not reach the child's stdin");
+    assert!(
+        marker.exists(),
+        "the body file was not the program that ran"
+    );
     // The body is the whole program: the script it would have wrapped is never
     // named, so it never runs.
     assert!(!root.join("ignored").exists());
@@ -354,7 +357,7 @@ fn the_body_reaches_a_runner_that_asks_for_it_on_stdin() {
 /// A remote host cannot read this disk, so the script itself is what travels:
 /// a body of `{script_body}` makes the body the plugin.
 #[test]
-fn the_script_itself_can_be_the_stdin_body() {
+fn the_script_itself_can_be_the_body() {
     let root = common::temp_dir("runner-script-body");
     common::write(
         &root.join("a.sh"),
@@ -362,7 +365,7 @@ fn the_script_itself_can_be_the_stdin_body() {
     );
     let config = Config {
         environments: vec![Environment {
-            command: "sh {stdin}".into(),
+            command: "sh {script}".into(),
             script: "{script_body}".into(),
             ..Environment::default_entry()
         }],
@@ -382,14 +385,14 @@ fn a_plugin_runs_in_its_named_environment() {
     let mut config = Config {
         environments: vec![
             Environment {
-                script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {script} {args}\n".into(),
-                command: "{launcher}".into(),
+                script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {plugin} {args}\n".into(),
+                command: "sh {script}".into(),
                 ..Environment::default_entry()
             },
             Environment {
                 name: "docker".into(),
-                script: "#!/bin/sh\nprintf 'DOCKER\\n'\nexec {shebang} {script} {args}\n".into(),
-                command: "{launcher}".into(),
+                script: "#!/bin/sh\nprintf 'DOCKER\\n'\nexec {shebang} {plugin} {args}\n".into(),
+                command: "sh {script}".into(),
                 ..Environment::default_entry()
             },
         ],
@@ -414,8 +417,8 @@ fn a_mapping_to_a_missing_environment_runs_in_the_default() {
     common::write(&root.join("a.sh"), "#!/bin/sh\nprintf 'MARKER\\n'\n");
     let config = Config {
         environments: vec![Environment {
-            script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {script} {args}\n".into(),
-            command: "{launcher}".into(),
+            script: "#!/bin/sh\nprintf 'DEFAULT\\n'\nexec {shebang} {plugin} {args}\n".into(),
+            command: "sh {script}".into(),
             ..Environment::default_entry()
         }],
         plugin_environments: [("a".to_string(), "gone".to_string())].into(),

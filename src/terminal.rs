@@ -80,7 +80,7 @@ pub fn launch_in(dir: &Path, launch: &Launch) -> Result<(), String> {
     let environment = crate::exec::Environment {
         template: launch.environment_script,
         command: launch.environment_command,
-        script: launch.script,
+        plugin: launch.script,
         cwd: launch.cwd,
         args: launch.args,
         dirs: launch.dirs,

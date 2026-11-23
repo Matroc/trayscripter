@@ -87,6 +87,11 @@ pub enum ControlRequest {
         // event loop carries a request it may queue.
         config: Box<Config>,
     },
+    /// Check a draft the page is about to save, without writing it: the errors
+    /// that block a save, and the repairs a save would apply.
+    ValidateDraft {
+        config: Box<Config>,
+    },
     SaveVariables {
         plugin: crate::plugin::PluginId,
         values: BTreeMap<String, String>,
@@ -274,6 +279,11 @@ pub enum ControlResponse {
     Notice {
         message: String,
     },
+    /// What a draft is wrong about, from `Config::audit`.
+    Problems {
+        errors: Vec<crate::config::Problem>,
+        repairs: Vec<crate::config::Problem>,
+    },
     /// The prompt an external URL command waits on, with its code. `None` while
     /// the source is still being fetched.
     Confirmation {
@@ -301,6 +311,10 @@ pub enum ControlResponse {
 pub struct LaunchDefaults {
     pub environment_command: String,
     pub environment_script: String,
+    /// The `PATH` addition the platform's default environment carries, so the
+    /// page's `Default` preset restores it too.
+    #[serde(default)]
+    pub environment_path: String,
     pub presentation_command: String,
     pub presentation_script: String,
 }
@@ -346,6 +360,10 @@ pub struct PluginSnapshot {
     pub root: PathBuf,
     pub enabled: bool,
     pub running: bool,
+    /// Why the plugin cannot run — its environment's first error — so the
+    /// Status tab can say the same sentence its menu does.
+    #[serde(default)]
+    pub blocked: Option<String>,
     pub interval_secs: Option<f64>,
     pub schedule: String,
     /// `<swiftbar.schedule>` entries that failed to parse.
@@ -917,6 +935,30 @@ fn handle_http(
             200,
             "text/javascript; charset=utf-8",
             crate::settings::JS.as_bytes(),
+        ),
+        ("GET", "/page/format.mjs") => write_http(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            crate::settings::PAGE_FORMAT.as_bytes(),
+        ),
+        ("GET", "/page/draft.mjs") => write_http(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            crate::settings::PAGE_DRAFT.as_bytes(),
+        ),
+        ("GET", "/page/presets.mjs") => write_http(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            crate::settings::PAGE_PRESETS.as_bytes(),
+        ),
+        ("GET", "/page/diff.mjs") => write_http(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            crate::settings::PAGE_DIFF.as_bytes(),
         ),
         ("POST", "/rpc") => {
             // The credential is checked before the body is parsed: an
@@ -2425,9 +2467,10 @@ mod tests {
             theme: "dark".into(),
             scale: 2.0,
             launch_defaults: LaunchDefaults {
-                environment_command: "{launcher}".into(),
-                environment_script: "#!/bin/sh\nexec {shebang} {script}\n".into(),
-                presentation_command: "xterm -e {launcher}".into(),
+                environment_command: "sh {script}".into(),
+                environment_script: "#!/bin/sh\nexec {shebang} {plugin}\n".into(),
+                environment_path: String::new(),
+                presentation_command: "xterm -e {script}".into(),
                 presentation_script: "#!/bin/sh\nexec {run:raw}\n".into(),
             },
             platform: "linux".into(),
@@ -2449,6 +2492,7 @@ mod tests {
                 root: PathBuf::from("/p"),
                 enabled: true,
                 running: false,
+                blocked: None,
                 interval_secs: Some(60.0),
                 schedule: "*/15 * * * * | nope".into(),
                 schedule_errors: vec!["nope: expected 5 fields, got 1".into()],

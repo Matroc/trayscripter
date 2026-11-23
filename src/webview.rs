@@ -307,6 +307,9 @@ pub struct MenuPopup {
     /// and the page has nothing to paint behind the panels.
     pub transparent: bool,
     pub monitor: (f64, f64, f64, f64),
+    /// That monitor's scale factor, so a backdrop taken again later is taken
+    /// in the same units as the first.
+    pub factor: f64,
     /// The rows last pushed, so an update that changes nothing does not rebuild
     /// the DOM (which would close an open submenu).
     last_rows: String,
@@ -622,7 +625,7 @@ mod window {
         let transparent = spec.plan.transparent;
         let init_script = spec.plan.script.clone();
         let backdrop = spec.plan.backdrop;
-        let window = build_window(target, &spec.plugin.name(), size, true, transparent)?;
+        let window = build_window(target, spec.plugin.name(), size, true, transparent)?;
         let id = spec.plugin.id.clone();
         let messages = proxy.clone();
         let handler: Box<dyn Fn(String) + Send> = Box::new(move |message| {
@@ -646,10 +649,11 @@ mod window {
         Ok(MenuPopup {
             window,
             webview,
-            plugin: spec.plugin.id.clone(),
+            plugin: spec.plugin.id.to_string(),
             backdrop,
             transparent,
             monitor: spec.monitor,
+            factor: spec.factor,
             last_rows: String::new(),
             last_dark: None,
         })
@@ -661,8 +665,8 @@ mod window {
     /// transparent), so this is what makes the panels sit on the desktop
     /// instead of on black. It runs at document start and again on
     /// `DOMContentLoaded`, because the body may not exist yet.
-    pub(super) fn backdrop_script(monitor: (f64, f64, f64, f64)) -> Option<String> {
-        let uri = grab_monitor(monitor)?;
+    pub(super) fn backdrop_script(monitor: (f64, f64, f64, f64), factor: f64) -> Option<String> {
+        let uri = grab_monitor(monitor, factor)?;
         log::debug!("menu backdrop painted: {} byte image", uri.len());
         Some(paint_script(&uri))
     }
@@ -713,11 +717,11 @@ mod window {
     /// The monitor as a PNG data URI, or `None` where it cannot be read.
     ///
     /// The grab is in-process on every platform: GDK reads the X11 screen, and
-    /// `xcap` covers macOS and Windows, so no external screenshot tool has to
-    /// be installed.
-    fn grab_monitor(monitor: (f64, f64, f64, f64)) -> Option<String> {
+    /// Windows is grabbed with `BitBlt` and macOS with the `screencapture` the
+    /// system ships, so no dependency and no extra tool is needed.
+    fn grab_monitor(monitor: (f64, f64, f64, f64), factor: f64) -> Option<String> {
         use base64::Engine;
-        let Some(image) = capture_monitor(monitor) else {
+        let Some(image) = capture_monitor(monitor, factor) else {
             // A failed grab is visible as a flat or live backdrop, but the
             // reason is not: say what the user can do about it.
             log::warn!(
@@ -778,7 +782,7 @@ mod window {
 
     /// One monitor's pixels.
     #[cfg(target_os = "linux")]
-    fn capture_monitor(monitor: (f64, f64, f64, f64)) -> Option<image::RgbaImage> {
+    fn capture_monitor(monitor: (f64, f64, f64, f64), _factor: f64) -> Option<image::RgbaImage> {
         use gtk::gdk::prelude::WindowExtManual;
         if !gtk::is_initialized() {
             return None;
@@ -822,44 +826,127 @@ mod window {
         Some(image)
     }
 
-    /// One monitor's pixels, through `xcap` (CoreGraphics on macOS, GDI on
-    /// Windows). macOS requires the Screen Recording permission for this.
-    #[cfg(any(target_os = "macos", windows))]
-    fn capture_monitor(monitor: (f64, f64, f64, f64)) -> Option<image::RgbaImage> {
-        let (x, y, width, height) = monitor;
-        let monitors = xcap::Monitor::all().ok()?;
-        // xcap reports points on macOS and pixels on Windows, so the rect we
-        // have (physical) is converted with the monitor's own scale factor
-        // before comparing.
-        let covers = |candidate: &xcap::Monitor| {
-            let (Ok(cx), Ok(cy), Ok(cw), Ok(ch), Ok(scale)) = (
-                candidate.x(),
-                candidate.y(),
-                candidate.width(),
-                candidate.height(),
-                candidate.scale_factor(),
-            ) else {
-                return false;
-            };
-            let scale = f64::from(scale);
-            let left = f64::from(cx) * scale;
-            let top = f64::from(cy) * scale;
-            let right = left + f64::from(cw) * scale;
-            let bottom = top + f64::from(ch) * scale;
-            left <= x && top <= y && right >= x + width && bottom >= y + height
+    /// One monitor's pixels: `BitBlt` on Windows, `screencapture` on macOS.
+    ///
+    /// Both are part of the platform rather than a dependency: GDI is two
+    /// hundred lines of `windows-sys` calls with the handles released on every
+    /// path, and macOS ships `screencapture`, which writes a PNG this process
+    /// already knows how to read. macOS requires the Screen Recording
+    /// permission for either.
+    #[cfg(windows)]
+    fn capture_monitor(monitor: (f64, f64, f64, f64), _factor: f64) -> Option<image::RgbaImage> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
         };
-        let index = match monitors.iter().position(covers) {
-            Some(index) => index,
-            None => {
-                log::debug!("no monitor matches the menu rect; grabbing the first one");
-                0
+        let (x, y, width, height) = monitor;
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        let width = width.round().max(1.0) as i32;
+        let height = height.round().max(1.0) as i32;
+        // SAFETY: every handle is checked before use and released on every
+        // path; the pixel buffer is sized from the dimensions the bitmap was
+        // created with, and `GetDIBits` is told to write exactly those.
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                return None;
+            }
+            let memory = CreateCompatibleDC(screen);
+            if memory.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return None;
+            }
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            if bitmap.is_null() {
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return None;
+            }
+            let previous = SelectObject(memory, bitmap);
+            let copied = BitBlt(memory, 0, 0, width, height, screen, x, y, SRCCOPY);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            // A negative height asks for rows from the top down, which is the
+            // order an image buffer wants.
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            let rows = GetDIBits(
+                memory,
+                bitmap,
+                0,
+                height as u32,
+                pixels.as_mut_ptr().cast(),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(memory, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            if copied == 0 || rows == 0 {
+                return None;
+            }
+            // GDI hands back BGRA.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+        }
+    }
+
+    /// macOS: `screencapture` in a rectangle, which takes points, so the
+    /// physical rect is divided by the monitor's factor.
+    #[cfg(target_os = "macos")]
+    fn capture_monitor(monitor: (f64, f64, f64, f64), factor: f64) -> Option<image::RgbaImage> {
+        let (x, y, width, height) = monitor;
+        let factor = if factor > 0.0 { factor } else { 1.0 };
+        let rect = format!(
+            "{},{},{},{}",
+            (x / factor).round(),
+            (y / factor).round(),
+            (width / factor).round().max(1.0),
+            (height / factor).round().max(1.0)
+        );
+        let path =
+            std::env::temp_dir().join(format!("trayscripter-backdrop-{}.png", std::process::id()));
+        // Bounded: `screencapture` waits for a session that a build sandbox or
+        // a headless login does not have, and a menu must not wait with it.
+        let mut child = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "png", "-R", &rect])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let captured = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log::debug!("screencapture did not answer within 3 s; no backdrop");
+                    break false;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break false,
             }
         };
-        monitors.get(index)?.capture_image().ok()
+        let image = captured
+            .then(|| image::open(&path).ok().map(|image| image.to_rgba8()))
+            .flatten();
+        let _ = std::fs::remove_file(&path);
+        image
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    fn capture_monitor(_monitor: (f64, f64, f64, f64)) -> Option<image::RgbaImage> {
+    fn capture_monitor(_monitor: (f64, f64, f64, f64), _factor: f64) -> Option<image::RgbaImage> {
         None
     }
 
@@ -960,7 +1047,7 @@ mod window {
                 // now; the panels are not on screen, so they cannot appear in it.
                 // A transparent window needs no painting: the desktop already
                 // shows through it.
-                if let Some(paint) = backdrop_script(self.monitor) {
+                if let Some(paint) = backdrop_script(self.monitor, self.factor) {
                     if let Err(e) = self.evaluate(&paint) {
                         log::debug!("cannot repaint the menu backdrop: {e}");
                     }
@@ -1684,7 +1771,7 @@ mod menu_process {
                 // The grab can still fail (no readable screen). A composited
                 // desktop shows through instead; only a window that cannot be
                 // transparent keeps the flat sheet.
-                window::backdrop_script(spec.monitor)
+                window::backdrop_script(spec.monitor, spec.factor)
                     .or_else(|| (!spec.composited).then(window::flat_backdrop_script))
             }
             None => None,
@@ -2060,12 +2147,15 @@ pub(crate) struct BackdropPlan {
 /// A menu that is reused for a later open runs it again, so each open shows the
 /// desktop as it is.
 #[cfg(feature = "webview")]
-pub(crate) fn fresh_backdrop_script(monitor: (f64, f64, f64, f64)) -> Option<String> {
-    window::backdrop_script(monitor)
+pub(crate) fn fresh_backdrop_script(monitor: (f64, f64, f64, f64), factor: f64) -> Option<String> {
+    window::backdrop_script(monitor, factor)
 }
 
 #[cfg(not(feature = "webview"))]
-pub(crate) fn fresh_backdrop_script(_monitor: (f64, f64, f64, f64)) -> Option<String> {
+pub(crate) fn fresh_backdrop_script(
+    _monitor: (f64, f64, f64, f64),
+    _factor: f64,
+) -> Option<String> {
     None
 }
 
@@ -2079,26 +2169,7 @@ pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -
                 script: None,
             };
         }
-        match window::backdrop_script(monitor) {
-            Some(script) => BackdropPlan {
-                backdrop,
-                transparent: false,
-                script: Some(script),
-            },
-            // A grab that could not be taken costs the live desktop where the
-            // desktop composites the window, and a flat sheet only where
-            // transparency would paint the buffer's leftovers.
-            None if window::NATIVE_TRANSPARENCY || screen_composited() => BackdropPlan {
-                backdrop,
-                transparent: true,
-                script: None,
-            },
-            None => BackdropPlan {
-                backdrop,
-                transparent: false,
-                script: Some(window::flat_backdrop_script()),
-            },
-        }
+        plan_with(backdrop, window::backdrop_script(monitor, 1.0))
     }
     #[cfg(not(feature = "webview"))]
     {
@@ -2108,6 +2179,36 @@ pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -
             transparent: backdrop == Backdrop::Transparent,
             script: None,
         }
+    }
+}
+
+/// The plan for a grab that either produced a picture or did not.
+///
+/// Separate from [`plan_backdrop`] so the decision can be checked without a
+/// screen: taking a picture runs a platform command that blocks where there is
+/// no session to take it from (a build sandbox), and the decision is what a
+/// menu open depends on.
+#[cfg(feature = "webview")]
+pub(crate) fn plan_with(backdrop: Backdrop, grab: Option<String>) -> BackdropPlan {
+    match grab {
+        Some(script) => BackdropPlan {
+            backdrop,
+            transparent: false,
+            script: Some(script),
+        },
+        // A grab that could not be taken costs the live desktop where the
+        // desktop composites the window, and a flat sheet only where
+        // transparency would paint the buffer's leftovers.
+        None if window::NATIVE_TRANSPARENCY || screen_composited() => BackdropPlan {
+            backdrop,
+            transparent: true,
+            script: None,
+        },
+        None => BackdropPlan {
+            backdrop,
+            transparent: false,
+            script: Some(window::flat_backdrop_script()),
+        },
     }
 }
 
@@ -2710,15 +2811,17 @@ mod tests {
     #[cfg(feature = "webview")]
     #[test]
     fn a_screenshot_backdrop_always_paints_something() {
-        // No toolkit here, so `capture_monitor` answers nothing and this is the
-        // unreadable case. Opening a toolkit to prove it would read the session
-        // bus and grab the live screen from a unit test, which is both slow and
-        // a different subject: the grab is checked by hand.
-        let plan = plan_backdrop(Backdrop::Screenshot, (0.0, 0.0, 1920.0, 1080.0));
+        // The decision, not the grab: taking a picture runs a platform command
+        // (`screencapture` on macOS, GDK on Linux) that blocks where there is
+        // no session to take one from — a build sandbox. A test that called it
+        // would hang there.
+        let plan = plan_with(Backdrop::Screenshot, None);
         assert!(
             plan.transparent || plan.script.is_some(),
             "an unreadable screen on a platform that cannot blend leaves the menu with no backdrop"
         );
+        let painted = plan_with(Backdrop::Screenshot, Some("paint()".to_string()));
+        assert!(!painted.transparent && painted.script.is_some());
     }
 
     /// A monitor of one colour is a refusal, not a desktop; one pixel of real

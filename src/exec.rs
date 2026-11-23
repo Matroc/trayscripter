@@ -60,63 +60,97 @@ impl Language {
     }
 }
 
-/// Which layer a template belongs to. A placeholder valid in one context is an
-/// error in the other, so a presentation body cannot name `{command}` and an
-/// environment body cannot name `{run}`.
+/// Which template is being rendered. Each layer names the things it knows:
+/// a command names the written body (`{script}`), a body names the plugin
+/// (`{plugin}`), and presentation commands name the body too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
-    Environment,
-    Presentation,
+    /// An environment's `command`: how the body file is started.
+    Command,
+    /// An environment's `script`: the body itself, which runs the plugin.
+    Body,
+    /// `presentation_command`: how the presentation body file is started.
+    PresentationCommand,
+    /// `presentation_script`: the body that opens the window.
+    PresentationScript,
 }
 
-/// Placeholders both layers understand.
-const SHARED_NAMES: [&str; 16] = [
+/// Placeholders a command template understands: the body file it starts, or
+/// the body itself when the command has to carry it somewhere (`ssh`).
+const COMMAND_NAMES: [&str; 8] = [
     "script",
     "script_dir",
     "script_name",
     "script_posix",
-    "script_dir_posix",
+    "script_text",
+    "cwd",
+    "cwd_posix",
+    "path",
+];
+
+/// Placeholders a body understands: the plugin it runs.
+const BODY_NAMES: [&str; 13] = [
+    "plugin",
+    "plugin_dir",
+    "plugin_name",
+    "plugin_posix",
     "args",
     "cwd",
     "cwd_posix",
-    "launcher",
-    "launcher_posix",
-    "launcher_dir",
-    "launcher_name",
     "path",
     "shebang",
     "shebang_abs",
     "shebang_raw",
+    "script_body",
+    "command",
 ];
 
-/// Environment-only placeholders.
-const ENVIRONMENT_ONLY: [&str; 3] = ["command", "stdin", "script_body"];
-
-/// Presentation-only placeholders.
-const PRESENTATION_ONLY: [&str; 1] = ["run"];
+/// Presentation bodies name the line the host runs.
+const PRESENTATION_SCRIPT_NAMES: [&str; 1] = ["run"];
 
 /// Names `:slash` applies to: converting a path's separators only means
 /// something for a path.
-const PATH_NAMES: [&str; 9] = [
+const PATH_NAMES: [&str; 11] = [
     "script",
     "script_dir",
     "script_posix",
+    "plugin",
+    "plugin_dir",
+    "plugin_name",
+    "plugin_posix",
     "cwd",
     "cwd_posix",
-    "launcher",
-    "launcher_dir",
-    "launcher_name",
     "path",
+    "shebang_abs",
 ];
+
+/// The sentence for a name this layer does not have, when an earlier version
+/// of the configuration used it: a rename is a migration, not a discovery.
+fn migration_hint(name: &str, context: Context) -> Option<&'static str> {
+    match name {
+        "launcher" | "launcher_posix" | "launcher_dir" | "launcher_name" => Some(
+            "it is called {script} now: the body written for this environment, in a command template",
+        ),
+        "stdin" => Some("the body is always written to a file and named by {script}"),
+        "script" | "script_dir" | "script_name" | "script_posix" | "script_dir_posix"
+            if context == Context::Body =>
+        {
+            Some("inside a body the plugin is named by {plugin}, {plugin_dir} or {plugin_name}")
+        }
+        _ => None,
+    }
+}
 
 /// The values a template is rendered with.
 pub struct Values<'a> {
-    /// The script the environment body runs.
-    pub script: &'a Path,
+    /// The plugin the environment body runs.
+    pub plugin: &'a Path,
     /// The directory the script runs in.
     pub cwd: &'a Path,
-    /// The launcher file this body is being written to.
-    pub launcher: &'a Path,
+    /// The file this environment's body is being written to.
+    pub script_file: &'a Path,
+    /// The body itself, for a command that carries it to another machine.
+    pub script_text: &'a str,
     /// The item arguments.
     pub args: &'a [String],
     /// The interpreter, as a word: a name, or the login shell with `-l`.
@@ -126,7 +160,7 @@ pub struct Values<'a> {
     /// The script's first line without `#!`.
     pub shebang_raw: &'a str,
     /// The script's own text, for an environment that has to hand the script
-    /// itself somewhere: a remote shell reached over `{stdin}`.
+    /// itself somewhere: a remote shell, reached over `{script_text}`.
     pub script_body: &'a str,
     /// The environment's `path` directories, prepended to the child's `PATH`.
     pub dirs: &'a [PathBuf],
@@ -136,12 +170,11 @@ pub struct Values<'a> {
 
 /// Every placeholder `context` accepts, for an error message.
 fn supported(context: Context) -> Vec<&'static str> {
-    let mut names = SHARED_NAMES.to_vec();
     match context {
-        Context::Environment => names.extend(ENVIRONMENT_ONLY),
-        Context::Presentation => names.extend(PRESENTATION_ONLY),
+        Context::Command | Context::PresentationCommand => COMMAND_NAMES.to_vec(),
+        Context::Body => BODY_NAMES.to_vec(),
+        Context::PresentationScript => PRESENTATION_SCRIPT_NAMES.to_vec(),
     }
-    names
 }
 
 /// A placeholder split into its name and modifiers, checked against `context`.
@@ -158,10 +191,13 @@ fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), Stri
     }
     let names = supported(context);
     if !names.contains(&name) {
-        return Err(format!(
-            "unknown placeholder {{{name}}}; supported here: {}",
-            names.join(", ")
-        ));
+        return Err(match migration_hint(name, context) {
+            Some(hint) => format!("{{{name}}} is no longer a placeholder here: {hint}"),
+            None => format!(
+                "unknown placeholder {{{name}}}; supported here: {}",
+                names.join(", ")
+            ),
+        });
     }
     if slash && !PATH_NAMES.contains(&name) {
         return Err(format!(":slash converts a path, and {{{name}}} is not one"));
@@ -236,18 +272,20 @@ fn insert(
     if name == "script_body" {
         return Ok(values.script_body.to_string());
     }
+    // The body is a program, not a value: it is one quoted word.
+    if name == "script_text" {
+        return Ok(if raw {
+            values.script_text.to_string()
+        } else {
+            quote_line(values.script_text, quoting)
+        });
+    }
     if name == "args" {
         if raw {
             return Ok(values.args.join(" "));
         }
         let words: Vec<String> = values.args.iter().map(|arg| quote(arg, quoting)).collect();
         return Ok(words.join(" "));
-    }
-    if name == "stdin" {
-        return Err(
-            "{stdin} removes an argument from the environment command; a script body cannot use it"
-                .to_string(),
-        );
     }
     // `command` and `run` are command lines already, so a shell quotes them as
     // one word while AppleScript, a batch file and an argv entry take them as
@@ -276,17 +314,18 @@ fn plain_value(name: &str, values: &Values, slash: bool) -> String {
             .unwrap_or_default()
     };
     match name {
-        "script" => path(values.script),
-        "script_dir" => parent(values.script),
-        "script_name" => name_of(values.script),
-        "script_posix" => posix_path(values.script),
-        "script_dir_posix" => posix_path(values.script.parent().unwrap_or(values.script)),
+        // A command names the body file this process wrote.
+        "script" => path(values.script_file),
+        "script_dir" => parent(values.script_file),
+        "script_name" => name_of(values.script_file),
+        "script_posix" => posix_path(values.script_file),
+        // A body names the plugin it runs.
+        "plugin" => path(values.plugin),
+        "plugin_dir" => parent(values.plugin),
+        "plugin_name" => name_of(values.plugin),
+        "plugin_posix" => posix_path(values.plugin),
         "cwd" => path(values.cwd),
         "cwd_posix" => posix_path(values.cwd),
-        "launcher" => path(values.launcher),
-        "launcher_posix" => posix_path(values.launcher),
-        "launcher_dir" => parent(values.launcher),
-        "launcher_name" => name_of(values.launcher),
         "path" => values
             .dirs
             .iter()
@@ -411,11 +450,11 @@ pub fn login_shell() -> String {
     }
 }
 
-/// `{shebang} {script} {args}`, the command the default environment body runs.
+/// `{shebang} {plugin} {args}`, the command the default environment body runs.
 pub fn command_line(values: &Values) -> String {
     let mut words = vec![
         values.shebang.to_string(),
-        crate::runner::shell_quote(&values.script.to_string_lossy()),
+        crate::runner::shell_quote(&values.plugin.to_string_lossy()),
     ];
     words.extend(
         values
@@ -652,8 +691,8 @@ pub struct Environment<'a> {
     /// `;`-separated argv templates, tried in order: the environment's
     /// `command`.
     pub command: &'a str,
-    /// The script the body runs.
-    pub script: &'a Path,
+    /// The plugin the body runs.
+    pub plugin: &'a Path,
     /// Its working directory.
     pub cwd: &'a Path,
     /// Its arguments.
@@ -664,11 +703,9 @@ pub struct Environment<'a> {
     pub login: bool,
 }
 
-/// A child command, and the body to give it on stdin when the environment asked
-/// for it there (`{stdin}`).
+/// A child command, and the body file it was written from.
 pub struct Prepared {
     pub command: Command,
-    pub stdin_body: Option<String>,
 }
 
 /// How long an `ETXTBSY` from a just-written launcher is retried for.
@@ -724,7 +761,8 @@ fn retry_while_busy(
 /// template may name.
 #[derive(Clone)]
 struct Rendered<'a> {
-    script: &'a Path,
+    plugin: &'a Path,
+    body: String,
     cwd: &'a Path,
     args: &'a [String],
     dirs: &'a [PathBuf],
@@ -739,9 +777,10 @@ struct Rendered<'a> {
 impl Rendered<'_> {
     fn values(&self) -> Values<'_> {
         Values {
-            script: self.script,
+            plugin: self.plugin,
             cwd: self.cwd,
-            launcher: &self.launcher,
+            script_file: &self.launcher,
+            script_text: &self.body,
             args: self.args,
             shebang: &self.shebang,
             shebang_abs: &self.shebang_abs,
@@ -757,13 +796,13 @@ impl Environment<'_> {
     fn rendered(&self, dir: &Path, language: Language) -> Result<Rendered<'_>, String> {
         // A script removed between discovery and this run is a clear failure,
         // not a shell's "cannot open" three layers down.
-        if !self.script.is_file() {
+        if !self.plugin.is_file() {
             return Err(format!(
                 "cannot start plugin: {} is not there",
-                self.script.display()
+                self.plugin.display()
             ));
         }
-        let raw = shebang_of(self.script).unwrap_or_default();
+        let raw = shebang_of(self.plugin).unwrap_or_default();
         let shebang = if self.login {
             login_shell()
         } else {
@@ -779,12 +818,13 @@ impl Environment<'_> {
         // names a path, and a plugin script is not worth holding in memory
         // twice on every refresh.
         let script_body = if self.template.contains("{script_body") {
-            read_script(self.script)?
+            read_script(self.plugin)?
         } else {
             String::new()
         };
         Ok(Rendered {
-            script: self.script,
+            plugin: self.plugin,
+            body: String::new(),
             cwd: self.cwd,
             args: self.args,
             dirs: self.dirs,
@@ -802,31 +842,35 @@ impl Environment<'_> {
     /// written to. The file itself is written by [`Environment::prepare`] and
     /// only when a template names it.
     fn render_body(&self, dir: &Path) -> Result<(Rendered<'_>, String), String> {
-        let rendered = self.rendered(dir, Language::Shell)?;
+        let mut rendered = self.rendered(dir, Language::Shell)?;
         let body = substitute(
             self.template,
             &rendered.values(),
             Quoting::Shell,
-            Context::Environment,
+            Context::Body,
         )?;
+        // A command may carry the body itself (`{script_text}`), so the render
+        // is part of what later placeholders see.
+        rendered.body = body.clone();
         Ok((rendered, body))
     }
 
     /// The headless command: the first candidate of the environment command
-    /// that resolves, or the launcher itself when the command is empty.
+    /// that resolves, or the body file itself when the command is empty.
+    ///
+    /// The body is always written first: the command names it with `{script}`,
+    /// so a command that does not resolve has still had its file written, and
+    /// the file is what makes a body length-independent (no argument or pipe
+    /// limit applies to it).
     pub fn prepare(&self, dir: &Path) -> Result<Prepared, String> {
         let (rendered, body) = self.render_body(dir)?;
+        write_launcher(&rendered.launcher, &body)?;
         let values = rendered.values();
         let candidates = split_command(self.command);
         if candidates.is_empty() {
-            // An empty command runs the body itself, so the file is needed.
-            write_launcher(&rendered.launcher, &body)?;
             let mut command = Command::new(&rendered.launcher);
             with_environment_path(&mut command, self.dirs);
-            return Ok(Prepared {
-                command,
-                stdin_body: None,
-            });
+            return Ok(Prepared { command });
         }
         for candidate in candidates {
             let tokens = match parse_argv(candidate) {
@@ -837,43 +881,21 @@ impl Environment<'_> {
                 }
             };
             let mut argv: Vec<String> = Vec::new();
-            let mut wants_body = false;
-            let mut wants_launcher = false;
             for token in tokens {
-                if token == "{stdin}" {
-                    wants_body = true;
-                } else if token.contains("{launcher") {
-                    // `{launcher}`, `{launcher_posix}`, `{launcher_dir}` and
-                    // `{launcher_name}` all need the file on disk.
-                    wants_launcher = true;
-                    argv.push(substitute(
-                        &token,
-                        &values,
-                        Quoting::Argv,
-                        Context::Environment,
-                    )?);
-                } else if token == "{args}" {
+                if token == "{args}" {
                     argv.extend(self.args.iter().cloned());
                 } else {
                     argv.push(substitute(
                         &token,
                         &values,
                         Quoting::Argv,
-                        Context::Environment,
+                        Context::Command,
                     )?);
                 }
             }
             let Some(program) = argv.first() else {
                 continue;
             };
-            if wants_launcher {
-                // A directory that cannot hold the launcher is only an error
-                // for an environment that runs it: a command naming the script
-                // itself needs no file of ours. The file is written before the
-                // program lookup, because the lookup finds the launcher by its
-                // path.
-                write_launcher(&rendered.launcher, &body)?;
-            }
             let Some(path) = find_program(program, self.dirs) else {
                 log::debug!("environment command {candidate:?}: {program} is not here; skipped");
                 continue;
@@ -884,13 +906,10 @@ impl Environment<'_> {
             crate::platform::hide_console(&mut command);
             log::debug!(
                 "environment: {} via {}",
-                rendered.script.display(),
+                rendered.plugin.display(),
                 path.display()
             );
-            return Ok(Prepared {
-                command,
-                stdin_body: wants_body.then_some(body),
-            });
+            return Ok(Prepared { command });
         }
         Err(format!(
             "no environment command from {:?} could be started; set the environment's command or path",
@@ -916,9 +935,14 @@ impl Environment<'_> {
         let mut outer = rendered;
         outer.run = run;
         outer.launcher = launcher_path(dir, body_language);
-        let text = substitute(body, &outer.values(), quoting, Context::Presentation)?;
+        let text = substitute(body, &outer.values(), quoting, Context::PresentationScript)?;
         write_launcher(&outer.launcher, &text)?;
-        substitute(command, &outer.values(), quoting, Context::Presentation)
+        substitute(
+            command,
+            &outer.values(),
+            quoting,
+            Context::PresentationCommand,
+        )
     }
 }
 
@@ -932,7 +956,7 @@ pub fn environment_line(
 ) -> Result<String, String> {
     let candidates = split_command(command);
     let line = if candidates.is_empty() {
-        quote(&values.launcher.to_string_lossy(), Quoting::Shell)
+        quote(&values.script_file.to_string_lossy(), Quoting::Shell)
     } else {
         let mut parts = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -940,7 +964,7 @@ pub fn environment_line(
                 candidate,
                 values,
                 Quoting::Shell,
-                Context::Environment,
+                Context::Command,
             )?);
         }
         parts.join(" || ")

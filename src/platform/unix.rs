@@ -63,8 +63,13 @@ fn x11_socket(dir: &Path) -> Option<String> {
 
 /// Where a script runs by default: the launcher itself, so the local shell is
 /// all that stands between the plugin and its output.
+/// No directory is added by default: a Unix shell already finds its own tools.
+pub fn default_environment_path() -> String {
+    String::new()
+}
+
 pub fn default_environment_command() -> String {
-    "{launcher}".to_string()
+    "sh {script}".to_string()
 }
 
 /// Which window shows a `terminal=true` action. `x-terminal-emulator` only
@@ -73,20 +78,20 @@ pub fn default_environment_command() -> String {
 pub fn default_presentation_command() -> String {
     if let Ok(terminal) = std::env::var("TERMINAL") {
         if !terminal.trim().is_empty() {
-            return "$TERMINAL -e {launcher}".to_string();
+            return "$TERMINAL -e {script}".to_string();
         }
     }
     // `-e` is not universal: kitty and foot take the program positionally and
     // wezterm needs `start`. Each entry carries the form its program accepts.
     const CANDIDATES: [(&str, &str); 8] = [
-        ("x-terminal-emulator", "{program} -e {launcher}"),
-        ("gnome-terminal", "{program} -- {launcher}"),
-        ("konsole", "{program} -e {launcher}"),
-        ("alacritty", "{program} -e {launcher}"),
-        ("kitty", "{program} {launcher}"),
-        ("wezterm", "{program} start -- {launcher}"),
-        ("foot", "{program} {launcher}"),
-        ("xterm", "{program} -e {launcher}"),
+        ("x-terminal-emulator", "{program} -e {script}"),
+        ("gnome-terminal", "{program} -- {script}"),
+        ("konsole", "{program} -e {script}"),
+        ("alacritty", "{program} -e {script}"),
+        ("kitty", "{program} {script}"),
+        ("wezterm", "{program} start -- {script}"),
+        ("foot", "{program} {script}"),
+        ("xterm", "{program} -e {script}"),
     ];
     match CANDIDATES
         .iter()
@@ -94,7 +99,7 @@ pub fn default_presentation_command() -> String {
         .map(|(program, form)| form.replace("{program}", program))
     {
         Some(form) => form,
-        None => "x-terminal-emulator -e {launcher}".to_string(),
+        None => "x-terminal-emulator -e {script}".to_string(),
     }
 }
 

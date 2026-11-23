@@ -208,6 +208,16 @@ nix build .#default
 ./result/bin/trayscripter
 ```
 
+A flake build reads the repository's **git tree**, so a file that is not
+tracked (`git status` shows it as `??`) is absent from the store copy and a
+`include_str!` of it fails with `No such file or directory`. Either add it
+(`git add assets/settings/page/draft.mjs`) or build the working directory as a
+plain path, which skips the git filter:
+
+```sh
+nix build path:.#default
+```
+
 On Linux the derivation supplies GTK 3, WebKitGTK 4.1, libsoup 3, `libxkbcommon`,
 X11, GL and Wayland as `buildInputs`, and `wrapGAppsHook3` plus `pkg-config` as
 native inputs. On macOS `postInstall` runs `scripts/bundle-macos.sh` into
