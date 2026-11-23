@@ -342,6 +342,61 @@ fn symbol_image_resolved(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> O
     Some(image)
 }
 
+/// Why a picture could not be loaded or drawn.
+///
+/// One variant per sentence the UI shows, so a caller can act on the kind
+/// (a missing file is not a malformed one) while the text stays what it was.
+#[derive(Debug)]
+pub enum ImageError {
+    /// The file could not be read at all.
+    Read {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The file is larger than the loader will read.
+    FileTooLarge {
+        path: std::path::PathBuf,
+        limit_mib: u64,
+    },
+    /// A `data:` URI that is not base64-encoded.
+    UnsupportedDataUri,
+    /// Base64 that does not decode.
+    InvalidBase64(String),
+    /// Bytes whose format the decoder does not recognise.
+    UnknownFormat(String),
+    /// A header that cannot be read for its size.
+    UnreadableDimensions(String),
+    /// A picture larger than the loader will decode.
+    TooLarge { width: u32, height: u32 },
+    /// Bytes in a recognised format that do not decode.
+    Decode(String),
+}
+
+impl std::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::FileTooLarge { path, limit_mib } => {
+                write!(
+                    f,
+                    "image is larger than {limit_mib} MiB: {}",
+                    path.display()
+                )
+            }
+            Self::UnsupportedDataUri => f.write_str("unsupported data URI encoding"),
+            Self::InvalidBase64(e) => write!(f, "invalid base64 image: {e}"),
+            Self::UnknownFormat(e) => write!(f, "cannot read image: {e}"),
+            Self::UnreadableDimensions(e) => write!(f, "cannot read image dimensions: {e}"),
+            Self::TooLarge { width, height } => {
+                write!(f, "image is too large: {width}x{height}")
+            }
+            Self::Decode(e) => write!(f, "cannot decode image: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ImageError {}
+
 /// Decode the `image=`/`templateImage=` value into an RGBA image.
 ///
 /// `value` is `light,dark` or a single value. A data URI is accepted. When
@@ -352,7 +407,7 @@ pub fn decode_image(
     theme_color: [u8; 3],
     template: bool,
     size: Option<(u32, u32)>,
-) -> Result<RgbaImage, String> {
+) -> Result<RgbaImage, ImageError> {
     let selected = select_theme_value(value, theme);
     let bytes = decode_data_uri(&selected)?;
     decode_bytes(&bytes, theme_color, template, size)
@@ -373,7 +428,7 @@ pub fn load_entry_image(
     theme_color: [u8; 3],
     template: bool,
     size: Option<(u32, u32)>,
-) -> Result<Image, String> {
+) -> Result<Image, ImageError> {
     let selected = select_theme_value(value, theme);
     let inline = selected.trim_start().starts_with("data:") || selected.contains(";base64,");
     if !inline {
@@ -446,17 +501,19 @@ pub(crate) fn file_path(value: &str, base: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Read at most `MAX_IMAGE_BYTES` from `path`.
-fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+fn read_capped(path: &Path) -> Result<Vec<u8>, ImageError> {
+    let read = |source| ImageError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::metadata(path).map_err(read)?;
     if metadata.len() > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "image is larger than {} MiB: {}",
-            MAX_IMAGE_BYTES / (1024 * 1024),
-            path.display()
-        ));
+        return Err(ImageError::FileTooLarge {
+            path: path.to_path_buf(),
+            limit_mib: MAX_IMAGE_BYTES / (1024 * 1024),
+        });
     }
-    std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    std::fs::read(path).map_err(read)
 }
 
 /// Whether the bytes are an SVG document rather than a raster.
@@ -525,25 +582,26 @@ fn decode_bytes(
     theme_color: [u8; 3],
     template: bool,
     size: Option<(u32, u32)>,
-) -> Result<RgbaImage, String> {
+) -> Result<RgbaImage, ImageError> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("cannot read image: {e}"))?;
+        .map_err(|e| ImageError::UnknownFormat(e.to_string()))?;
     let (source_width, source_height) = reader
         .into_dimensions()
-        .map_err(|e| format!("cannot read image dimensions: {e}"))?;
+        .map_err(|e| ImageError::UnreadableDimensions(e.to_string()))?;
     const MAX_DIMENSION: u32 = 1024;
     const MAX_PIXELS: u64 = 4 * 1024 * 1024;
     if source_width > MAX_DIMENSION
         || source_height > MAX_DIMENSION
         || u64::from(source_width) * u64::from(source_height) > MAX_PIXELS
     {
-        return Err(format!(
-            "image is too large: {source_width}x{source_height}"
-        ));
+        return Err(ImageError::TooLarge {
+            width: source_width,
+            height: source_height,
+        });
     }
     let mut image =
-        image::load_from_memory(bytes).map_err(|e| format!("cannot decode image: {e}"))?;
+        image::load_from_memory(bytes).map_err(|e| ImageError::Decode(e.to_string()))?;
     if let Some((w, h)) = size {
         if w > 0 && h > 0 {
             image = image.resize_exact(w, h, FilterType::Triangle);
@@ -573,7 +631,7 @@ fn select_theme_value(value: &str, theme: Theme) -> String {
     }
 }
 
-fn decode_data_uri(value: &str) -> Result<Vec<u8>, String> {
+fn decode_data_uri(value: &str) -> Result<Vec<u8>, ImageError> {
     let raw = if let Some(pos) = value.find(";base64,") {
         if value[..pos].trim_start().starts_with("data:") {
             &value[pos + ";base64,".len()..]
@@ -583,14 +641,14 @@ fn decode_data_uri(value: &str) -> Result<Vec<u8>, String> {
             value
         }
     } else if value.trim_start().starts_with("data:") {
-        return Err("unsupported data URI encoding".into());
+        return Err(ImageError::UnsupportedDataUri);
     } else {
         value
     };
     let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     base64::engine::general_purpose::STANDARD
         .decode(cleaned)
-        .map_err(|e| format!("invalid base64 image: {e}"))
+        .map_err(|e| ImageError::InvalidBase64(e.to_string()))
 }
 
 #[cfg(test)]
@@ -615,6 +673,65 @@ mod tests {
         for name in ["arrow-circle-up", "check-circle", "warning"] {
             assert!(PHOSPHOR.iter().any(|(n, _)| *n == name), "{name}");
         }
+    }
+
+    /// Each variant is the sentence the log line shows, and the kind is
+    /// checkable without matching on text: a missing file is not a malformed
+    /// one, and a caller that wants to fall back can tell them apart.
+    #[test]
+    fn a_picture_failure_names_its_cause() {
+        use super::ImageError;
+
+        let missing = decode_image(
+            "/definitely/not/here.png",
+            Theme::Light,
+            [0, 0, 0],
+            false,
+            None,
+        )
+        .unwrap_err();
+        // A path with no readable bytes is tried as base64, which fails.
+        assert!(
+            matches!(missing, ImageError::InvalidBase64(_)),
+            "{missing:?}"
+        );
+
+        let too_large = ImageError::TooLarge {
+            width: 4000,
+            height: 4000,
+        };
+        assert_eq!(too_large.to_string(), "image is too large: 4000x4000");
+
+        let unreadable = ImageError::Read {
+            path: std::path::PathBuf::from("/a/b.png"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(unreadable.to_string(), "cannot read /a/b.png: denied");
+
+        assert_eq!(
+            ImageError::FileTooLarge {
+                path: std::path::PathBuf::from("/a/b.png"),
+                limit_mib: 8,
+            }
+            .to_string(),
+            "image is larger than 8 MiB: /a/b.png"
+        );
+        assert_eq!(
+            ImageError::UnsupportedDataUri.to_string(),
+            "unsupported data URI encoding"
+        );
+        assert_eq!(
+            ImageError::Decode("bad".into()).to_string(),
+            "cannot decode image: bad"
+        );
+    }
+
+    #[test]
+    fn an_oversized_source_is_refused_by_its_dimensions() {
+        // A 2048x1 PNG: legal to decode, outside what a menu icon may allocate.
+        let png = "iVBORw0KGgoAAAANSUhEUgAACAAAAAABCAAAAABvfxEuAAAAF0lEQVR42mNgGAWjYBSMglEwCkbBiAMACAEAAfRT8E0AAAAASUVORK5CYII=";
+        let error = decode_image(png, Theme::Light, [0, 0, 0], false, None).unwrap_err();
+        assert!(matches!(error, ImageError::TooLarge { .. }), "{error:?}");
     }
 
     #[test]

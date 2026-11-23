@@ -28,7 +28,7 @@ impl RefreshReason {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunError {
     pub message: String,
     pub detail: String,
@@ -55,12 +55,31 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// What a plugin is doing, as one value.
+///
+/// The flags it replaces (`running`, `error`, `blocked`) could be combined in
+/// ways that never happen — a blocked plugin that is also running, a run with
+/// an error and no sequence — and every reader had to agree on which
+/// combination meant what.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lifecycle {
+    /// Nothing is running and the last run, if any, succeeded.
+    Idle,
+    /// A run was started under `seq` and has not reported yet.
+    Running { seq: u64 },
+    /// A run was admitted under `seq` and waits for a slot.
+    Queued { seq: u64 },
+    /// The last run failed, and this is what it reported.
+    Failed { seq: u64, error: RunError },
+    /// The environment this plugin would run in cannot run anything.
+    Blocked { environment: String },
+}
+
 #[derive(Debug)]
 pub struct PluginState {
     pub plugin: Plugin,
     pub output: Option<Output>,
-    pub error: Option<RunError>,
-    pub running: bool,
+    pub lifecycle: Lifecycle,
     pub child: Arc<Mutex<Option<ChildHandle>>>,
     /// Writes go to the child of a streamable plugin. A one-shot run leaves it
     /// empty.
@@ -75,6 +94,8 @@ pub struct PluginState {
     pub enabled: bool,
     pub last_updated: Option<Instant>,
     pub run_seq: u64,
+    /// Consecutive failed runs, reset by a success. It decides the backoff.
+    pub failures: u32,
     pub last_run: Option<LastRun>,
     /// Set when the environment this plugin would run in cannot run anything:
     /// the sentence shown in its menu and on its Status tab. A blocked plugin
@@ -88,8 +109,7 @@ impl PluginState {
         Self {
             plugin,
             output: None,
-            error: None,
-            running: false,
+            lifecycle: Lifecycle::Idle,
             child: Arc::new(Mutex::new(None)),
             stdin: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -100,6 +120,7 @@ impl PluginState {
             enabled,
             last_updated: None,
             run_seq: 0,
+            failures: 0,
             last_run: None,
             blocked: None,
         }
@@ -120,14 +141,70 @@ impl PluginState {
 
     fn now_due(&self, now: Instant) -> bool {
         self.enabled
-            && !self.running
-            && self.blocked.is_none()
+            && !self.is_running()
+            && !self.is_queued()
+            && !self.is_blocked()
             && self.next_due.is_some_and(|due| due <= now)
+    }
+
+    /// Whether a run of this plugin has started and not reported yet.
+    pub fn is_running(&self) -> bool {
+        matches!(self.lifecycle, Lifecycle::Running { .. })
+    }
+
+    /// Whether the plugin's run is waiting for a free slot.
+    pub fn is_queued(&self) -> bool {
+        matches!(self.lifecycle, Lifecycle::Queued { .. })
+    }
+
+    /// A run was admitted under `seq` and waits for a slot.
+    pub fn queued(&mut self, seq: u64) {
+        self.lifecycle = Lifecycle::Queued { seq };
+    }
+
+    /// The last failure, while it is still the current state.
+    pub fn error(&self) -> Option<&RunError> {
+        match &self.lifecycle {
+            Lifecycle::Failed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Why the plugin cannot run, when its environment is broken.
+    pub fn blocked(&self) -> Option<&str> {
+        match &self.lifecycle {
+            Lifecycle::Blocked { environment } => Some(environment),
+            _ => None,
+        }
     }
 
     /// Whether the plugin cannot run because its environment is broken.
     pub fn is_blocked(&self) -> bool {
-        self.blocked.is_some()
+        matches!(self.lifecycle, Lifecycle::Blocked { .. })
+    }
+
+    /// A run started under `seq`.
+    pub fn begun(&mut self, seq: u64) {
+        self.lifecycle = Lifecycle::Running { seq };
+    }
+
+    /// Nothing is running any more, and no failure is current.
+    pub fn clear(&mut self) {
+        if !self.is_blocked() {
+            self.lifecycle = Lifecycle::Idle;
+        }
+    }
+
+    /// The environment cannot run anything: this outranks a finished run.
+    pub fn block(&mut self, environment: String) {
+        self.lifecycle = Lifecycle::Blocked { environment };
+    }
+
+    /// The environment is sound again: back to idle, keeping no stale failure.
+    pub fn unblock(&mut self) {
+        if self.is_blocked() {
+            self.lifecycle = Lifecycle::Idle;
+        }
     }
 
     pub fn current_header(&self) -> Option<&crate::model::MenuLine> {
@@ -146,9 +223,23 @@ impl PluginState {
     }
 
     pub fn apply_result(&mut self, result: RunResult, reason: RefreshReason, now: Instant) {
-        self.running = false;
+        let seq = match self.lifecycle {
+            Lifecycle::Running { seq } => seq,
+            _ => self.run_seq,
+        };
+        self.lifecycle = Lifecycle::Idle;
         self.last_updated = Some(now);
-        self.next_due = next_run(now, local_now(), &self.schedule, self.plugin.interval());
+        // A failed run backs off; a success returns to the plugin's own rhythm.
+        // Without this a plugin that fails every time (a missing shell, a
+        // broken host) would run on its interval for ever and fill the log.
+        let scheduled = next_run(now, local_now(), &self.schedule, self.plugin.interval());
+        if result.timed_out || result.status != Some(0) {
+            self.failures = self.failures.saturating_add(1);
+            self.next_due = backoff(now, scheduled, self.plugin.interval(), self.failures);
+        } else {
+            self.failures = 0;
+            self.next_due = scheduled;
+        }
         self.last_run = Some(LastRun {
             reason,
             status: result.status,
@@ -161,20 +252,21 @@ impl PluginState {
 
         if result.timed_out {
             self.output = None;
-            self.error = Some(RunError {
-                message: "Plugin timed out".to_string(),
-                detail: non_empty(&result.stderr),
-            });
+            self.lifecycle = Lifecycle::Failed {
+                seq,
+                error: RunError {
+                    message: "Plugin timed out".to_string(),
+                    detail: non_empty(&result.stderr),
+                },
+            };
             return;
         }
         match result.status {
             Some(0) => {
                 if result.stdout.trim().is_empty() {
                     self.output = None;
-                    self.error = None;
                 } else {
                     self.output = Some(crate::parse::parse_output(&result.stdout));
-                    self.error = None;
                 }
             }
             status => {
@@ -188,7 +280,10 @@ impl PluginState {
                 } else {
                     result.stderr
                 };
-                self.error = Some(RunError { message, detail });
+                self.lifecycle = Lifecycle::Failed {
+                    seq,
+                    error: RunError { message, detail },
+                };
             }
         }
         crate::logging::plugin_log(
@@ -220,7 +315,7 @@ impl PluginState {
             stdout_truncated: truncated,
             finished_ms: now_millis(),
         });
-        self.error = None;
+        self.clear();
         self.output = Some(crate::parse::parse_output(text));
     }
 
@@ -234,7 +329,7 @@ impl PluginState {
         cancelled: bool,
         _now: Instant,
     ) {
-        self.running = false;
+        self.clear();
         self.next_due = None;
         if let Some(run) = &mut self.last_run {
             run.status = status;
@@ -252,10 +347,13 @@ impl PluginState {
             return;
         }
         if status != Some(0) {
-            self.error = Some(RunError {
-                message: format!("stream ended (status {status_text})"),
-                detail: non_empty(&stderr),
-            });
+            self.lifecycle = Lifecycle::Failed {
+                seq: self.run_seq,
+                error: RunError {
+                    message: format!("stream ended (status {status_text})"),
+                    detail: non_empty(&stderr),
+                },
+            };
             crate::logging::plugin_log(
                 &self.plugin.id,
                 log::Level::Warn,
@@ -315,6 +413,33 @@ fn non_empty(value: &str) -> String {
 /// side of a DST transition fires up to an hour early or late; the run after it
 /// uses the new offset. Both halves are the documented behaviour
 /// (`ARCHITECTURE.md`, schedules), not a solved problem.
+/// The longest a failing plugin waits before it is tried again when it has no
+/// interval and no schedule: a schedule can name a year, and a plugin that
+/// cannot run must not wait that long to be retried after the cause is fixed.
+const BACKOFF_CEILING: Duration = Duration::from_secs(3600);
+
+/// When a failed run is retried: 5 s, doubling per consecutive failure, capped
+/// at the plugin's own interval (or an hour when it has none).
+fn backoff(
+    now: Instant,
+    scheduled: Option<Instant>,
+    interval: Option<Duration>,
+    failures: u32,
+) -> Option<Instant> {
+    let ceiling = interval.unwrap_or(BACKOFF_CEILING);
+    let factor = 1u32
+        .checked_shl(failures.saturating_sub(1).min(16))
+        .unwrap_or(u32::MAX);
+    let delay = Duration::from_secs(5)
+        .checked_mul(factor)
+        .unwrap_or(ceiling)
+        .min(ceiling);
+    let retry = now + delay;
+    // A schedule that is sooner than the backoff still wins: the plugin asked
+    // to run then.
+    Some(scheduled.map_or(retry, |when| when.min(retry)))
+}
+
 fn next_run(
     now: Instant,
     wall: time::OffsetDateTime,

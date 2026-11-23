@@ -16,6 +16,50 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+/// Why a launch could not be prepared.
+///
+/// The variants are what a caller can act on — a missing entry is not a
+/// template typo — and `Display` keeps every sentence the UI shows.
+#[derive(Debug)]
+pub enum LaunchError {
+    /// The plugin's own file is not there.
+    ScriptMissing(std::path::PathBuf),
+    /// A template that cannot be rendered: an unknown placeholder, a bad
+    /// modifier, an unterminated quote, a placeholder with no closing brace.
+    Template(String),
+    /// The plugin's text could not be read for `{script_body}`.
+    ScriptBody {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The body file could not be written; the sentence is built where the
+    /// failure happens, because a directory, a file and a chmod fail differently.
+    BodyFile(String),
+    /// No candidate of the environment's command could be started.
+    NoCandidate(String),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScriptMissing(path) => {
+                write!(f, "cannot start plugin: {} is not there", path.display())
+            }
+            Self::Template(message) => f.write_str(message),
+            Self::ScriptBody { path, source } => {
+                write!(f, "cannot read {}: {source}", path.display())
+            }
+            Self::BodyFile(message) => f.write_str(message),
+            Self::NoCandidate(command) => write!(
+                f,
+                "no environment command from {command:?} could be started; set the environment's command or path"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
 /// Age at which a launcher left behind by a crashed run is deleted.
 const LAUNCHER_MAX_AGE: Duration = Duration::from_secs(600);
 
@@ -178,7 +222,7 @@ fn supported(context: Context) -> Vec<&'static str> {
 }
 
 /// A placeholder split into its name and modifiers, checked against `context`.
-fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), String> {
+fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), LaunchError> {
     let mut parts = token.split(':');
     let name = parts.next().unwrap_or_default();
     let (mut raw, mut slash) = (false, false);
@@ -186,21 +230,29 @@ fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), Stri
         match modifier {
             "raw" => raw = true,
             "slash" => slash = true,
-            other => return Err(format!("unknown modifier :{other} in {{{token}}}")),
+            other => {
+                return Err(LaunchError::Template(format!(
+                    "unknown modifier :{other} in {{{token}}}"
+                )))
+            }
         }
     }
     let names = supported(context);
     if !names.contains(&name) {
         return Err(match migration_hint(name, context) {
-            Some(hint) => format!("{{{name}}} is no longer a placeholder here: {hint}"),
-            None => format!(
+            Some(hint) => LaunchError::Template(format!(
+                "{{{name}}} is no longer a placeholder here: {hint}"
+            )),
+            None => LaunchError::Template(format!(
                 "unknown placeholder {{{name}}}; supported here: {}",
                 names.join(", ")
-            ),
+            )),
         });
     }
     if slash && !PATH_NAMES.contains(&name) {
-        return Err(format!(":slash converts a path, and {{{name}}} is not one"));
+        return Err(LaunchError::Template(format!(
+            ":slash converts a path, and {{{name}}} is not one"
+        )));
     }
     Ok((name, raw, slash))
 }
@@ -209,8 +261,8 @@ fn check_token(token: &str, context: Context) -> Result<(&str, bool, bool), Stri
 /// shell text, not ours.
 fn map_placeholders(
     text: &str,
-    mut render: impl FnMut(&str) -> Result<String, String>,
-) -> Result<String, String> {
+    mut render: impl FnMut(&str) -> Result<String, LaunchError>,
+) -> Result<String, LaunchError> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -226,7 +278,9 @@ fn map_placeholders(
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
         let Some(end) = after.find('}') else {
-            return Err(format!("unterminated placeholder in {text:?}"));
+            return Err(LaunchError::Template(format!(
+                "unterminated placeholder in {text:?}"
+            )));
         };
         out.push_str(&render(&after[..end])?);
         rest = &after[end + 1..];
@@ -235,7 +289,7 @@ fn map_placeholders(
 
 /// Check a template without rendering it: unknown names, unknown modifiers and
 /// placeholders used in the wrong layer are reported by name.
-pub fn validate_in(text: &str, context: Context) -> Result<(), String> {
+pub fn validate_in(text: &str, context: Context) -> Result<(), LaunchError> {
     map_placeholders(text, |token| {
         check_token(token, context)?;
         Ok(String::new())
@@ -249,7 +303,7 @@ pub fn substitute(
     values: &Values,
     quoting: Quoting,
     context: Context,
-) -> Result<String, String> {
+) -> Result<String, LaunchError> {
     map_placeholders(text, |token| insert(token, values, quoting, context))
 }
 
@@ -258,7 +312,7 @@ fn insert(
     values: &Values,
     quoting: Quoting,
     context: Context,
-) -> Result<String, String> {
+) -> Result<String, LaunchError> {
     let (name, raw, slash) = check_token(token, context)?;
     // A shebang is a code fragment: a name from the script's own first line,
     // checked to be a plain word, so it needs no quoting layer.
@@ -377,14 +431,19 @@ pub fn shebang_of(script: &Path) -> Option<String> {
 ///
 /// Used only by a body that embeds the script (`{script_body}`), which is how a
 /// remote shell receives a script it cannot read from this filesystem.
-fn read_script(script: &Path) -> Result<String, String> {
+fn read_script(script: &Path) -> Result<String, LaunchError> {
     use std::io::Read;
-    let file = std::fs::File::open(script)
-        .map_err(|e| format!("cannot read {}: {e}", script.display()))?;
+    let file = std::fs::File::open(script).map_err(|source| LaunchError::ScriptBody {
+        path: script.to_path_buf(),
+        source,
+    })?;
     let mut bytes = Vec::new();
     file.take(SCRIPT_BODY_CAP as u64)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read {}: {e}", script.display()))?;
+        .map_err(|source| LaunchError::ScriptBody {
+            path: script.to_path_buf(),
+            source,
+        })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -509,7 +568,7 @@ pub fn split_command(list: &str) -> Vec<&str> {
 
 /// One command template as argv, honouring single and double quotes. There is
 /// no escape processing: a Windows path keeps its backslashes.
-pub fn parse_argv(template: &str) -> Result<Vec<String>, String> {
+pub fn parse_argv(template: &str) -> Result<Vec<String>, LaunchError> {
     let mut argv = Vec::new();
     let mut current = String::new();
     let mut quoted_word = false;
@@ -527,7 +586,9 @@ pub fn parse_argv(template: &str) -> Result<Vec<String>, String> {
                     current.push(inner);
                 }
                 if !closed {
-                    return Err(format!("unbalanced {c} in {template:?}"));
+                    return Err(LaunchError::Template(format!(
+                        "unbalanced {c} in {template:?}"
+                    )));
                 }
             }
             c if c.is_whitespace() => {
@@ -641,18 +702,19 @@ pub fn launcher_path(dir: &Path, language: Language) -> PathBuf {
 }
 
 /// Write a launcher body, making it executable on Unix.
-pub fn write_launcher(path: &Path, body: &str) -> Result<(), String> {
+pub fn write_launcher(path: &Path, body: &str) -> Result<(), LaunchError> {
     let parent = path.parent().unwrap_or(Path::new("."));
     crate::fsutil::create_private_dir(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        .map_err(|e| LaunchError::BodyFile(format!("cannot create {}: {e}", parent.display())))?;
     prune_launchers(parent);
     crate::fsutil::write_private(path, body.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| LaunchError::BodyFile(format!("cannot write {}: {e}", path.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot make {} executable: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            LaunchError::BodyFile(format!("cannot make {} executable: {e}", path.display()))
+        })?;
     }
     Ok(())
 }
@@ -793,14 +855,11 @@ impl Rendered<'_> {
 }
 
 impl Environment<'_> {
-    fn rendered(&self, dir: &Path, language: Language) -> Result<Rendered<'_>, String> {
+    fn rendered(&self, dir: &Path, language: Language) -> Result<Rendered<'_>, LaunchError> {
         // A script removed between discovery and this run is a clear failure,
         // not a shell's "cannot open" three layers down.
         if !self.plugin.is_file() {
-            return Err(format!(
-                "cannot start plugin: {} is not there",
-                self.plugin.display()
-            ));
+            return Err(LaunchError::ScriptMissing(self.plugin.to_path_buf()));
         }
         let raw = shebang_of(self.plugin).unwrap_or_default();
         let shebang = if self.login {
@@ -841,7 +900,7 @@ impl Environment<'_> {
     /// Render the body an environment runs, and name the launcher it would be
     /// written to. The file itself is written by [`Environment::prepare`] and
     /// only when a template names it.
-    fn render_body(&self, dir: &Path) -> Result<(Rendered<'_>, String), String> {
+    fn render_body(&self, dir: &Path) -> Result<(Rendered<'_>, String), LaunchError> {
         let mut rendered = self.rendered(dir, Language::Shell)?;
         let body = substitute(
             self.template,
@@ -862,7 +921,7 @@ impl Environment<'_> {
     /// so a command that does not resolve has still had its file written, and
     /// the file is what makes a body length-independent (no argument or pipe
     /// limit applies to it).
-    pub fn prepare(&self, dir: &Path) -> Result<Prepared, String> {
+    pub fn prepare(&self, dir: &Path) -> Result<Prepared, LaunchError> {
         let (rendered, body) = self.render_body(dir)?;
         write_launcher(&rendered.launcher, &body)?;
         let values = rendered.values();
@@ -911,10 +970,7 @@ impl Environment<'_> {
             );
             return Ok(Prepared { command });
         }
-        Err(format!(
-            "no environment command from {:?} could be started; set the environment's command or path",
-            self.command
-        ))
+        Err(LaunchError::NoCandidate(self.command.to_string()))
     }
 
     /// Write both launchers — environment inside presentation — and return the
@@ -928,7 +984,7 @@ impl Environment<'_> {
         body_language: Language,
         quoting: Quoting,
         run_quoting: Quoting,
-    ) -> Result<String, String> {
+    ) -> Result<String, LaunchError> {
         let (rendered, environment_body) = self.render_body(dir)?;
         write_launcher(&rendered.launcher, &environment_body)?;
         let run = environment_line(self.command, &rendered.values(), run_quoting)?;
@@ -953,7 +1009,7 @@ pub fn environment_line(
     command: &str,
     values: &Values,
     quoting: Quoting,
-) -> Result<String, String> {
+) -> Result<String, LaunchError> {
     let candidates = split_command(command);
     let line = if candidates.is_empty() {
         quote(&values.script_file.to_string_lossy(), Quoting::Shell)
@@ -973,6 +1029,86 @@ pub fn environment_line(
         Quoting::AppleScript => applescript_literal(&line),
         Quoting::Shell | Quoting::Cmd | Quoting::Argv => line,
     })
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::{Environment, LaunchError};
+    use std::path::Path;
+
+    fn environment<'a>(plugin: &'a Path, command: &'a str) -> Environment<'a> {
+        Environment {
+            template: "#!/bin/sh\nexec {shebang} {plugin}\n",
+            command,
+            plugin,
+            cwd: Path::new("/tmp"),
+            args: &[],
+            dirs: &[],
+            login: false,
+        }
+    }
+
+    /// The variants are what a caller acts on; the sentences are what the log
+    /// shows, and they are unchanged.
+    #[test]
+    fn a_launch_failure_names_its_cause() {
+        let missing = LaunchError::ScriptMissing(std::path::PathBuf::from("/p/a.sh"));
+        assert_eq!(
+            missing.to_string(),
+            "cannot start plugin: /p/a.sh is not there"
+        );
+        assert_eq!(
+            LaunchError::NoCandidate("sh {script}".to_string()).to_string(),
+            "no environment command from \"sh {script}\" could be started; set the environment's command or path"
+        );
+        assert_eq!(
+            LaunchError::BodyFile("cannot write /l/x.sh: denied".to_string()).to_string(),
+            "cannot write /l.sh: denied".replace("/l.sh", "/l/x.sh")
+        );
+        assert_eq!(
+            LaunchError::ScriptBody {
+                path: std::path::PathBuf::from("/p/a.sh"),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+            }
+            .to_string(),
+            "cannot read /p/a.sh: denied"
+        );
+    }
+
+    /// A plugin whose file vanished between discovery and the run, and a
+    /// command none of whose candidates resolve, are different variants with
+    /// the same sentences as before.
+    #[test]
+    fn prepare_reports_a_missing_plugin_and_an_unstartable_command() {
+        let gone = environment(Path::new("/definitely/not/here.sh"), "sh {script}");
+        let error = gone
+            .prepare(Path::new("/tmp/body-a"))
+            .err()
+            .expect("the plugin is not there");
+        assert!(matches!(error, LaunchError::ScriptMissing(_)), "{error:?}");
+
+        let root = std::env::temp_dir().join(format!(
+            "trayscripter-launch-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let plugin = root.join("p.sh");
+        std::fs::write(&plugin, "#!/bin/sh\nexit 0\n").unwrap();
+        let unstartable = environment(&plugin, "definitely-not-a-shell {script}");
+        let error = unstartable
+            .prepare(&root.join("body-b"))
+            .err()
+            .expect("no candidate resolves");
+        assert!(matches!(error, LaunchError::NoCandidate(_)), "{error:?}");
+        // The body file is written even when no candidate resolves: the file is
+        // the transport, and its failure would be the more useful message.
+        assert!(std::fs::read_dir(root.join("body-b")).unwrap().count() > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, unix))]

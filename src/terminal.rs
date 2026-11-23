@@ -86,14 +86,16 @@ pub fn launch_in(dir: &Path, launch: &Launch) -> Result<(), String> {
         dirs: launch.dirs,
         login: false,
     };
-    let rendered = environment.presentation(
-        dir,
-        launch.command,
-        launch.body,
-        language,
-        body_quoting(language),
-        line_quoting(),
-    )?;
+    let rendered = environment
+        .presentation(
+            dir,
+            launch.command,
+            launch.body,
+            language,
+            body_quoting(language),
+            line_quoting(),
+        )
+        .map_err(|e| e.to_string())?;
     run_host_line(&rendered)
 }
 

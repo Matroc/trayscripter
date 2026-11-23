@@ -8,6 +8,9 @@
 import { readFileSync } from "node:fs";
 import * as format from "../../assets/settings/page/format.mjs";
 import * as draftModule from "../../assets/settings/page/draft.mjs";
+import * as presets from "../../assets/settings/page/presets.mjs";
+import * as fields from "../../assets/settings/page/fields.mjs";
+import * as diff from "../../assets/settings/page/diff.mjs";
 import vm from "node:vm";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -62,6 +65,9 @@ function loadPage() {
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     ...format,
     ...draftModule,
+    ...presets,
+    ...fields,
+    ...diff,
     URLSearchParams,
     JSON,
     Date,
@@ -89,6 +95,22 @@ test("a plugin's title falls back to its name", () => {
 // The snapshot sends plugin fields as JSON values, so a field read as a
 // function throws inside the list render and empties the page. The status
 // helper is where that happened.
+/// Every module the page imports has to be served and injected here: an import
+/// the page has but the test does not is a ReferenceError in the browser, which
+/// is invisible to `node --check` and empties the page.
+test("the page imports every module it uses", () => {
+  const source = readFileSync(
+    new URL("../../assets/settings/app.js", import.meta.url),
+    "utf8",
+  );
+  for (const module of ["format", "draft", "presets", "fields", "diff"]) {
+    assert.ok(
+      source.includes(`from "./page/${module}.mjs"`),
+      `app.js does not import ./page/${module}.mjs`,
+    );
+  }
+});
+
 test("a blocked plugin is reported before anything else", () => {
   const page = loadPage();
   const status = page.pluginStatus({
@@ -344,4 +366,97 @@ test("an empty signature is what an empty region compares to", () => {
   assert.equal(signature(null), "");
   // A leaf carries its own text, which is empty here.
   assert.equal(signature(node()), "DIV|||x=");
+});
+
+// ---- the row registry ----
+
+import {
+  ENVIRONMENT_FIELDS,
+  LEVELS,
+  PRESENTATION_FIELDS,
+  SETTINGS_FIELDS,
+} from "../../assets/settings/page/fields.mjs";
+
+const ALL_ROWS = [...SETTINGS_FIELDS, ...ENVIRONMENT_FIELDS, ...PRESENTATION_FIELDS];
+
+test("every row names a key, a label and a kind", () => {
+  for (const row of ALL_ROWS) {
+    assert.equal(row.length, 6, `${row[0]} has six columns`);
+    const [key, label, kind] = row;
+    assert.match(key, /^[a-z_]+$/, `${key} is a configuration key`);
+    assert.ok(label && typeof label === "string", `${key} has a label`);
+    assert.ok(
+      ["narrow", "wide", "area", "code", "toggle", "choice"].includes(kind),
+      `${key} has a known kind: ${kind}`,
+    );
+  }
+});
+
+test("a key appears once across the three sections", () => {
+  const seen = new Map();
+  for (const row of ALL_ROWS) {
+    assert.ok(!seen.has(row[0]), `${row[0]} appears twice`);
+    seen.set(row[0], row[1]);
+  }
+});
+
+test("the script fields say script, not body", () => {
+  const label = (rows, key) => rows.find((row) => row[0] === key)?.[1];
+  assert.equal(label(ENVIRONMENT_FIELDS, "script"), "Environment script");
+  assert.equal(label(ENVIRONMENT_FIELDS, "action_script"), "Action script");
+  assert.equal(label(PRESENTATION_FIELDS, "presentation_script"), "Presentation script");
+});
+
+test("a choice offers exactly the values the configuration accepts", () => {
+  const choice = (rows, key) => rows.find((row) => row[0] === key)[4];
+  assert.deepEqual(choice(SETTINGS_FIELDS, "log_level"), LEVELS);
+  assert.deepEqual(choice(SETTINGS_FIELDS, "url_access"), ["all", "cli", "internal", "off"]);
+  assert.deepEqual(choice(SETTINGS_FIELDS, "menu_renderer"), ["auto", "native", "rich"]);
+  assert.deepEqual(choice(SETTINGS_FIELDS, "menu_surface"), [
+    "auto",
+    "layer-shell",
+    "fullscreen",
+    "x11",
+  ]);
+  for (const row of ALL_ROWS) {
+    if (row[2] === "choice") assert.ok(Array.isArray(row[4]) && row[4].length > 1, row[0]);
+    else assert.equal(row[4], null, `${row[0]} has no options`);
+  }
+});
+
+test("platform gating names only platforms the configuration knows", () => {
+  for (const row of ALL_ROWS) {
+    for (const entry of row[5] || []) {
+      assert.ok(
+        ["linux", "macos", "windows", "@actions"].includes(entry),
+        `${row[0]} names ${entry}`,
+      );
+    }
+  }
+  const gated = (rows, key) => rows.find((row) => row[0] === key)[5];
+  assert.deepEqual(gated(SETTINGS_FIELDS, "tray_compact"), ["macos"]);
+  assert.deepEqual(gated(SETTINGS_FIELDS, "menu_surface"), ["linux"]);
+  assert.deepEqual(gated(SETTINGS_FIELDS, "auto_chmod"), ["linux", "macos"]);
+  assert.deepEqual(gated(ENVIRONMENT_FIELDS, "action_script"), ["@actions"]);
+  assert.deepEqual(gated(ENVIRONMENT_FIELDS, "action_command"), ["@actions"]);
+});
+
+test("the rows a configuration needs are present", () => {
+  const keys = SETTINGS_FIELDS.map((row) => row[0]);
+  for (const key of [
+    "timeout_secs",
+    "run_at_startup",
+    "always_show_app_tray",
+    "url_access",
+    "menu_renderer",
+    "menu_backdrop",
+    "menu_shadow",
+    "hide_empty_icon_column",
+  ]) {
+    assert.ok(keys.includes(key), `${key} has a row`);
+  }
+  assert.deepEqual(
+    ENVIRONMENT_FIELDS.map((row) => row[0]),
+    ["script", "command", "path", "action_uses_environment", "action_script", "action_command"],
+  );
 });

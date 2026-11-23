@@ -30,10 +30,11 @@ fn result(stdout: &str) -> RunResult {
 fn success_parses_output_and_sets_next_due() {
     let now = Instant::now();
     let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
-    state.running = true;
+    state.begun(1);
+    assert!(state.is_running());
     state.apply_result(result("H\n---\nItem"), RefreshReason::Manual, now);
-    assert!(!state.running);
-    assert!(state.error.is_none());
+    assert!(!state.is_running());
+    assert!(state.error().is_none());
     assert_eq!(state.output.as_ref().unwrap().header[0].title, "H");
     assert_eq!(state.next_due, Some(now + Duration::from_secs(60)));
 }
@@ -43,7 +44,7 @@ fn empty_stdout_hides_output() {
     let mut state = PluginState::new(plugin(None), true);
     state.apply_result(result("  \n"), RefreshReason::Manual, Instant::now());
     assert!(state.output.is_none());
-    assert!(state.error.is_none());
+    assert!(state.error().is_none());
     assert!(state.next_due.is_none());
 }
 
@@ -54,7 +55,7 @@ fn nonzero_exit_is_an_error_with_detail() {
     run.status = Some(2);
     run.stderr = "bad".into();
     state.apply_result(run, RefreshReason::Schedule, Instant::now());
-    let error = state.error.unwrap();
+    let error = state.error().expect("the run failed");
     assert!(error.message.contains("status 2"));
     assert_eq!(error.detail, "bad");
 }
@@ -65,7 +66,58 @@ fn timeout_is_an_error() {
     let mut run = result("");
     run.timed_out = true;
     state.apply_result(run, RefreshReason::Schedule, Instant::now());
-    assert!(state.error.unwrap().message.contains("timed out"));
+    assert!(state.error().unwrap().message.contains("timed out"));
+}
+
+/// A plugin that fails keeps its own interval as the ceiling: 5 s, then 10,
+/// then 20, and a success puts it back on schedule.
+#[test]
+fn a_failing_plugin_backs_off_and_a_success_resets_it() {
+    let now = Instant::now();
+    let interval = Duration::from_secs(60);
+    let mut state = PluginState::new(plugin(Some(interval)), true);
+    let failure = || {
+        let mut run = result("");
+        run.status = Some(1);
+        run
+    };
+
+    let mut delays = Vec::new();
+    for _ in 0..3 {
+        state.apply_result(failure(), RefreshReason::Schedule, now);
+        delays.push(state.next_due.unwrap() - now);
+    }
+    assert_eq!(
+        delays,
+        vec![
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_secs(20)
+        ]
+    );
+    assert_eq!(state.failures, 3);
+    assert!(state.error().is_some());
+
+    // A success returns to the interval and forgets the failures.
+    state.apply_result(result("H\n---\nA"), RefreshReason::Schedule, now);
+    assert_eq!(state.failures, 0);
+    assert_eq!(state.next_due, Some(now + interval));
+    assert!(state.error().is_none());
+}
+
+/// The backoff never exceeds the plugin's interval, so a plugin with a short
+/// interval retries at its own pace.
+#[test]
+fn the_backoff_is_capped_by_the_interval() {
+    let now = Instant::now();
+    let interval = Duration::from_secs(7);
+    let mut state = PluginState::new(plugin(Some(interval)), true);
+    for _ in 0..8 {
+        let mut run = result("");
+        run.status = Some(2);
+        state.apply_result(run, RefreshReason::Schedule, now);
+    }
+    assert_eq!(state.next_due, Some(now + interval));
 }
 
 #[test]
@@ -190,32 +242,34 @@ fn invalid_schedule_entries_are_reported_and_ignored() {
 fn a_frame_updates_output_without_scheduling_a_restart() {
     let now = Instant::now();
     let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
-    state.running = true;
-    state.error = Some(trayscripter::scheduler::RunError {
-        message: "old".into(),
-        detail: String::new(),
-    });
+    state.begun(1);
+    state.lifecycle = trayscripter::scheduler::Lifecycle::Failed {
+        seq: 1,
+        error: trayscripter::scheduler::RunError {
+            message: "old".into(),
+            detail: String::new(),
+        },
+    };
     state.apply_frame("| icon=x\n---\nitem\n", false, now, RefreshReason::Manual);
     assert_eq!(state.output.as_ref().unwrap().body.len(), 1);
-    assert!(state.error.is_none());
+    assert!(state.error().is_none());
     assert_eq!(
         state.last_run.as_ref().unwrap().stdout,
         "| icon=x\n---\nitem\n"
     );
-    assert!(state.running);
 }
 
 #[test]
 fn a_failed_stream_keeps_the_last_frame_and_is_not_restarted() {
     let now = Instant::now();
     let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
-    state.running = true;
+    state.begun(1);
     state.next_due = Some(now + Duration::from_secs(30));
     state.apply_frame("frame", false, now, RefreshReason::Manual);
     state.apply_stream_end(Some(1), "boom".into(), false, now);
-    assert!(!state.running);
+    assert!(!state.is_running());
     assert!(state.next_due.is_none());
-    let error = state.error.as_ref().unwrap();
+    let error = state.error().expect("the stream failed");
     assert!(error.message.contains("status 1"), "{}", error.message);
     assert_eq!(error.detail, "boom");
     assert_eq!(state.current_header().unwrap().title, "frame");
@@ -225,12 +279,12 @@ fn a_failed_stream_keeps_the_last_frame_and_is_not_restarted() {
 fn a_cancelled_stream_is_not_an_error() {
     let now = Instant::now();
     let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
-    state.running = true;
+    state.begun(1);
     state.apply_frame("frame", false, now, RefreshReason::Manual);
     state.apply_stream_end(None, String::new(), true, now);
-    assert!(!state.running);
+    assert!(!state.is_running());
     assert!(state.next_due.is_none());
-    assert!(state.error.is_none());
+    assert!(state.error().is_none());
     assert_eq!(state.current_header().unwrap().title, "frame");
 }
 

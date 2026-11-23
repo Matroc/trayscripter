@@ -105,22 +105,30 @@ fn raw_inserts_the_value_without_a_quoting_layer() {
 fn a_placeholder_from_the_other_layer_is_an_error() {
     let dirs: Vec<PathBuf> = Vec::new();
     let values = sample(Path::new("/s.sh"), Path::new("/w"), &[], &dirs);
+    // A wrong-layer name is the same variant wherever it is found, and the
+    // sentence still names what the layer accepts.
     let error = exec::validate_in("{run}", Context::Command).unwrap_err();
-    assert!(error.contains("unknown placeholder {run}"), "{error}");
-    assert!(error.contains("script, script_dir"), "{error}");
-    assert_eq!(
-        exec::substitute("{run}", &values, Quoting::Shell, Context::Command).unwrap_err(),
-        error
-    );
+    assert!(matches!(error, exec::LaunchError::Template(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("unknown placeholder {run}"), "{text}");
+    assert!(text.contains("script, script_dir"), "{text}");
+    let rendered =
+        exec::substitute("{run}", &values, Quoting::Shell, Context::Command).unwrap_err();
+    assert_eq!(rendered.to_string(), text);
 
     let error = exec::validate_in("{bogus}", Context::PresentationScript).unwrap_err();
-    assert!(error.contains("unknown placeholder {bogus}"), "{error}");
-    assert!(error.contains("run"), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("unknown placeholder {bogus}"), "{text}");
+    assert!(text.contains("run"), "{text}");
     assert!(exec::validate_in("{script} {script_posix:raw}", Context::Command).is_ok());
     // A body names the plugin, never the file the command runs.
-    let rename = exec::validate_in("{script}", Context::Body).unwrap_err();
+    let rename = exec::validate_in("{script}", Context::Body)
+        .unwrap_err()
+        .to_string();
     assert!(rename.contains("{plugin}"), "{rename}");
-    let old = exec::validate_in("{launcher}", Context::Command).unwrap_err();
+    let old = exec::validate_in("{launcher}", Context::Command)
+        .unwrap_err()
+        .to_string();
     assert!(old.contains("called {script} now"), "{old}");
 }
 
@@ -155,10 +163,16 @@ fn slash_applies_to_paths_only_and_converts_separators() {
 
     let error =
         exec::substitute("{args:slash}", &windows, Quoting::Shell, Context::Body).unwrap_err();
-    assert!(error.contains(":slash converts a path"), "{error}");
+    assert!(
+        error.to_string().contains(":slash converts a path"),
+        "{error}"
+    );
     let error =
         exec::substitute("{cwd:fold}", &windows, Quoting::Shell, Context::Body).unwrap_err();
-    assert!(error.contains("unknown modifier :fold"), "{error}");
+    assert!(
+        error.to_string().contains("unknown modifier :fold"),
+        "{error}"
+    );
 }
 
 /// A shell template keeps `${…}` as its own text: `${HOME}` is a variable, not a
@@ -179,7 +193,10 @@ fn shell_text_survives_and_unterminated_placeholders_do_not() {
     );
     let error =
         exec::substitute("exec {script", &values, Quoting::Shell, Context::Body).unwrap_err();
-    assert!(error.contains("unterminated placeholder"), "{error}");
+    assert!(
+        error.to_string().contains("unterminated placeholder"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -261,6 +278,7 @@ fn the_script_body_is_inserted_as_written() {
     assert!(
         exec::validate_in("{script_body}", Context::PresentationScript)
             .unwrap_err()
+            .to_string()
             .contains("unknown placeholder {script_body}")
     );
     let _ = std::fs::remove_dir_all(&root);

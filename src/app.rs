@@ -875,8 +875,8 @@ impl App {
                     display_path: state.plugin.display_path().to_path_buf(),
                     root: state.plugin.root().to_path_buf(),
                     enabled: state.enabled,
-                    running: state.running,
-                    blocked: state.blocked.clone(),
+                    running: state.is_running(),
+                    blocked: state.blocked().map(str::to_string),
                     interval_secs: state.plugin.interval().map(|d| d.as_secs_f64()),
                     // The DTO is bounded: a chatty plugin must not blow the
                     // response past the client's read limit.
@@ -892,7 +892,7 @@ impl App {
                     next_due_ms: state
                         .next_due
                         .map(|due| wall + due.saturating_duration_since(now).as_millis() as i64),
-                    error: state.error.as_ref().map(|error| scheduler::RunError {
+                    error: state.error().map(|error| scheduler::RunError {
                         message: clipped(&error.message, SNAPSHOT_LINE_LIMIT),
                         detail: clipped(&error.detail, control::SNAPSHOT_TEXT_LIMIT),
                     }),

@@ -152,7 +152,7 @@ pub(crate) fn prepared_command(
     req: &RunRequest,
     stdin: Stdio,
 ) -> Result<crate::exec::Prepared, String> {
-    let mut prepared = build_command(req)?;
+    let mut prepared = build_command(req).map_err(|e| e.to_string())?;
     let command = &mut prepared.command;
 
     let data = data_dir_with(req.plugin, req.data_root.as_deref());
@@ -364,7 +364,7 @@ pub fn build_variables(plugin: &Plugin) -> BTreeMap<String, String> {
     plugin::effective_variables(plugin)
 }
 
-fn build_command(req: &RunRequest) -> Result<crate::exec::Prepared, String> {
+fn build_command(req: &RunRequest) -> Result<crate::exec::Prepared, crate::exec::LaunchError> {
     let key = req.plugin.paths.name_part.clone();
     let launch = req.cfg.environment(req.cfg.plugin_environment(&key)).script;
     let dirs = launch.dirs();

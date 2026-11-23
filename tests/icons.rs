@@ -94,7 +94,12 @@ fn oversized_images_are_rejected() {
         None,
     )
     .unwrap_err();
-    assert!(error.contains("too large"), "{error}");
+    // The variant is what a caller acts on; the sentence is what the log shows.
+    assert!(
+        matches!(error, icons::ImageError::TooLarge { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "image is too large: 9000x1");
 }
 
 #[test]

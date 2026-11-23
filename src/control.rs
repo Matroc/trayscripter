@@ -960,6 +960,12 @@ fn handle_http(
             "text/javascript; charset=utf-8",
             crate::settings::PAGE_DIFF.as_bytes(),
         ),
+        ("GET", "/page/fields.mjs") => write_http(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            crate::settings::PAGE_FIELDS.as_bytes(),
+        ),
         ("POST", "/rpc") => {
             // The credential is checked before the body is parsed: an
             // unauthenticated peer must not be able to spend the tray's CPU on

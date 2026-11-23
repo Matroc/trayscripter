@@ -16,6 +16,7 @@ pub mod host;
 pub mod hotkey;
 pub mod icons;
 pub mod install;
+pub mod jobs;
 pub mod logging;
 pub mod menu;
 pub mod metadata;

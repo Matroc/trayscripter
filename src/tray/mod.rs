@@ -416,7 +416,7 @@ pub(crate) fn create(
 
         // A failing plugin is not shown at all: the item appears when a run
         // succeeds (`update` decides again on every run).
-        let visible = state.error.is_none()
+        let visible = state.error().is_none()
             && state.current_header().is_some_and(|line| {
                 let view = row_for(line, state, theme, scale, compact);
                 if compact {
@@ -456,7 +456,7 @@ pub fn update(tray: &Tray, state: &PluginState, theme: Theme, scale: f32, compac
     // all fail shows the app icon and nothing else. The failure is reported in
     // the `trayscripter → Plugins` menu and in the configuration window, where
     // it can be acted on.
-    if state.error.is_some() {
+    if state.error().is_some() {
         tray_set_visible(tray, false);
         return;
     }
@@ -633,7 +633,7 @@ fn initial_view(
     scale: f32,
     menu: Option<crate::tray::Menu>,
 ) -> sni::View {
-    let images = match state.current_header().filter(|_| state.error.is_none()) {
+    let images = match state.current_header().filter(|_| state.error().is_none()) {
         Some(line) => {
             let view = row_for(line, state, theme, scale, true);
             render::compact_pixmaps(&view, theme, scale)

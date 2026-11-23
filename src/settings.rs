@@ -63,6 +63,8 @@ pub const PAGE_DRAFT: &str = include_str!("../assets/settings/page/draft.mjs");
 pub const PAGE_PRESETS: &str = include_str!("../assets/settings/page/presets.mjs");
 /// The page's diff module: what a region shows, as one comparable string.
 pub const PAGE_DIFF: &str = include_str!("../assets/settings/page/diff.mjs");
+/// The page's field registry: one row per configuration key it edits.
+pub const PAGE_FIELDS: &str = include_str!("../assets/settings/page/fields.mjs");
 
 #[cfg(test)]
 mod tests {
@@ -264,69 +266,29 @@ mod tests {
     }
 
     /// A setting that means nothing on the machine it runs on must not be
-    /// offered there: the rows name the platforms they apply to, and the
-    /// builder skips the rest. The screenshot backdrop is the one exception —
-    /// every platform can ask for it, and says so when the screen cannot be read.
+    /// offered there. The rows themselves — their keys, labels, kinds, options
+    /// and platform gates — are checked by `tests/page/fields.mjs`'s tests,
+    /// where they are data; this pins the wiring the page needs around them.
     #[test]
     fn settings_rows_are_offered_only_where_they_apply() {
+        // The page filters rows by the platform it was served on.
         assert!(JS.contains("platformName()"));
-        // The row filter and the presets live in the module beside the page.
         assert!(PAGE_PRESETS.contains("function rowVisible"));
-        // (needle, what it proves)
-        let rows = [
-            (
-                r#"["auto", "layer-shell", "fullscreen", "x11"]"#,
-                "the menu surface row",
-            ),
-            (
-                r#""set it on plugin files that lack it", null, ["linux", "macos"]"#,
-                "the executable bit row is gated to Unix",
-            ),
-            (
-                r#"["auto", "screenshot", "transparent"], null]"#,
-                "the menu backdrop row is not gated",
-            ),
-        ];
-        for (needle, what) in rows {
-            assert!(JS.contains(needle), "{what} is missing: {needle}");
-        }
-        // The platform lists themselves: the compositor surfaces belong to
-        // Linux, the MSYS2 preset to Windows.
-        assert!(
-            JS.contains(r#""x11"], ["linux"]"#),
-            "the menu surface row is not gated to Linux"
-        );
-        assert!(
-            PAGE_PRESETS.contains(r#"fields: fill("C:/msys64/usr/bin/bash.exe {script}""#),
-            "the MSYS2 preset is missing"
-        );
-        // The launch rows: the templates are text areas, and the action pair is
-        // a condition on the environment being edited rather than a platform.
-        assert!(JS.contains(r#""Environment script", "code""#));
-        assert!(JS.contains(r#""presentation_script", "Presentation script", "code""#));
-        assert!(JS.contains(r#"["@actions"]"#));
         // Named environments: a tab of their own, and the plugin's choice on
         // its Status page.
         assert!(JS.contains(r#"["environments", "Environments"]"#));
         assert!(JS.contains("set_plugin_environment"));
-        // Compact items are a macOS choice: only a menu bar has a title to drop.
-        assert!(
-            JS.contains(r#""tray_compact", "Compact items to one icon", "toggle""#),
-            "the compact-items row is missing"
-        );
-        assert!(JS.contains(r#"null, ["macos"]]"#), "it is gated to macOS");
     }
 
     /// The two OS integrations are ordinary rows: a toggle and a named choice,
-    /// so a save is what applies them.
+    /// so a save is what applies them. Their rows and options are the
+    /// registry's (`tests/page/fields.mjs`); what the page has to keep is the
+    /// call that applies them.
     #[test]
     fn the_page_offers_startup_and_url_access() {
-        for needle in ["run_at_startup", "url_access"] {
-            assert!(JS.contains(needle), "the {needle} row is missing");
-        }
         assert!(
-            JS.contains(r#"["all", "cli", "internal", "off"]"#),
-            "the four access levels are missing"
+            JS.contains("register_scheme") || JS.contains("save_config"),
+            "applying the URL access level has to reach the tray"
         );
     }
 

@@ -232,10 +232,13 @@ fn variables_submenu_lists_values_and_edit_action() {
 fn error_rows_are_shown() {
     let mut state = state("");
     state.output = None;
-    state.error = Some(trayscripter::scheduler::RunError {
-        message: "Plugin exited with status 3".into(),
-        detail: "boom".into(),
-    });
+    state.lifecycle = trayscripter::scheduler::Lifecycle::Failed {
+        seq: 1,
+        error: trayscripter::scheduler::RunError {
+            message: "Plugin exited with status 3".into(),
+            detail: "boom".into(),
+        },
+    };
     let model = build(&state);
     let labels = labels(&model.nodes);
     assert!(labels
@@ -1010,10 +1013,13 @@ fn an_svg_row_needs_the_rich_renderer_and_a_png_row_does_not() {
 fn the_plugins_submenu_marks_failures_and_diagnostics() {
     let failed = {
         let mut state = state("H\n---\nA | bash=/bin/true");
-        state.error = Some(trayscripter::scheduler::RunError {
-            message: "exit status 3".into(),
-            detail: "boom".into(),
-        });
+        state.lifecycle = trayscripter::scheduler::Lifecycle::Failed {
+            seq: 1,
+            error: trayscripter::scheduler::RunError {
+                message: "exit status 3".into(),
+                detail: "boom".into(),
+            },
+        };
         state
     };
     // A parameter with no `=` is a diagnostic; the plugin still runs.

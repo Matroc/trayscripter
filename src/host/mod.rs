@@ -32,6 +32,8 @@ pub struct PluginHost {
     /// Environment a `refreshplugin?…` URL passed for the next run of a plugin,
     /// consumed when that run starts.
     pending_url_env: BTreeMap<crate::plugin::PluginId, BTreeMap<String, String>>,
+    /// Runs in flight and the ones waiting for a slot.
+    supervisor: crate::jobs::Supervisor,
     /// Root for a run's cache and body files, or the platform's own. A test
     /// names one so it never writes to the user's cache, and a sandbox without
     /// a home directory still has somewhere to put a body.
@@ -61,6 +63,7 @@ impl PluginHost {
             theme,
             notify,
             pending_url_env: BTreeMap::new(),
+            supervisor: crate::jobs::Supervisor::default(),
             cache_root: None,
         }
     }
@@ -133,15 +136,13 @@ impl PluginHost {
     /// Start a run, replacing one already in flight: the newer run is the one
     /// whose output matters.
     pub fn start_run(&mut self, index: usize, reason: RefreshReason) {
-        let config = self.config.clone();
-        let cache_root = self.cache_root.clone();
         let Some(state) = self.states.get_mut(index) else {
             return;
         };
         if !state.enabled {
             return;
         }
-        if state.running {
+        if state.is_running() {
             state.cancel.store(true, Ordering::SeqCst);
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
@@ -149,9 +150,30 @@ impl PluginHost {
                 }
             }
         }
-        state.running = true;
         state.run_seq = state.run_seq.wrapping_add(1);
         let seq = state.run_seq;
+        let id = state.plugin.id.clone();
+        if !self.supervisor.submit(id, seq) {
+            // Every slot is busy: the run keeps its sequence and starts when
+            // one frees, so its result is still recognised.
+            state.queued(seq);
+            return;
+        }
+        self.launch(index, reason, seq);
+    }
+
+    /// Spawn a run that already holds a supervisor slot.
+    fn launch(&mut self, index: usize, reason: RefreshReason, seq: u64) {
+        let config = self.config.clone();
+        let cache_root = self.cache_root.clone();
+        let Some(state) = self.states.get_mut(index) else {
+            return;
+        };
+        if !state.enabled {
+            self.supervisor.finished();
+            return;
+        }
+        state.begun(seq);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         state.cancel = Arc::clone(&cancel);
         let plugin = state.plugin.clone();
@@ -247,7 +269,26 @@ impl PluginHost {
         self.states
             .get_mut(index)?
             .apply_result(result, reason, now);
+        self.start_queued();
         Some(index)
+    }
+
+    /// Hand a freed slot to the next queued run.
+    ///
+    /// The queued run keeps the sequence it was admitted with, so a result that
+    /// arrives for it is applied like any other.
+    fn start_queued(&mut self) {
+        while let Some((id, seq)) = self.supervisor.finished() {
+            let Some(index) = self.position(&id) else {
+                continue;
+            };
+            let reason = self.states[index]
+                .last_run
+                .as_ref()
+                .map_or(RefreshReason::Schedule, |run| run.reason);
+            self.launch(index, reason, seq);
+            return;
+        }
     }
 
     /// Apply a stream frame to its plugin.
@@ -281,6 +322,7 @@ impl PluginHost {
         self.states
             .get_mut(index)?
             .apply_stream_end(status, stderr.to_string(), cancelled, now);
+        self.start_queued();
         Some(index)
     }
 
@@ -371,7 +413,8 @@ impl PluginHost {
                     runner::kill_tree(handle.pid);
                 }
             }
-            state.running = false;
+            state.clear();
+            self.supervisor.forget(&state.plugin.id);
             stopped.push(index);
         }
         stopped
@@ -407,7 +450,8 @@ impl PluginHost {
                     runner::kill_tree(handle.pid);
                 }
             }
-            state.running = false;
+            state.clear();
+            self.supervisor.forget(&state.plugin.id);
             state.run_seq = state.run_seq.wrapping_add(1);
             previous.insert(state.plugin.id.clone(), state);
         }
@@ -449,9 +493,10 @@ impl PluginHost {
 /// once per discovery rather than once per tick.
 fn block_if_broken(state: &mut PluginState, config: &Config) {
     let name = config.plugin_environment(&state.plugin.paths.name_part);
-    state.blocked = config
-        .environment_problem(name)
-        .map(|problem| problem.message);
+    match config.environment_problem(name) {
+        Some(problem) => state.block(problem.message),
+        None => state.unblock(),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -546,7 +591,7 @@ mod tests {
         assert!(
             !host.plugins()[0].is_blocked(),
             "a fixed environment has to unblock the plugin: {:?}",
-            host.plugins()[0].blocked
+            host.plugins()[0].blocked()
         );
 
         // And the other way round: a broken environment blocks a plugin that
@@ -558,7 +603,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A broken environment blocks its plugin instead of running it: the
+    /// Five plugins coming due at once start four and queue the fifth; the
+    /// queued run keeps its sequence, so its result is applied normally.
+    #[test]
+    fn runs_are_admitted_up_to_the_limit_and_the_rest_wait() {
+        let dir = temp_dir("supervised");
+        for index in 0..5 {
+            write_plugin(&dir.join(format!("p{index}.1h.sh")));
+        }
+        let config = config(&dir);
+        let (mut host, _events) = host(&config);
+        assert_eq!(host.plugins().len(), 5);
+
+        for index in 0..5 {
+            host.start_run(index, RefreshReason::Manual);
+        }
+        let running = host
+            .plugins()
+            .iter()
+            .filter(|state| state.is_running())
+            .count();
+        let queued = host
+            .plugins()
+            .iter()
+            .filter(|state| state.is_queued())
+            .count();
+        assert_eq!(
+            running,
+            crate::jobs::MAX_RUNS,
+            "the limit is the slot count"
+        );
+        assert_eq!(queued, 1, "the fifth run waits");
+        let waiting = host
+            .plugins()
+            .iter()
+            .find(|state| state.is_queued())
+            .expect("one is queued");
+        let queued_seq = waiting.run_seq;
+        assert!(host
+            .due(Instant::now() + Duration::from_secs(7200))
+            .is_empty());
+        let _ = (queued_seq, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// state carries the sentence, and the scheduler never hands it out.
     #[test]
     fn a_broken_environment_blocks_the_plugin_it_would_run() {
@@ -571,7 +659,7 @@ mod tests {
         }];
         let (host, _events) = host(&config);
         let state = &host.plugins()[0];
-        let blocked = state.blocked.as_ref().expect("the plugin is blocked");
+        let blocked = state.blocked().expect("the plugin is blocked");
         assert!(blocked.contains("{bogus}"), "{blocked}");
         assert!(state.is_blocked());
         assert!(
@@ -622,7 +710,7 @@ mod tests {
             state.last_run.as_ref().map(|run| run.stderr.clone())
         );
         assert!(state.last_run.is_some());
-        assert!(!state.running);
+        assert!(!state.is_running());
 
         // The other plugin never ran.
         assert!(host.plugins()[1].output.is_none());

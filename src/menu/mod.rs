@@ -213,7 +213,7 @@ impl MenuEntry {
 fn status_picture(state: &PluginState, icon_px: f32) -> Option<Picture> {
     const ERROR: [u8; 3] = [0xe5, 0x48, 0x4d];
     const WARNING: [u8; 3] = [0xd9, 0x9e, 0x2b];
-    let (name, colour) = if state.error.is_some() {
+    let (name, colour) = if state.error().is_some() {
         ("x-circle", ERROR)
     } else if state
         .output
@@ -414,7 +414,7 @@ pub fn model(
 
     // A plugin whose environment cannot run anything says so where it would
     // otherwise say nothing: its own menu, at the top, disabled.
-    if let Some(reason) = &state.blocked {
+    if let Some(reason) = state.blocked() {
         let id = format!("{}:blocked", builder.prefix);
         let mut entry = MenuEntry::action(id, format!("not run: {reason}"));
         entry.view.enabled = false;
@@ -524,7 +524,7 @@ pub fn model(
         }));
     }
 
-    if let Some(error) = &state.error {
+    if let Some(error) = state.error() {
         let mut text = format!("Error: {}", error.message);
         if text.chars().count() > 120 {
             text = text.chars().take(120).collect::<String>() + "\u{2026}";
@@ -896,7 +896,7 @@ pub fn plugin_menu_signature(
             }
             None => 0u8.hash(&mut hasher),
         }
-        match &state.error {
+        match state.error() {
             Some(error) => {
                 error.message.hash(&mut hasher);
                 error.detail.hash(&mut hasher);

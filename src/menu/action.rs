@@ -302,7 +302,7 @@ fn action_script(
     let mut words = vec![crate::runner::shell_quote(command)];
     words.extend(args.iter().map(|arg| crate::runner::shell_quote(arg)));
     text.push_str(&format!("exec {}\n", words.join(" ")));
-    crate::exec::write_launcher(path, &text)
+    crate::exec::write_launcher(path, &text).map_err(|e| e.to_string())
 }
 
 fn run_bash(command: &str, args: &[String], terminal: bool, context: &ActionContext) {
