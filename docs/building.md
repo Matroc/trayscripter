@@ -166,6 +166,59 @@ with `LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 cargo +1.99.1 test`. The harness on th
 VM and the reasons behind these conditions are in
 [the development environment](development-environment.md).
 
+## One command per platform, before a commit
+
+CI runs three operating systems, and a lint or a compile error can exist on one
+of them alone (a `cfg` arm the other platforms never build). Each platform is
+therefore verified on its own, and a green run there means that platform's CI
+job passes:
+
+```sh
+bash scripts/verify.sh linux     # Linux
+bash scripts/verify.sh macos     # macOS, through the flake
+```
+
+```powershell
+.\scripts\verify.cmd             # Windows, from PowerShell or cmd
+```
+
+Windows refuses a repository `.ps1` by default ("die Ausführung von Skripts
+auf diesem System ist deaktiviert"); `verify.cmd` starts PowerShell with
+`-ExecutionPolicy Bypass` **for that process only**, so no machine setting
+changes. `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1`
+does the same thing by hand.
+
+Neither bash nor Node has to be on `PATH`: the script looks for them in `PATH`
+first and then in the directories they install to —
+`%SystemDrive%\msys64\usr\bin`, `%ProgramFiles%\Git\bin`,
+`%ProgramFiles%\Git\usr\bin`, `%SystemDrive%\cygwin64\bin` for bash, and
+`%ProgramFiles%\nodejs` for node — and puts them on `PATH` only for the page
+test step. That keeps Git's and MSYS2's tools from shadowing Windows' own
+`find.exe` and `sort.exe` in the rest of the run.
+
+What they run, in order:
+
+| Platform | Steps |
+|---|---|
+| Linux | `fmt --check`, `clippy --all-targets -D warnings`, page tests, `test`, `--no-default-features` check and test, `cargo build --release` |
+| Windows | `fmt --check`, `clippy --all-targets -D warnings`, `test`, `cargo build --release`, and the page tests when Node is installed |
+| macOS | `fmt --check`, `clippy --all-targets -D warnings`, `nix build path:.#default`, and the page tests when Node is installed |
+
+Node is required on Linux and optional elsewhere: the page tests are
+platform-independent JavaScript, and CI runs them in its single `page` job on
+Ubuntu. A platform without Node says so instead of failing.
+
+What each leaves behind: `target/release/trayscripter` on Linux,
+`target\release\trayscripter.exe` on Windows, and
+`result/Applications/Trayscripter.app` plus `result/bin/trayscripter` on macOS.
+The macOS run's `nix build` compiles the release binary, runs the test suite in
+the derivation and signs the bundle, so it is that platform's build-and-test
+step. `path:.` rather than `.#default` makes the build include files that are
+not committed yet; a flake build of `.#default` reads the git tree only.
+
+The Linux suite also runs through `scripts/test.sh`, which reports the cgroup's
+process budget and defaults to one test thread when it is close.
+
 ## Cross-checks
 
 Compile-check the other platforms' `cfg` paths without a full cross build:

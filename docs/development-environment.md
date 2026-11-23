@@ -50,6 +50,12 @@
   `failed to spawn thread: Resource temporarily unavailable` in unrelated
   suites. Use `--threads N` to run wider, and restart the container (or give it
   a reaping init) when the budget is exhausted.
+- The Windows `cfg` arm is compiled here without a linker, and clippy runs on
+  it too, so a lint that only Windows code triggers is caught before CI:
+  `cargo clippy --target aarch64-pc-windows-msvc --all-targets -- -D warnings`
+  (the `rust-std` for that target is installed). macOS cannot be checked the
+  same way — its C dependencies need the macOS SDK — so the macOS arm is
+  linted by CI only.
 - `libglvnd` provides `libGL.so.1` and `libEGL.so.1` but no `libGL.pc`, so `pkg-config --exists libGL` fails while linking succeeds.
 - There is no Vulkan driver in this VM. The configuration window is a webview page served by the tray app (`wry`/WebKitGTK, the same stack the rich menu uses), so it needs no GPU adapter at all; `tao` still logs renderer noise, and the window opens and renders under `sway` with `WLR_RENDERER=pixman`.
 - WebKitGTK 4.1 is required by the default `webview` feature, not only by planned work: `pkg-config --modversion webkit2gtk-4.1` must print `2.42.5` or a Linux build stops in `webkit2gtk-sys`'s build script. `cargo build --no-default-features` builds without it.

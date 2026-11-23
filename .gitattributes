@@ -2,3 +2,6 @@
 # `#!/bin/sh\r` and no interpreter resolves it, on any platform that runs the
 # file directly. Keep the line endings the scripts were written with.
 *.sh text eol=lf
+
+# A batch file is read by cmd.exe, which expects its own line ending.
+*.cmd text eol=crlf

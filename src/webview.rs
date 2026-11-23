@@ -891,8 +891,8 @@ mod window {
             if copied == 0 || rows == 0 {
                 return None;
             }
-            // GDI hands back BGRA.
-            for pixel in pixels.chunks_exact_mut(4) {
+            // GDI hands back BGRA; the buffer is exactly four bytes per pixel.
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
             image::RgbaImage::from_raw(width as u32, height as u32, pixels)

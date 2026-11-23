@@ -376,7 +376,22 @@ fn the_environment_path_splits_on_the_platform_separator() {
             std::path::PathBuf::from("/b/bin"),
         ]
     );
-    assert!(Config::default().environment(None).script.dirs().is_empty());
+    // The default `path` is the platform's own: empty on Unix, the bash
+    // directories that exist on Windows.
+    let default = Config::default();
+    let expected = trayscripter::platform::default_environment_path();
+    let dirs = default.environment(None).script.dirs();
+    if expected.trim().is_empty() {
+        assert!(dirs.is_empty(), "{dirs:?}");
+    } else {
+        assert_eq!(
+            dirs,
+            expected
+                .split(';')
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 /// A `bash=` action reuses the environment's pair unless it is switched off,
