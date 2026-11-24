@@ -14,11 +14,11 @@ use trayscripter::url::{
 #[test]
 fn every_verb_parses() {
     assert_eq!(
-        url::parse("trayscripter://refreshallplugins"),
+        url::parse("trayscripter://refreshallplugins").map_err(|e| e.to_string()),
         Ok(Command::RefreshAllPlugins)
     );
     assert_eq!(
-        url::parse("trayscripter://refreshplugin?name=demo"),
+        url::parse("trayscripter://refreshplugin?name=demo").map_err(|e| e.to_string()),
         Ok(Command::RefreshPlugin {
             name: Some("demo".to_string()),
             index: None,
@@ -26,28 +26,29 @@ fn every_verb_parses() {
         })
     );
     assert_eq!(
-        url::parse("trayscripter://enableplugin?name=demo"),
+        url::parse("trayscripter://enableplugin?name=demo").map_err(|e| e.to_string()),
         Ok(Command::SetPluginEnabled {
             name: "demo".to_string(),
             state: Some(true),
         })
     );
     assert_eq!(
-        url::parse("trayscripter://disableplugin?name=demo"),
+        url::parse("trayscripter://disableplugin?name=demo").map_err(|e| e.to_string()),
         Ok(Command::SetPluginEnabled {
             name: "demo".to_string(),
             state: Some(false),
         })
     );
     assert_eq!(
-        url::parse("trayscripter://toggleplugin?name=demo"),
+        url::parse("trayscripter://toggleplugin?name=demo").map_err(|e| e.to_string()),
         Ok(Command::SetPluginEnabled {
             name: "demo".to_string(),
             state: None,
         })
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin?src=https://example.com/p.sh"),
+        url::parse("trayscripter://addplugin?src=https://example.com/p.sh")
+            .map_err(|e| e.to_string()),
         Ok(Command::AddPlugin {
             name: None,
             sources: url::PluginSources::Single(PluginSource::Url(
@@ -56,14 +57,16 @@ fn every_verb_parses() {
         })
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin?name=inline.1m.sh&content=echo%20hi"),
+        url::parse("trayscripter://addplugin?name=inline.1m.sh&content=echo%20hi")
+            .map_err(|e| e.to_string()),
         Ok(Command::AddPlugin {
             name: Some("inline.1m.sh".to_string()),
             sources: url::PluginSources::Single(PluginSource::Content("echo hi".to_string())),
         })
     );
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n&content=echo%20hi&exitafter=5"),
+        url::parse("trayscripter://setephemeralplugin?name=n&content=echo%20hi&exitafter=5")
+            .map_err(|e| e.to_string()),
         Ok(Command::SetEphemeralPlugin {
             name: "n".to_string(),
             body: EphemeralBody::Content("echo hi".to_string()),
@@ -71,7 +74,8 @@ fn every_verb_parses() {
         })
     );
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n&src=http://127.0.0.1:1/x.sh"),
+        url::parse("trayscripter://setephemeralplugin?name=n&src=http://127.0.0.1:1/x.sh")
+            .map_err(|e| e.to_string()),
         Ok(Command::SetEphemeralPlugin {
             name: "n".to_string(),
             body: EphemeralBody::Url("http://127.0.0.1:1/x.sh".to_string()),
@@ -83,11 +87,11 @@ fn every_verb_parses() {
 #[test]
 fn the_scheme_and_verb_are_case_insensitive() {
     assert_eq!(
-        url::parse("Trayscripter://RefreshAllPlugins"),
+        url::parse("Trayscripter://RefreshAllPlugins").map_err(|e| e.to_string()),
         Ok(Command::RefreshAllPlugins)
     );
     assert_eq!(
-        url::parse("TRAYSCRIPTER://notify"),
+        url::parse("TRAYSCRIPTER://notify").map_err(|e| e.to_string()),
         Ok(Command::Notify(Notification {
             title: "trayscripter".to_string(),
             subtitle: String::new(),
@@ -101,19 +105,23 @@ fn the_scheme_and_verb_are_case_insensitive() {
 #[test]
 fn foreign_schemes_and_paths_are_refused() {
     assert_eq!(
-        url::parse("https://example.com").unwrap_err(),
+        url::parse("https://example.com").unwrap_err().to_string(),
         "not a trayscripter:// url: https://example.com"
     );
     assert_eq!(
-        url::parse("trayscripter://refresh/all").unwrap_err(),
+        url::parse("trayscripter://refresh/all")
+            .unwrap_err()
+            .to_string(),
         "not a trayscripter:// url: trayscripter://refresh/all"
     );
     assert_eq!(
-        url::parse("trayscripter:refreshallplugins").unwrap_err(),
+        url::parse("trayscripter:refreshallplugins")
+            .unwrap_err()
+            .to_string(),
         "not a trayscripter:// url: trayscripter:refreshallplugins"
     );
     assert_eq!(
-        url::parse("trayscripter://bogus").unwrap_err(),
+        url::parse("trayscripter://bogus").unwrap_err().to_string(),
         "unknown url command: bogus"
     );
 }
@@ -121,7 +129,8 @@ fn foreign_schemes_and_paths_are_refused() {
 #[test]
 fn refreshplugin_accepts_an_index_and_exports_the_rest() {
     assert_eq!(
-        url::parse("trayscripter://refreshplugin?index=2&foo=bar&baz%20qux=1"),
+        url::parse("trayscripter://refreshplugin?index=2&foo=bar&baz%20qux=1")
+            .map_err(|e| e.to_string()),
         Ok(Command::RefreshPlugin {
             name: None,
             index: Some(2),
@@ -132,11 +141,15 @@ fn refreshplugin_accepts_an_index_and_exports_the_rest() {
         })
     );
     assert_eq!(
-        url::parse("trayscripter://refreshplugin").unwrap_err(),
+        url::parse("trayscripter://refreshplugin")
+            .unwrap_err()
+            .to_string(),
         "refreshplugin needs ?name= or ?index="
     );
     assert_eq!(
-        url::parse("trayscripter://refreshplugin?index=two").unwrap_err(),
+        url::parse("trayscripter://refreshplugin?index=two")
+            .unwrap_err()
+            .to_string(),
         "refreshplugin index is not a number: \"two\""
     );
 }
@@ -145,7 +158,9 @@ fn refreshplugin_accepts_an_index_and_exports_the_rest() {
 fn enable_and_toggle_need_a_name() {
     for verb in ["enableplugin", "disableplugin", "toggleplugin"] {
         assert_eq!(
-            url::parse(&format!("trayscripter://{verb}")).unwrap_err(),
+            url::parse(&format!("trayscripter://{verb}"))
+                .unwrap_err()
+                .to_string(),
             format!("{verb} needs ?name=")
         );
     }
@@ -154,23 +169,33 @@ fn enable_and_toggle_need_a_name() {
 #[test]
 fn addplugin_takes_exactly_one_source() {
     assert_eq!(
-        url::parse("trayscripter://addplugin?src=http://x/a.sh&content=echo").unwrap_err(),
+        url::parse("trayscripter://addplugin?src=http://x/a.sh&content=echo")
+            .unwrap_err()
+            .to_string(),
         "addplugin takes ?src= or ?name=&content=, not both"
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin?src=ftp://x/a.sh").unwrap_err(),
+        url::parse("trayscripter://addplugin?src=ftp://x/a.sh")
+            .unwrap_err()
+            .to_string(),
         "addplugin needs ?src=http(s)://…"
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin?content=echo%20hi").unwrap_err(),
+        url::parse("trayscripter://addplugin?content=echo%20hi")
+            .unwrap_err()
+            .to_string(),
         "addplugin with content needs ?name="
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin?name=../x&content=echo%20hi").unwrap_err(),
+        url::parse("trayscripter://addplugin?name=../x&content=echo%20hi")
+            .unwrap_err()
+            .to_string(),
         "invalid plugin name \"../x\""
     );
     assert_eq!(
-        url::parse("trayscripter://addplugin").unwrap_err(),
+        url::parse("trayscripter://addplugin")
+            .unwrap_err()
+            .to_string(),
         "addplugin needs ?src=http(s)://… or ?name=&content="
     );
     // The scheme is compared case-insensitively, as a URL scheme is.
@@ -182,7 +207,7 @@ fn addplugin_content_over_the_limit_is_refused() {
     let content = "a".repeat(MAX_PLUGIN_BYTES + 1);
     let url = format!("trayscripter://addplugin?name=big.sh&content={content}");
     assert_eq!(
-        url::parse(&url).unwrap_err(),
+        url::parse(&url).unwrap_err().to_string(),
         "content is larger than 1048576 bytes"
     );
 }
@@ -192,13 +217,15 @@ fn ephemeral_names_must_be_file_names() {
     for name in ["../x", "a/b", ".", ".."] {
         let url = format!("trayscripter://setephemeralplugin?name={name}&content=x");
         assert_eq!(
-            url::parse(&url).unwrap_err(),
+            url::parse(&url).unwrap_err().to_string(),
             format!("invalid ephemeral plugin name {name:?}"),
             "{url}"
         );
     }
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin").unwrap_err(),
+        url::parse("trayscripter://setephemeralplugin")
+            .unwrap_err()
+            .to_string(),
         "setephemeralplugin needs ?name="
     );
     let long = "a".repeat(65);
@@ -206,7 +233,8 @@ fn ephemeral_names_must_be_file_names() {
         url::parse(&format!(
             "trayscripter://setephemeralplugin?name={long}&content=x"
         ))
-        .unwrap_err(),
+        .unwrap_err()
+        .to_string(),
         format!("invalid ephemeral plugin name {long:?}")
     );
 }
@@ -215,15 +243,20 @@ fn ephemeral_names_must_be_file_names() {
 fn ephemeral_content_and_src_are_exclusive() {
     assert_eq!(
         url::parse("trayscripter://setephemeralplugin?name=n&content=a&src=http://x/a.sh")
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
         "setephemeralplugin takes ?content= or ?src=, not both"
     );
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n&src=").unwrap_err(),
+        url::parse("trayscripter://setephemeralplugin?name=n&src=")
+            .unwrap_err()
+            .to_string(),
         "setephemeralplugin needs ?src=http(s)://…"
     );
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n&src=ftp://x/a.sh").unwrap_err(),
+        url::parse("trayscripter://setephemeralplugin?name=n&src=ftp://x/a.sh")
+            .unwrap_err()
+            .to_string(),
         "setephemeralplugin needs ?src=http(s)://…"
     );
 }
@@ -231,7 +264,7 @@ fn ephemeral_content_and_src_are_exclusive() {
 #[test]
 fn an_empty_ephemeral_body_removes_the_plugin() {
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n"),
+        url::parse("trayscripter://setephemeralplugin?name=n").map_err(|e| e.to_string()),
         Ok(Command::SetEphemeralPlugin {
             name: "n".to_string(),
             body: EphemeralBody::Content(String::new()),
@@ -246,7 +279,8 @@ fn exit_after_needs_a_positive_number() {
         assert_eq!(
             url::parse(&format!(
                 "trayscripter://setephemeralplugin?name=n&content=x&exitafter={value}"
-            )),
+            ))
+            .map_err(|e| e.to_string()),
             Ok(Command::SetEphemeralPlugin {
                 name: "n".to_string(),
                 body: EphemeralBody::Content("x".to_string()),
@@ -259,21 +293,19 @@ fn exit_after_needs_a_positive_number() {
 
 #[test]
 fn notify_defaults_clamps_and_filters() {
-    assert_eq!(
-        url::parse(
+    assert_eq!(url::parse(
             "trayscripter://notify?title=Hi&subtitle=Sub&body=Body&href=https://example.com&silent=TRUE"
-        ),
-        Ok(Command::Notify(Notification {
+        ).map_err(|e| e.to_string()), Ok(Command::Notify(Notification {
             title: "Hi".to_string(),
             subtitle: "Sub".to_string(),
             body: "Body".to_string(),
             href: Some("https://example.com".to_string()),
             silent: true,
-        }))
-    );
+        })));
     // A relative href cannot be opened, and `silent` is true only for `true`.
     assert_eq!(
-        url::parse("trayscripter://notify?href=relative/path&silent=yes"),
+        url::parse("trayscripter://notify?href=relative/path&silent=yes")
+            .map_err(|e| e.to_string()),
         Ok(Command::Notify(Notification {
             title: "trayscripter".to_string(),
             subtitle: String::new(),
@@ -297,7 +329,8 @@ fn notify_defaults_clamps_and_filters() {
 #[test]
 fn query_values_are_percent_decoded_and_last_key_wins() {
     assert_eq!(
-        url::parse("trayscripter://enableplugin?name=my%20plugin&name=other"),
+        url::parse("trayscripter://enableplugin?name=my%20plugin&name=other")
+            .map_err(|e| e.to_string()),
         Ok(Command::SetPluginEnabled {
             name: "other".to_string(),
             state: Some(true),
@@ -305,7 +338,8 @@ fn query_values_are_percent_decoded_and_last_key_wins() {
     );
     // `+` is a literal plus: a query string is not form encoding.
     assert_eq!(
-        url::parse("trayscripter://setephemeralplugin?name=n&content=a+b"),
+        url::parse("trayscripter://setephemeralplugin?name=n&content=a+b")
+            .map_err(|e| e.to_string()),
         Ok(Command::SetEphemeralPlugin {
             name: "n".to_string(),
             body: EphemeralBody::Content("a+b".to_string()),
@@ -314,7 +348,7 @@ fn query_values_are_percent_decoded_and_last_key_wins() {
     );
     // A parameter with no `=` is a key with an empty value.
     assert_eq!(
-        url::parse("trayscripter://refreshplugin?name=demo&flag"),
+        url::parse("trayscripter://refreshplugin?name=demo&flag").map_err(|e| e.to_string()),
         Ok(Command::RefreshPlugin {
             name: Some("demo".to_string()),
             index: None,
@@ -380,7 +414,8 @@ fn download_refuses_an_announced_oversized_body() {
     );
     let (base, handle) = serve_once(response.into_bytes());
     let error = url::download(&format!("{base}/big.sh")).unwrap_err();
-    assert!(error.contains("larger than"), "{error}");
+    assert!(matches!(error, url::UrlError::Download(_)), "{error:?}");
+    assert!(error.to_string().contains("larger than"), "{error}");
     let _ = handle.join();
 }
 
@@ -391,8 +426,10 @@ fn download_reports_a_missing_plugin() {
     let (base, handle) = serve_once(response.to_vec());
     let src = format!("{base}/missing.sh");
     let error = url::download(&src).unwrap_err();
-    assert!(error.contains("cannot download"), "{error}");
-    assert!(error.contains(&src), "{error}");
+    let sentence = error.to_string();
+    assert!(matches!(error, url::UrlError::Download(_)), "{error:?}");
+    assert!(sentence.contains("cannot download"), "{sentence}");
+    assert!(sentence.contains(&src), "{sentence}");
     let _ = handle.join();
 }
 
@@ -405,7 +442,7 @@ fn a_plugin_name_cannot_start_with_a_dot() {
         "trayscripter://addplugin?name=.hidden.1m.sh&content=echo%20x",
     ] {
         let error = url::parse(url).unwrap_err();
-        assert!(error.contains("invalid"), "{url}: {error}");
+        assert!(error.to_string().contains("invalid"), "{url}: {error}");
     }
 }
 
@@ -419,7 +456,7 @@ fn download_refuses_an_undeclared_oversized_body() {
     response.extend_from_slice(&body);
     let (base, handle) = serve_once(response);
     let error = url::download(&format!("{base}/big.sh")).unwrap_err();
-    assert!(error.contains("larger than"), "{error}");
+    assert!(error.to_string().contains("larger than"), "{error}");
     let _ = handle.join();
 }
 
@@ -496,7 +533,8 @@ fn a_zip_is_a_single_source() {
 fn an_ephemeral_plugin_refuses_a_package() {
     assert_eq!(
         url::parse("trayscripter://setephemeralplugin?name=e&src=https://example.com/fx.zip")
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
         "an ephemeral plugin is one file"
     );
     assert!(
@@ -506,7 +544,7 @@ fn an_ephemeral_plugin_refuses_a_package() {
 
 #[test]
 fn mixed_and_oversized_source_lists_are_refused() {
-    let refused = |link: &str| url::parse(link).unwrap_err();
+    let refused = |link: &str| url::parse(link).unwrap_err().to_string();
     assert_eq!(
         refused(
             "trayscripter://addplugin?src=https://example.com/a.sh&src1=https://example.com/b.sh"

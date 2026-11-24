@@ -12,7 +12,7 @@ cd "$here"
 for file in assets/settings/*.js; do
     node --input-type=module --check < "$file"
 done
-for file in assets/settings/page/*.mjs; do
+for file in assets/settings/page/*.mjs assets/menu/*.mjs; do
     node --check "$file"
 done
 

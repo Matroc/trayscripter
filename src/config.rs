@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,10 +521,56 @@ impl Overrides {
     }
 }
 
+/// Why a configuration file could not be read, parsed or written.
+///
+/// The sentences are the ones a caller shows today; the variants are what the
+/// tray acts on (a missing file it was told to load is not a broken one).
+#[derive(Debug)]
+pub enum ConfigError {
+    /// An explicitly named file does not exist.
+    NotFound(std::path::PathBuf),
+    /// The file exists but cannot be read, or cannot be written.
+    Io {
+        what: &'static str,
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The file is not valid TOML for this program.
+    Parse {
+        path: std::path::PathBuf,
+        message: String,
+    },
+    /// The configuration cannot be turned back into TOML.
+    Encode(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(path) => {
+                write!(f, "configuration file not found: {}", path.display())
+            }
+            Self::Io { what, path, source } => {
+                write!(f, "{what} {}: {source}", path.display())
+            }
+            Self::Parse { path, message } => {
+                write!(
+                    f,
+                    "invalid configuration file {}: {message}",
+                    path.display()
+                )
+            }
+            Self::Encode(message) => write!(f, "cannot encode the configuration: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 impl Config {
     /// Load configuration. A missing explicit path is an error; a missing
     /// default path yields defaults.
-    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+    pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let mut config = Self::load_raw(explicit)?;
         config.normalize();
         Ok(config)
@@ -533,32 +578,43 @@ impl Config {
 
     /// Load with an explicit default path. Used by tests to avoid the user's
     /// real `config.toml`.
-    pub fn load_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
+    pub fn load_with_default(
+        explicit: Option<&Path>,
+        default_path: &Path,
+    ) -> Result<Self, ConfigError> {
         let mut config = Self::load_raw_with_default(explicit, default_path)?;
         config.normalize();
         Ok(config)
     }
 
     /// Load without normalisation so logging can be initialised first.
-    pub fn load_raw(explicit: Option<&Path>) -> Result<Self> {
+    pub fn load_raw(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         Self::load_raw_with_default(explicit, &default_config_path())
     }
 
-    fn load_raw_with_default(explicit: Option<&Path>, default_path: &Path) -> Result<Self> {
+    fn load_raw_with_default(
+        explicit: Option<&Path>,
+        default_path: &Path,
+    ) -> Result<Self, ConfigError> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
             None => default_path.to_path_buf(),
         };
         if !path.exists() {
             if explicit.is_some() {
-                bail!("configuration file not found: {}", path.display());
+                return Err(ConfigError::NotFound(path.clone()));
             }
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let config: Config = toml_edit::de::from_str(&text)
-            .with_context(|| format!("invalid configuration file {}", path.display()))?;
+        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
+            what: "cannot read configuration file",
+            path: path.clone(),
+            source,
+        })?;
+        let config: Config = toml_edit::de::from_str(&text).map_err(|e| ConfigError::Parse {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
         Ok(config)
     }
 
@@ -569,24 +625,34 @@ impl Config {
     /// the top comment block survives a save that touched one key. An entry of
     /// `[[environments]]` or `[[overrides]]` that changed is written fresh,
     /// because an array of tables has no identity to match entries by.
-    pub fn write_to(&self, path: &Path) -> Result<()> {
+    pub fn write_to(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
-            crate::fsutil::create_private_dir(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
+            crate::fsutil::create_private_dir(parent).map_err(|e| ConfigError::Io {
+                what: "cannot create",
+                path: parent.to_path_buf(),
+                source: std::io::Error::other(e.to_string()),
+            })?;
         }
         // The pretty form: tables as `[table]` sections and an array of tables
         // as `[[table]]` entries, which is what a reader edits by hand.
-        let fresh = toml_edit::ser::to_string_pretty(self)?
+        let fresh = toml_edit::ser::to_string_pretty(self)
+            .map_err(|e| ConfigError::Encode(e.to_string()))?
             .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| anyhow::anyhow!("cannot encode the configuration: {e}"))?;
+            .map_err(|e| ConfigError::Encode(e.to_string()))?;
         let mut document = match std::fs::read_to_string(path) {
             Ok(text) => text
                 .parse::<toml_edit::DocumentMut>()
-                .with_context(|| format!("invalid configuration file {}", path.display()))?,
+                .map_err(|e| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
-            Err(e) => {
-                return Err(anyhow::Error::new(e)
-                    .context(format!("cannot read configuration file {}", path.display())))
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    what: "cannot read configuration file",
+                    path: path.to_path_buf(),
+                    source,
+                })
             }
         };
         merge_document(&mut document, &fresh);
@@ -603,9 +669,16 @@ impl Config {
             std::process::id(),
             SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        crate::fsutil::write_private(&tmp, text.as_bytes())
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
+        crate::fsutil::write_private(&tmp, text.as_bytes()).map_err(|e| ConfigError::Io {
+            what: "cannot write",
+            path: tmp.clone(),
+            source: std::io::Error::other(e.to_string()),
+        })?;
+        std::fs::rename(&tmp, path).map_err(|source| ConfigError::Io {
+            what: "cannot write",
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// Every problem this configuration has: what a load can repair, and what

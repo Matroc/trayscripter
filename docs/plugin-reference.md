@@ -55,6 +55,30 @@ Metadata lives in the script text, in tags shaped `<prefix.name>value</prefix.na
 
 Only the first 256 KiB of a file are read for metadata (`src/plugin.rs`), which is why the tags belong in the first comment block. `--dump` reports the parsed values (`src/cli.rs`).
 
+<!-- generated:tags -->
+| tag | what it does |
+|---|---|
+| `<title>` | The display name; shown beside the plugin in the settings page. |
+| `<author>` | The author's name. |
+| `<author.github>` | The author's GitHub handle. |
+| `<version>` | The plugin's version. |
+| `<desc>` | One sentence about what the plugin shows. |
+| `<image>` | A picture for the plugin list. |
+| `<dependencies>` | What the plugin needs, for the reader's information. |
+| `<abouturl>` | A page about the plugin. |
+| `<var>` | A variable the plugin reads, with its default. |
+| `<schedule>` | Cron expressions that decide when the plugin runs. |
+| `<type>` | `streamable` keeps the plugin running and reads frames. |
+| `<refresh>` | `false` stops the interval from re-running the plugin. |
+| `<environment>` | The environment the plugin runs in, as an entry name. |
+| `<hidemenu>` | `true` keeps the plugin out of its menu. |
+| `<hideruninterminal>` | Hides the run-in-terminal row. |
+| `<hideabout>` | Hides the About row. |
+| `<hidelastupdated>` | Hides the last-updated row. |
+| `<hidedisableplugin>` | Hides the disable row. |
+| `<hideswiftbar>` | Hides the trayscripter row. |
+<!-- /generated:tags -->
+
 ### `title`
 
 ```
@@ -318,50 +342,53 @@ Not parsed; ignored. The About link is `abouturl` (`src/metadata.rs`).
 
 Every key below is a `key=value` item after the `|` on an output line. The first table is the index; the subsections give the syntax, an example and the renderers that honour the key. Which platform column a renderer fills is in [the feature matrix](feature-matrix.md); this section does not repeat it.
 
-| parameter | group | honoured by |
-|---|---|---|
-| `href` | action | every renderer |
-| `bash` | action | every renderer |
-| `shell` | action | every renderer |
-| `stdin` | action | every renderer |
-| `refresh` | action | every renderer |
-| `terminal` | action | every renderer |
-| `webview` | action | every renderer |
-| `webvieww` | action | every renderer |
-| `webviewh` | action | every renderer |
-| `zoom` | action | every renderer |
-| `color` | styling | rich |
-| `font` | styling | rich |
-| `size` | styling | rich |
-| `sfcolor` | styling | rich; native as a theme tint |
-| `sfcolorN` | styling | rich |
-| `sfconfig` | styling | rich |
-| `sfvalue` | styling | rich |
-| `md` | styling | rich |
-| `ansi` | styling | rich |
-| `emojize` | styling | every renderer |
-| `symbolize` | styling | every renderer |
-| `length` | styling | every renderer |
-| `trim` | styling | every renderer |
-| `badge` | styling | rich |
-| `tooltip` | styling | rich; tray header |
-| `scale` | styling | none |
-| `image` | pictures | rich, macOS and Windows native, tray |
-| `templateimage` | pictures | rich, macOS and Windows native, tray |
-| `sfimage` | pictures | rich, macOS and Windows native, tray |
-| `sfsize` | pictures | rich, macOS and Windows native |
-| `width` | pictures | rich, macOS and Windows native |
-| `height` | pictures | rich, macOS and Windows native |
-| `checked` | state | rich and every native renderer |
-| `disabled` | state | rich and every native renderer |
-| `alternate` | state | rich |
-| `fold` | state | rich |
-| `dropdown` | state | every renderer |
-| `alwaysvisible` | state | none |
-| `key` | state | rich and native menus |
-| `shortcut` | state | every window that owns the keyboard |
-| `droptypes` | state | none |
-| `param*` | arguments | `bash=` and `shell=` actions |
+<!-- generated:params -->
+| parameter | kind | honoured by | what it does |
+|---|---|---|---|
+| `param` | text | every renderer | `param1`…`paramN` are passed to a `bash=`/`shell=` action in numeric order; `param0` is not passed. |
+| `color` | colour | every renderer | Text colour: `red`, `#ff0000`, `rgba(255,0,0,1)` or the platform's own colour space. |
+| `href` | text | every renderer | Activates a URL instead of running an action; `trayscripter://` links run inside the tray. |
+| `refresh` | true/false | every renderer | Re-runs the plugin after this row's action. |
+| `terminal` | true/false | every renderer | Runs the action in a terminal window through the presentation templates. |
+| `bash` | text | every renderer | Runs a shell command as this row's action; `shell=` is the alias. |
+| `size` | pixels | every renderer | Font size for this row, in points. |
+| `image` | picture | every renderer | A picture for this row: a path, a `file://` URI, a `data:` URI or bare base64. |
+| `width` | pixels | every renderer | The picture's width in pixels, with `height`; both are needed to size it. |
+| `height` | pixels | every renderer | The picture's height in pixels, with `width`. |
+| `badge` | text | every renderer | A short marker drawn beside the text. |
+| `templateimage` | picture | every renderer | A picture drawn in the theme's text colour, for light and dark bars alike. |
+| `font` | text | rich only | A font family or a full `CSS` font declaration; only the rich renderer draws it. |
+| `dropdown` | true/false | every renderer | `false` hides this row's submenu. |
+| `length` | number | every renderer | Truncates the text to this many characters. |
+| `alternate` | true/false | every renderer | Shows this row only while the Option key is held. |
+| `trim` | true/false | every renderer | Trims the whitespace around the text. |
+| `shell` | text | every renderer | The alias of `bash=`. |
+| `disabled` | true/false | every renderer | Draws the row greyed out; it cannot be activated. |
+| `key` | text | every renderer | A keyboard shortcut for the row, such as `cmd+shift+r`. |
+| `ansi` | true/false | every renderer | Reads ANSI escape sequences in the text as colours and emphasis. |
+| `emojize` | true/false | every renderer | Replaces `:shortcode:` tokens in the text with their emoji. |
+| `checked` | true/false | every renderer | Draws a checkmark in the icon column. |
+| `sfimage` | text | every renderer | An SF Symbol name, resolved to a bundled glyph; `sfsize`, `sfcolor` and `sfconfig` style it. |
+| `sfcolor` | colour | every renderer | The colour of an `sfimage=` glyph. |
+| `sfsize` | pixels | every renderer | The size of an `sfimage=` glyph. |
+| `sfvalue` | number | every renderer | How full a variable-value `sfimage=` glyph is drawn, from 0 to 1. |
+| `sfconfig` | text | every renderer | A palette for a multicolour `sfimage=` glyph: `palette=red,green,tertiaryLabel`. |
+| `stdin` | text | every renderer | Sends a line to a streamable plugin's process (`text | stdin=send`). |
+| `webview` | text | every renderer | Opens a URL in the plugin's own window instead of the desktop's opener. |
+| `webvieww` | pixels | every renderer | That window's width, in points. |
+| `webviewh` | pixels | every renderer | That window's height, in points. |
+| `zoom` | number | every renderer | The zoom a `webview=` window and the rich page use. |
+| `md` | text | every renderer | Markdown emphasis in the text (`md=true` is the default). |
+| `symbolize` | true/false | every renderer | Whether `:name:` tokens become symbols. |
+| `scale` | pixels | every renderer | The scale of a row's picture. |
+| `fold` | true/false | every renderer | Draws the submenu folded into its parent's column. |
+| `alwaysvisible` | true/false | every renderer | Keeps the row visible where a menu would hide it (Linux). |
+| `droptypes` | text | every renderer | The types this row accepts as a drop target. |
+| `shortcut` | text | every renderer | The alias of `key=`. |
+| `tooltip` | text | every renderer | The hover text; on a compact tray item the line's own text is the default. |
+| `sfcolorN` | colour | rich and native menus | A palette entry for a multicolour `sfimage=` glyph. |
+| `param1`…`paramN` | text | every renderer | Passed to a `bash=`/`shell=` action in numeric order. |
+<!-- /generated:params -->
 
 **Action**
 

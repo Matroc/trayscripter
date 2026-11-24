@@ -119,8 +119,15 @@ pub enum ControlRequest {
     },
     /// The menu's rows and theme, for the menu process to apply while it is
     /// open.
+    ///
+    /// `applied` is the signature of the rows the process already shows, so the
+    /// tray can answer "unchanged" without rebuilding the menu at all: an idle
+    /// menu costs one small request per poll instead of a model rebuild, a
+    /// picture decode and a page render.
     MenuRows {
         plugin: crate::plugin::PluginId,
+        #[serde(default)]
+        applied: u64,
     },
     /// The screen behind a monitor, for a menu that was asked to paint it.
     ///
@@ -234,11 +241,16 @@ pub enum ControlResponse {
     MenuHtml {
         html: String,
     },
-    /// The menu's rows, and whether the theme is dark.
+    /// The menu's rows, whether the theme is dark, and the signature the rows
+    /// carry so the next poll can skip them.
     Rows {
         rows: String,
         dark: bool,
+        #[serde(default)]
+        signature: u64,
     },
+    /// The rows the process already shows are the current ones.
+    RowsUnchanged,
     /// A one-use page URL, which the window process loads and nobody else sees.
     SettingsUrl {
         url: String,
@@ -2434,6 +2446,46 @@ mod tests {
         assert_eq!(parsed.presentation_command, config.presentation_command);
         assert_eq!(parsed.environments, config.environments);
         assert_eq!(parsed.plugin_dirs, config.plugin_dirs);
+    }
+
+    /// A menu process sends the signature of the rows it shows, and the tray
+    /// answers either the rows or "unchanged": that is what keeps the 700 ms
+    /// poll from rebuilding an idle menu.
+    #[test]
+    fn the_rows_handshake_carries_a_signature() {
+        assert_eq!(
+            roundtrip(&ControlRequest::MenuRows {
+                plugin: crate::plugin::PluginId::ephemeral("a"),
+                applied: 7,
+            }),
+            serde_json::json!({
+                "type": "menu_rows",
+                "plugin": "ephemeral:a",
+                "applied": 7
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ControlResponse::RowsUnchanged).unwrap(),
+            serde_json::json!({"type": "rows_unchanged"})
+        );
+        assert_eq!(
+            serde_json::to_value(ControlResponse::Rows {
+                rows: "<div>".into(),
+                dark: true,
+                signature: 9,
+            })
+            .unwrap(),
+            serde_json::json!({"type": "rows", "rows": "<div>", "dark": true, "signature": 9})
+        );
+        // An older peer that sends no signature is read as "nothing applied",
+        // which asks for the rows rather than skipping them.
+        let request: ControlRequest =
+            serde_json::from_value(serde_json::json!({"type": "menu_rows", "plugin": "x"}))
+                .expect("an older request still parses");
+        assert!(matches!(
+            request,
+            ControlRequest::MenuRows { applied: 0, .. }
+        ));
     }
 
     #[test]

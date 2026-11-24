@@ -1187,9 +1187,9 @@ impl App {
                                 exit_after,
                             });
                         }
-                        Err(message) => {
+                        Err(error) => {
                             let _ = proxy.send_event(UserEvent::SchemeApplied {
-                                outcome: Err(message),
+                                outcome: Err(error.to_string()),
                                 reload: false,
                             });
                         }
@@ -1358,7 +1358,11 @@ impl App {
         }
         let staged = match crate::package::stage_path(&canonical) {
             Ok(staged) => staged,
-            Err(message) => return ControlResponse::Error { message },
+            Err(error) => {
+                return ControlResponse::Error {
+                    message: error.to_string(),
+                }
+            }
         };
         let name = staged
             .root
@@ -1842,14 +1846,18 @@ impl App {
                         self.reload_plugins();
                         ControlResponse::Renamed { name: to, message }
                     }
-                    Err(message) => ControlResponse::Error { message },
+                    Err(error) => ControlResponse::Error {
+                        message: error.to_string(),
+                    },
                 }
             }
             ControlRequest::PluginSource { plugin } => {
                 match self.states().iter().find(|state| state.plugin.id == plugin) {
                     Some(state) => match plugin::source_text(state.plugin.entry(), 256 * 1024) {
                         Ok((text, truncated)) => ControlResponse::Source { text, truncated },
-                        Err(message) => ControlResponse::Error { message },
+                        Err(error) => ControlResponse::Error {
+                            message: error.to_string(),
+                        },
                     },
                     None => ControlResponse::Error {
                         message: format!("unknown plugin: {plugin}"),
@@ -2134,9 +2142,11 @@ impl App {
                 log::info!("URL request: {url}");
                 match crate::url::parse(&url) {
                     Ok(command) => self.run_scheme_command(command, Origin::Cli, target),
-                    Err(message) => {
-                        log::warn!("{message}");
-                        ControlResponse::Error { message }
+                    Err(error) => {
+                        log::warn!("{error}");
+                        ControlResponse::Error {
+                            message: error.to_string(),
+                        }
                     }
                 }
             }
@@ -2232,7 +2242,7 @@ impl App {
                     direct: crate::webview::screen_grab_possible(),
                 }
             }
-            ControlRequest::MenuRows { plugin } => {
+            ControlRequest::MenuRows { plugin, applied } => {
                 let Some(index) = self
                     .states()
                     .iter()
@@ -2242,6 +2252,15 @@ impl App {
                         message: format!("unknown plugin: {plugin}"),
                     };
                 };
+                // The signature is the whole comparison: an unchanged menu is
+                // answered without building it, which is what the 700 ms poll
+                // needs to stay cheap.
+                let signature =
+                    self.presentation
+                        .menu_signature_for(&self.host, self.control.is_some(), index);
+                if applied == signature {
+                    return ControlResponse::RowsUnchanged;
+                }
                 let Some(model) =
                     self.presentation
                         .model(&self.host, self.control.is_some(), index)
@@ -2258,6 +2277,7 @@ impl App {
                         self.config().hide_empty_icon_column,
                     ),
                     dark: self.presentation.theme().is_dark(),
+                    signature,
                 }
             }
             ControlRequest::MenuEvent { plugin, message } => {

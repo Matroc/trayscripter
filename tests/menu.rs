@@ -145,7 +145,7 @@ fn find_submenu_optional<'a>(nodes: &'a [MenuNode], title: &str) -> Option<&'a M
 #[test]
 fn menu_order_and_mapping() {
     let state = state(
-        "H | x=1\n---\nItem | bash=/bin/true param1=one refresh=true\n\
+        "H | tooltip=1\n---\nItem | bash=/bin/true param1=one refresh=true\n\
          Submenu\n-- Child | checked=true\n-- ---\n-- Disabled | disabled=true\nA & B",
     );
     let model = build(&state);
@@ -734,7 +734,9 @@ fn alternate_fold_and_always_visible_are_read() {
         .expect("a data-fold attribute")
         .to_string();
     assert!(
-        html.contains(&format!("<div class=\"folded\" id=\"{fold_id}\" hidden>")),
+        html.contains(&format!(
+            "<div class=\"folded\" id=\"{fold_id}\" hidden role=\"menu\">"
+        )),
         "the folded block id must match data-fold={fold_id:?}: {html}"
     );
     // A folded group has no panel of its own: it expands in place.

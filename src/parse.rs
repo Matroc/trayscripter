@@ -291,6 +291,15 @@ fn parse_params_with_diagnostics(input: &str, line_number: usize) -> (Params, Ve
             break;
         }
         let key = key.to_ascii_lowercase();
+        // SwiftBar compatibility: the key stays in the line, and the reader is
+        // told it is not one this program acts on.
+        if !crate::params::known(&key) {
+            let message = match crate::params::suggestion(&key) {
+                Some(hint) => format!("unknown parameter {key:?}; did you mean {hint:?}?"),
+                None => format!("unknown parameter {key:?}"),
+            };
+            diagnostics.push(warning(line_number, message));
+        }
         i = equals + 1;
         while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
             i += 1;

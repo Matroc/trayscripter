@@ -102,6 +102,7 @@ fn diagnostics_report_line_numbers_without_changing_the_result() {
     assert_eq!(
         messages,
         [
+            (1, "unknown parameter \"x\"; did you mean \"md\"?"),
             (1, "unterminated quoted value for \"x\""),
             (3, "length is not an integer: abc"),
         ]

@@ -13,6 +13,44 @@ use std::sync::Mutex;
 use crate::confirm::FileKind;
 
 /// Most files one package may contain.
+/// Why a package could not be staged or installed.
+///
+/// One variant per sentence the settings page shows; the text is unchanged.
+#[derive(Debug)]
+pub enum InstallError {
+    /// The archive or the directory is larger than the limits allow, or holds
+    /// too many files.
+    Limit(String),
+    /// The archive cannot be read as a zip.
+    Archive(String),
+    /// A path inside the archive, or a name typed by the user, is not one.
+    Path(String),
+    /// A file could not be read.
+    Read {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// A plugin with that name is already installed.
+    NameTaken(std::path::PathBuf),
+    /// Writing the staged package into the plugin directory failed.
+    Move(String),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(message) | Self::Archive(message) | Self::Path(message) => {
+                f.write_str(message)
+            }
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::NameTaken(path) => write!(f, "plugin already exists: {}", path.display()),
+            Self::Move(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InstallError {}
+
 pub const MAX_FILES: usize = 256;
 /// Most bytes one file may carry.
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -99,27 +137,29 @@ pub fn package_name_for(src: &str) -> String {
 
 /// Read a zip archive into a package: the root may be the archive root or one
 /// directory inside it that holds `plugin.*`.
-pub fn stage_zip(bytes: &[u8]) -> Result<StagedPackage, String> {
+pub fn stage_zip(bytes: &[u8]) -> Result<StagedPackage, InstallError> {
     if bytes.len() > MAX_TOTAL_BYTES {
-        return Err(format!(
+        return Err(InstallError::Limit(format!(
             "the archive is larger than {} MiB",
             MAX_TOTAL_BYTES / (1024 * 1024)
-        ));
+        )));
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("the archive cannot be read: {e}"))?;
+        .map_err(|e| InstallError::Archive(format!("the archive cannot be read: {e}")))?;
     if archive.len() > MAX_FILES {
-        return Err(format!("the archive holds more than {MAX_FILES} files"));
+        return Err(InstallError::Limit(format!(
+            "the archive holds more than {MAX_FILES} files"
+        )));
     }
     let mut files: Vec<StagedFile> = Vec::new();
     let mut total = 0usize;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
-            .map_err(|e| format!("the archive cannot be read: {e}"))?;
+            .map_err(|e| InstallError::Archive(format!("the archive cannot be read: {e}")))?;
         let raw = entry
             .name()
-            .map_err(|e| format!("the archive cannot be read: {e}"))?
+            .map_err(|e| InstallError::Archive(format!("the archive cannot be read: {e}")))?
             .to_string();
         let path = archive_path(&raw)?;
         if entry.is_dir() || is_archive_junk(&path) {
@@ -131,25 +171,31 @@ pub fn stage_zip(bytes: &[u8]) -> Result<StagedPackage, String> {
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
-            return Err("the archive has a symbolic link".to_string());
+            return Err(InstallError::Archive(
+                "the archive has a symbolic link".to_string(),
+            ));
         }
         if entry.size() > MAX_FILE_BYTES as u64 {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "{} is larger than {} MiB",
                 path.display(),
                 MAX_FILE_BYTES / (1024 * 1024)
-            ));
+            )));
         }
         total = total.saturating_add(entry.size() as usize);
         if total > MAX_TOTAL_BYTES {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "the archive is larger than {} MiB",
                 MAX_TOTAL_BYTES / (1024 * 1024)
-            ));
+            )));
         }
         let mut content = Vec::with_capacity(entry.size() as usize);
-        std::io::Read::read_to_end(&mut entry, &mut content)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        std::io::Read::read_to_end(&mut entry, &mut content).map_err(|source| {
+            InstallError::Read {
+                path: path.clone(),
+                source,
+            }
+        })?;
         files.push(StagedFile {
             path,
             bytes: content,
@@ -160,8 +206,9 @@ pub fn stage_zip(bytes: &[u8]) -> Result<StagedPackage, String> {
 }
 
 /// Normalise one archive entry's name and apply the path rule.
-fn archive_path(raw: &str) -> Result<PathBuf, String> {
-    let escaped = || "the archive has a path that escapes the package".to_string();
+fn archive_path(raw: &str) -> Result<PathBuf, InstallError> {
+    let escaped =
+        || InstallError::Path("the archive has a path that escapes the package".to_string());
     let name = raw.replace('\\', "/");
     if name.is_empty() || name.starts_with('/') {
         return Err(escaped());
@@ -209,7 +256,9 @@ fn is_entry(path: &Path) -> bool {
 }
 
 /// Decide which directory of an archive is the package, and strip it.
-fn strip_archive_root(files: Vec<StagedFile>) -> Result<(Option<String>, Vec<StagedFile>), String> {
+fn strip_archive_root(
+    files: Vec<StagedFile>,
+) -> Result<(Option<String>, Vec<StagedFile>), InstallError> {
     let files: Vec<StagedFile> = files
         .into_iter()
         .filter(|file| !is_archive_junk(&file.path))
@@ -224,7 +273,9 @@ fn strip_archive_root(files: Vec<StagedFile>) -> Result<(Option<String>, Vec<Sta
         .collect();
     roots.dedup();
     let Some(root) = roots.first().filter(|_| roots.len() == 1).cloned() else {
-        return Err("the archive has no plugin.* entry".to_string());
+        return Err(InstallError::Archive(
+            "the archive has no plugin.* entry".to_string(),
+        ));
     };
     let stripped: Vec<StagedFile> = files
         .into_iter()
@@ -238,15 +289,19 @@ fn strip_archive_root(files: Vec<StagedFile>) -> Result<(Option<String>, Vec<Sta
         })
         .collect();
     if !stripped.iter().any(|file| is_entry(&file.path)) {
-        return Err("the archive has no plugin.* entry".to_string());
+        return Err(InstallError::Archive(
+            "the archive has no plugin.* entry".to_string(),
+        ));
     }
     Ok((Some(root), stripped))
 }
 
 /// Read a directory on disk into a package.
-pub fn stage_dir(dir: &Path) -> Result<StagedPackage, String> {
+pub fn stage_dir(dir: &Path) -> Result<StagedPackage, InstallError> {
     if !crate::plugin::is_bundle_dir(dir) {
-        return Err("the directory has no plugin.* entry".to_string());
+        return Err(InstallError::Archive(
+            "the directory has no plugin.* entry".to_string(),
+        ));
     }
     let mut files = Vec::new();
     let mut total = 0usize;
@@ -266,12 +321,16 @@ fn collect_dir(
     depth: usize,
     total: &mut usize,
     files: &mut Vec<StagedFile>,
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     if depth >= 8 {
-        return Err("the directory is nested too deeply".to_string());
+        return Err(InstallError::Limit(
+            "the directory is nested too deeply".to_string(),
+        ));
     }
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|source| InstallError::Read {
+        path: dir.to_path_buf(),
+        source,
+    })?;
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
@@ -288,37 +347,43 @@ fn collect_dir(
             log::warn!("{}: not a regular file; skipped", path.display());
             continue;
         }
-        let metadata =
-            std::fs::metadata(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let metadata = std::fs::metadata(&path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         if metadata.len() > MAX_FILE_BYTES as u64 {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "{} is larger than {} MiB",
                 relative.display(),
                 MAX_FILE_BYTES / (1024 * 1024)
-            ));
+            )));
         }
         *total = total.saturating_add(metadata.len() as usize);
         if *total > MAX_TOTAL_BYTES {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "the package is larger than {} MiB",
                 MAX_TOTAL_BYTES / (1024 * 1024)
-            ));
+            )));
         }
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = std::fs::read(&path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         files.push(StagedFile {
             path: relative.to_path_buf(),
             bytes,
         });
         if files.len() > MAX_FILES {
-            return Err(format!("the package holds more than {MAX_FILES} files"));
+            return Err(InstallError::Limit(format!(
+                "the package holds more than {MAX_FILES} files"
+            )));
         }
     }
     Ok(())
 }
 
 /// Read whatever a file picker returned: a `.zip`, a directory, or one script.
-pub fn stage_path(path: &Path) -> Result<StagedPackage, String> {
+pub fn stage_path(path: &Path) -> Result<StagedPackage, InstallError> {
     if path.is_dir() {
         return stage_dir(path);
     }
@@ -327,27 +392,36 @@ pub fn stage_path(path: &Path) -> Result<StagedPackage, String> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let bytes = if is_zip_source(&name) {
-        let metadata =
-            std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let metadata = std::fs::metadata(path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         if metadata.len() > MAX_TOTAL_BYTES as u64 {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "the archive is larger than {} MiB",
                 MAX_TOTAL_BYTES / (1024 * 1024)
-            ));
+            )));
         }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         return stage_zip(&bytes);
     } else {
-        let metadata =
-            std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let metadata = std::fs::metadata(path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         if metadata.len() > crate::url::MAX_PLUGIN_BYTES as u64 {
-            return Err(format!(
+            return Err(InstallError::Limit(format!(
                 "the file is larger than {} bytes",
                 crate::url::MAX_PLUGIN_BYTES
-            ));
+            )));
         }
-        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        std::fs::read(path).map_err(|source| InstallError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?
     };
     Ok(StagedPackage {
         root: None,
@@ -394,19 +468,19 @@ pub fn write_package(
     name: &str,
     files: &[StagedFile],
     replace: bool,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, InstallError> {
     if !valid_package_name(name) {
-        return Err(format!("invalid package name {name:?}"));
+        return Err(InstallError::Path(format!("invalid package name {name:?}")));
     }
     if files.is_empty() {
-        return Err("the package has no files".to_string());
+        return Err(InstallError::Path("the package has no files".to_string()));
     }
     crate::fsutil::create_private_dir(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        .map_err(|e| InstallError::Move(format!("cannot create {}: {e}", dir.display())))?;
     let _installing = install_lock();
     let target = dir.join(name);
     if target.exists() && !replace {
-        return Err(format!("plugin already exists: {}", target.display()));
+        return Err(InstallError::NameTaken(target.clone()));
     }
     static STAGE: AtomicU64 = AtomicU64::new(0);
     let staging = dir.join(format!(
@@ -427,7 +501,7 @@ pub fn write_package(
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("cannot stage {name}: {e}"));
+        return Err(InstallError::Move(format!("cannot stage {name}: {e}")));
     }
     // `rename` does not replace a directory, so an accepted replacement is
     // removed first: the reader has seen that it will be replaced.
@@ -439,12 +513,15 @@ pub fn write_package(
         };
         if let Err(e) = removed {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(format!("cannot replace {}: {e}", target.display()));
+            return Err(InstallError::Move(format!(
+                "cannot replace {}: {e}",
+                target.display()
+            )));
         }
     }
     if let Err(e) = std::fs::rename(&staging, &target) {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("cannot install {name}: {e}"));
+        return Err(InstallError::Move(format!("cannot install {name}: {e}")));
     }
     if let Some(entry) = crate::plugin::bundle_entry(&target) {
         crate::plugin::prepare_executable(&entry, true);

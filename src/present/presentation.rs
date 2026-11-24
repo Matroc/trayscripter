@@ -1372,6 +1372,18 @@ impl Presentation {
         }
     }
 
+    /// The signature of a plugin's menu as it is now, for the control server:
+    /// a menu process compares it with the rows it already shows and skips the
+    /// rebuild when they agree.
+    pub fn menu_signature_for(
+        &self,
+        host: &PluginHost,
+        control_available: bool,
+        index: usize,
+    ) -> u64 {
+        self.menu_signature(host, control_available, index)
+    }
+
     /// The signature of a plugin's menu as it is now.
     fn menu_signature(&self, host: &PluginHost, control_available: bool, index: usize) -> u64 {
         menu::plugin_menu_signature(

@@ -541,14 +541,56 @@ fn parse_interval_component(component: &str) -> Option<Duration> {
     value.checked_mul(millis).map(Duration::from_millis)
 }
 
+/// Why a plugin's file could not be read, renamed, or shown as source.
+///
+/// One variant per sentence the settings page shows; the text is unchanged.
+#[derive(Debug)]
+pub enum PluginError {
+    /// The file could not be read at all.
+    Read {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The file is not text, so there is no source to show.
+    NotText(std::path::PathBuf),
+    /// A name the edit form offered is not a file name.
+    InvalidName(String),
+    /// An interval the edit form offered is not one of the accepted spellings.
+    InvalidInterval(String),
+    /// A plugin with that name is already there.
+    Exists(std::path::PathBuf),
+    /// The rename itself failed.
+    Rename(String),
+}
+
+impl std::fmt::Display for PluginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::NotText(path) => write!(f, "{} is not text", path.display()),
+            Self::InvalidName(name) => write!(f, "invalid plugin name {name:?}"),
+            Self::InvalidInterval(interval) => write!(
+                f,
+                "invalid interval {interval:?}: use 500ms, 30s, 1m, 1h or 1d"
+            ),
+            Self::Exists(path) => write!(f, "plugin already exists: {}", path.display()),
+            Self::Rename(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PluginError {}
+
 /// The plugin's own source text, for the Source tab.
 ///
 /// Bounded like the metadata read, and only text: a binary plugin has no source
 /// to show and is reported instead.
-pub fn source_text(path: &Path, limit: usize) -> Result<(String, bool), String> {
-    let (bytes, truncated) =
-        read_capped(path, limit).ok_or_else(|| format!("cannot read {}", path.display()))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not text", path.display()))?;
+pub fn source_text(path: &Path, limit: usize) -> Result<(String, bool), PluginError> {
+    let (bytes, truncated) = read_capped(path, limit).ok_or_else(|| PluginError::Read {
+        path: path.to_path_buf(),
+        source: std::io::Error::other("no readable bytes"),
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| PluginError::NotText(path.to_path_buf()))?;
     Ok((text, truncated))
 }
 
@@ -633,8 +675,9 @@ pub fn apply_edit(
     interval: &str,
     enabled: bool,
     plugin_dirs: &[PathBuf],
-) -> Result<PathBuf, String> {
-    ensure_inside(path, plugin_dirs, "modify").map_err(|e| format!("{e:#}"))?;
+) -> Result<PathBuf, PluginError> {
+    ensure_inside(path, plugin_dirs, "modify")
+        .map_err(|e| PluginError::Rename(format!("{e:#}")))?;
     let name = name.trim();
     if name.is_empty()
         || name.starts_with('.')
@@ -645,13 +688,11 @@ pub fn apply_edit(
         || name.ends_with(".off")
         || name.ends_with(".disabled")
     {
-        return Err(format!("invalid plugin name {name:?}"));
+        return Err(PluginError::InvalidName(name.to_string()));
     }
     let interval = interval.trim();
     if !interval.is_empty() && parse_interval_component(interval).is_none() {
-        return Err(format!(
-            "invalid interval {interval:?}: use 500ms, 30s, 1m, 1h or 1d"
-        ));
+        return Err(PluginError::InvalidInterval(interval.to_string()));
     }
     let file = path
         .file_name()
@@ -687,14 +728,14 @@ pub fn apply_edit(
         return Ok(path.to_path_buf());
     }
     if target.exists() {
-        return Err(format!("plugin already exists: {}", target.display()));
+        return Err(PluginError::Exists(target.clone()));
     }
     std::fs::rename(path, &target).map_err(|e| {
-        format!(
+        PluginError::Rename(format!(
             "cannot rename {} to {}: {e}",
             path.display(),
             target.display()
-        )
+        ))
     })?;
     Ok(target)
 }

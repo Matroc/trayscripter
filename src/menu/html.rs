@@ -117,7 +117,7 @@ pub fn document(
         "<html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head>\
          <body class=\"{}\" style=\"{}\"><div class=\"shade\" id=\"menu-shade\">\
          <div class=\"surface\"></div></div>\
-         <div class=\"panel root\" id=\"menu\"{}>{}</div>\
+         <div class=\"panel root\" id=\"menu\" role=\"menu\"{}>{}</div>\
          <script>{}</script></body></html>",
         escape(plugin.name()),
         if opaque {
@@ -224,7 +224,7 @@ fn render_rows(
 ) {
     for node in nodes {
         match node {
-            MenuNode::Separator => html.push_str("<div class=\"sep\"></div>"),
+            MenuNode::Separator => html.push_str("<div class=\"sep\" role=\"separator\"></div>"),
             MenuNode::Entry(entry) => entry_html(entry, theme, scale, lead, html),
             MenuNode::Submenu(submenu) => {
                 let id = format!("panel{}", *counter);
@@ -260,6 +260,7 @@ fn render_rows(
                 if !style.is_empty() {
                     html.push_str(&format!(" style=\"{style}\""));
                 }
+                html.push_str(" role=\"menuitem\" tabindex=\"-1\" aria-haspopup=\"menu\"");
                 html.push('>');
                 // A submenu row is never checked, so its picture is the column's
                 // only occupant when the panel has one.
@@ -290,7 +291,9 @@ fn render_rows(
                 } else {
                     ("panel", id.as_str())
                 };
-                html.push_str(&format!("<div class=\"{class}\" id=\"{target}\" hidden>"));
+                html.push_str(&format!(
+                    "<div class=\"{class}\" id=\"{target}\" hidden role=\"menu\">"
+                ));
                 if submenu.view.fold {
                     // Drawn inside this panel, so it shares this panel's column.
                     render_rows(
@@ -346,6 +349,12 @@ fn entry_html(entry: &MenuEntry, theme: Theme, scale: f32, lead: bool, html: &mu
     let style_attribute = row_style(view, theme);
     if !style_attribute.is_empty() {
         html.push_str(&format!(" style=\"{style_attribute}\""));
+    }
+    // The roles are last, so the attributes before them stay the ones the rest
+    // of the page and the tests select by (`data-id`, `data-panel`).
+    html.push_str(" role=\"menuitem\" tabindex=\"-1\"");
+    if !view.enabled {
+        html.push_str(" aria-disabled=\"true\"");
     }
     html.push('>');
     let mut picture = String::new();
@@ -696,7 +705,7 @@ fn css(font_px: f32, shadow: bool) -> String {
          border:1px solid var(--edge);border-radius:.54em;background:var(--bg);{shadow}}}\
          .row{{display:flex;align-items:center;gap:.62em;min-height:2.15em;\
          padding:0 .77em;white-space:nowrap;cursor:default}}\
-         .row:hover,.row.open{{background:var(--accent);color:#fff}}\
+         .row:hover,.row.open,.row:focus{{background:var(--accent);color:#fff;outline:none}}\
          .row.disabled{{opacity:.45}}\
          .row.disabled:hover{{background:none;color:var(--fg)}}\
          .row[hidden]{{display:none}}\
@@ -724,6 +733,11 @@ fn css(font_px: f32, shadow: bool) -> String {
 /// pointer moving from a row into its panel never leaves the menu, and there is
 /// no cross-window event to lose. Positioning is done here, where the rendered
 /// size is known.
+/// The navigation helpers, exactly as `tests/page/nav.test.mjs` imports them.
+fn navigation() -> String {
+    include_str!("../../assets/menu/nav.mjs").replace("export ", "")
+}
+
 fn script(damage: bool) -> String {
     let mut base = "const post=(m)=>{location.href='trayscripter://message/'+\
      encodeURIComponent(JSON.stringify(m));};\
@@ -796,6 +810,46 @@ fn script(damage: bool) -> String {
      document.addEventListener('keydown',(e)=>{if(e.key==='Alt'){e.preventDefault();optionMode(true);}});\
      document.addEventListener('keyup',(e)=>{if(e.key==='Alt')optionMode(false);});\
      window.addEventListener('blur',()=>optionMode(false));\
+     /* Keyboard navigation. Focus moves between the rows a panel can reach,
+        and the row holding focus is the one Enter activates: the tab order
+        never enters a panel, so the arrows are the only way in. */\
+     const NAV_KEYS=['ArrowDown','ArrowUp','Home','End','ArrowRight','ArrowLeft','Enter',' ','Escape','Tab'];\
+     const focusRow=(row)=>{if(!row)return;\
+     root.querySelectorAll('.row[tabindex=\"0\"]').forEach((other)=>{if(other!==row)other.tabIndex=-1;});\
+     row.tabIndex=0;row.focus({preventScroll:true});};\
+     const focusedRow=()=>document.activeElement&&document.activeElement.closest?\
+     document.activeElement.closest('.row'):null;\
+     const panelOf=(row)=>row?row.parentElement:null;\
+     const openFor=(row)=>{if(row.classList.contains('fold')){toggleFold(row);return;}\
+     if(row.dataset.panel&&!row.classList.contains('disabled'))openAt(row);};\
+     /* The panel a row opens is its next sibling. */\
+     const panelBelongingTo=(row)=>{const next=row?row.nextElementSibling:null;\
+     return next&&next.classList&&(next.classList.contains('panel')\
+     ||next.classList.contains('folded'))?next:null;};\
+     document.addEventListener('keydown',(e)=>{if(!NAV_KEYS.includes(e.key))return;\
+     if(e.key==='Escape'||e.key==='Tab'){e.preventDefault();post({close:true});return;}\
+     const current=focusedRow();\
+     const panel=(current&&panelOf(current))||root;\
+     if(e.key==='ArrowDown'){e.preventDefault();focusRow(nextRow(panel,current,1));return;}\
+     if(e.key==='ArrowUp'){e.preventDefault();focusRow(nextRow(panel,current,-1));return;}\
+     if(e.key==='Home'){e.preventDefault();focusRow(firstRow(panel));return;}\
+     if(e.key==='End'){e.preventDefault();focusRow(lastRow(panel));return;}\
+     if(e.key==='ArrowRight'){e.preventDefault();if(!current)return;\
+     openFor(current);const opened=panelBelongingTo(current);\
+     if(opened)setTimeout(()=>focusRow(firstRow(opened)),0);return;}\
+     if(e.key==='ArrowLeft'){e.preventDefault();\
+     if(panel!==root){hide(panel);const owner=parentRow(panel);focusRow(owner);}return;}\
+     if(e.key==='Enter'||e.key===' '){e.preventDefault();\
+     if(!current)return;\
+     if(current.dataset.panel||current.classList.contains('fold')){openFor(current);return;}\
+     if(current.classList.contains('sub')){openAt(current);return;}\
+     if(current.dataset.id){post({activate:current.getAttribute('data-id')});return;}\
+     current.click();}});\
+     /* Focus follows the pointer, so the keyboard continues from wherever the\
+        mouse left it. */\
+     document.addEventListener('mouseover',(e)=>{const row=e.target.closest('.row');\
+     if(row&&row.closest('.panel'))focusRow(row);});\
+     focusRow(firstRow(root));\
      placeRoot();\
      /* Layout can still settle after the script runs (a surface gets its\
         size, fonts finish loading): place again rather than showing an\
@@ -837,6 +891,9 @@ fn script(damage: bool) -> String {
         fullscreen, a panel moving): place the menu again when it does. */\
      document.addEventListener('resize',()=>placeRoot());"
         .to_string();
+    // The pure navigation helpers, the same file the node test imports.
+    base.push_str(&navigation());
+    base.push('\n');
     if !damage {
         return base;
     }
@@ -1024,6 +1081,11 @@ mod tests {
         );
         assert!(
             transparent_page.contains("background:transparent"),
+            "{transparent_page}"
+        );
+        // The root panel is a menu to the keyboard and a screen reader.
+        assert!(
+            transparent_page.contains("id=\"menu\" role=\"menu\""),
             "{transparent_page}"
         );
         // The same document drawn on a surface that cannot composite the
@@ -1301,19 +1363,19 @@ mod tests {
             });
         });
         let alone = rendered_compact(std::slice::from_ref(&sized));
-        assert!(
-            alone.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
-            "{alone}"
-        );
+        assert!(alone.contains("data-id=\"p:0\""), "{alone}");
+        assert!(alone.contains("role=\"menuitem\""), "{alone}");
+        assert!(alone.contains("<img class=\"icon\""), "{alone}");
         assert!(!alone.contains("class=\"text\""), "no empty label: {alone}");
 
         // In a panel that keeps its column (a checked sibling), the picture
         // still spans rather than sitting after an empty slot.
         let with_check = rendered(&[checking(entry(Some("p:1"), "plain", true)), sized]);
-        assert!(
-            with_check.contains("<div class=\"row\" data-id=\"p:0\"><img class=\"icon\""),
-            "{with_check}"
-        );
+        let spanning = with_check
+            .split("data-id=\"p:0\"")
+            .nth(1)
+            .expect("the sized row is there");
+        assert!(spanning.contains("<img class=\"icon\""), "{with_check}");
     }
 
     /// A symbol the line enlarged with `sfsize` or `sfconfig` keeps its own size
@@ -1439,6 +1501,29 @@ mod tests {
         );
     }
 
+    /// The page is a menu to assistive technology and to the keyboard: panels
+    /// are menus, rows are menu items, separators are separators, and the arrow
+    /// keys need a focus target that does not come from the tab order.
+    #[test]
+    fn the_page_is_a_menu_for_the_keyboard_and_a_screen_reader() {
+        let html = rendered(&[
+            entry(Some("a:1"), "One", true),
+            submenu("Group", vec![entry(Some("a:2"), "Child", true)]),
+            entry(None, "Off", false),
+        ]);
+        assert!(html.contains("role=\"menuitem\" tabindex=\"-1\""), "{html}");
+        assert!(
+            html.contains("role=\"menuitem\" tabindex=\"-1\" aria-haspopup=\"menu\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("role=\"menuitem\" tabindex=\"-1\" aria-disabled=\"true\""),
+            "{html}"
+        );
+        let separators = rendered(&[entry(Some("a:1"), "One", true), MenuNode::Separator]);
+        assert!(separators.contains("role=\"separator\""), "{separators}");
+    }
+
     #[test]
     fn a_submenu_is_a_panel_inside_its_row() {
         let nodes = vec![
@@ -1453,7 +1538,7 @@ mod tests {
             "{html}"
         );
         assert!(
-            html.contains("<div class=\"panel\" id=\"panel0\" hidden>"),
+            html.contains("id=\"panel0\" hidden role=\"menu\""),
             "{html}"
         );
         assert!(html.contains("Child"), "{html}");

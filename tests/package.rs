@@ -102,32 +102,42 @@ fn platform_junk_is_skipped() {
 
 #[test]
 fn hostile_archives_are_refused_with_a_sentence() {
+    // The kind is what a caller acts on; the sentence is what the page shows.
+
     let escaping = zip_bytes(&[("../evil.sh", b"x")]);
     assert_eq!(
-        package::stage_zip(&escaping).unwrap_err(),
+        package::stage_zip(&escaping).unwrap_err().to_string(),
         "the archive has a path that escapes the package"
     );
     let absolute = zip_bytes(&[("/etc/passwd", b"x")]);
     assert_eq!(
-        package::stage_zip(&absolute).unwrap_err(),
+        package::stage_zip(&absolute).unwrap_err().to_string(),
         "the archive has a path that escapes the package"
     );
     let drive = zip_bytes(&[("C:/Windows/x", b"x")]);
     assert_eq!(
-        package::stage_zip(&drive).unwrap_err(),
+        package::stage_zip(&drive).unwrap_err().to_string(),
         "the archive has a path that escapes the package"
     );
     let mut link = zip_bytes(&[("plugin.sh", b"target")]);
     as_symlink(&mut link);
     assert_eq!(
-        package::stage_zip(&link).unwrap_err(),
+        package::stage_zip(&link).unwrap_err().to_string(),
         "the archive has a symbolic link"
     );
     let empty = zip_bytes(&[("readme.txt", b"no entry")]);
     assert_eq!(
-        package::stage_zip(&empty).unwrap_err(),
+        package::stage_zip(&empty).unwrap_err().to_string(),
         "the archive has no plugin.* entry"
     );
+    assert!(matches!(
+        package::stage_zip(&escaping).unwrap_err(),
+        package::InstallError::Path(_)
+    ));
+    assert!(matches!(
+        package::stage_zip(&link).unwrap_err(),
+        package::InstallError::Archive(_)
+    ));
 }
 
 #[test]
@@ -137,7 +147,7 @@ fn the_caps_are_refused_rather_than_truncated() {
         .collect();
     let bytes = zip_owned(many);
     assert_eq!(
-        package::stage_zip(&bytes).unwrap_err(),
+        package::stage_zip(&bytes).unwrap_err().to_string(),
         format!("the archive holds more than {} files", package::MAX_FILES)
     );
 
@@ -145,6 +155,7 @@ fn the_caps_are_refused_rather_than_truncated() {
     let huge = vec![0u8; package::MAX_TOTAL_BYTES + 1];
     assert!(package::stage_zip(&huge)
         .unwrap_err()
+        .to_string()
         .contains("larger than"));
 }
 
@@ -155,7 +166,7 @@ fn a_directory_needs_an_entry_and_keeps_its_name() {
     std::fs::create_dir_all(&without).unwrap();
     std::fs::write(without.join("helper.sh"), "#!/bin/sh\n").unwrap();
     assert_eq!(
-        package::stage_dir(&without).unwrap_err(),
+        package::stage_dir(&without).unwrap_err().to_string(),
         "the directory has no plugin.* entry"
     );
 
@@ -192,7 +203,10 @@ fn a_picked_path_is_staged_by_what_it_is() {
 
     let beyond = root.join("huge.sh");
     std::fs::write(&beyond, vec![b'x'; trayscripter::url::MAX_PLUGIN_BYTES + 1]).unwrap();
-    assert!(package::stage_path(&beyond).unwrap_err().contains("larger"));
+    assert!(package::stage_path(&beyond)
+        .unwrap_err()
+        .to_string()
+        .contains("larger"));
 }
 
 #[test]
@@ -216,7 +230,14 @@ fn writing_a_package_refuses_a_taken_name_unless_replacing() {
     }
 
     let error = package::write_package(&root, "fx", &files, false).unwrap_err();
-    assert!(error.contains("plugin already exists"), "{error}");
+    assert!(
+        matches!(error, package::InstallError::NameTaken(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("plugin already exists"),
+        "{error}"
+    );
 
     let replaced = vec![StagedFile {
         path: std::path::PathBuf::from("plugin.sh"),

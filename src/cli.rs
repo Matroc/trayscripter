@@ -23,6 +23,8 @@ pub struct Args {
     pub webvieww: Option<f64>,
     pub webviewh: Option<f64>,
     pub zoom: Option<f64>,
+    /// Print the generated reference tables and exit.
+    pub dump_docs: bool,
     pub render_settings: bool,
     /// Ask the running instance to open its configuration window.
     pub open_settings: bool,
@@ -87,6 +89,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         webvieww: None,
         webviewh: None,
         zoom: None,
+        dump_docs: false,
         render_settings: false,
         open_settings: false,
         trigger: None,
@@ -113,6 +116,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 parsed.render_menu = Some(PathBuf::from(value(&mut args, "--render-menu")?))
             }
             "--out" => parsed.out = Some(PathBuf::from(value(&mut args, "--out")?)),
+            "--dump-docs" => parsed.dump_docs = true,
             "--webview" => parsed.webview = Some(value(&mut args, "--webview")?),
             "--webvieww" => {
                 parsed.webvieww = Some(number(&mut args, "--webvieww")?);
@@ -160,6 +164,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         ("--render-tray", parsed.render_tray.is_some()),
         ("--render-menu", parsed.render_menu.is_some()),
         ("--webview", parsed.webview.is_some()),
+        ("--dump-docs", parsed.dump_docs),
     ]
     .into_iter()
     .filter_map(|(flag, set)| set.then_some(flag))
@@ -196,7 +201,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         && (parsed.dump.is_some()
             || parsed.render_tray.is_some()
             || parsed.render_menu.is_some()
-            || parsed.webview.is_some())
+            || parsed.webview.is_some()
+            || parsed.dump_docs)
     {
         bail!("--render-settings cannot be combined with --dump, --render-tray, --render-menu or --webview");
     }
@@ -235,6 +241,10 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
             crate::webview::parse_zoom(&args.zoom.unwrap_or(1.0).to_string()),
             config.webview_devtools,
         );
+    }
+    if args.dump_docs {
+        print!("{}", crate::params::render::all());
+        return Ok(());
     }
     if let Some(path) = &args.render_menu {
         let plugin = plugin::load_one(path, config)?;

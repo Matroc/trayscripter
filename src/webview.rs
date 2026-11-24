@@ -1867,16 +1867,22 @@ mod menu_process {
         let plugin = plugin.clone();
         let webview = std::rc::Rc::clone(&page);
         let engine_for_rows = engine_widget.clone();
-        let mut applied = String::new();
+        // The signature of the rows on screen: 0 before the first update.
+        let mut applied: u64 = 0;
         gtk::glib::timeout_add_local(std::time::Duration::from_millis(700), move || {
             let rows = crate::control::send(
                 &endpoint,
                 &crate::control::ControlRequest::MenuRows {
                     plugin: plugin.clone(),
+                    applied,
                 },
             );
             match rows {
-                Ok(crate::control::ControlResponse::Rows { rows, dark }) if rows != applied => {
+                Ok(crate::control::ControlResponse::Rows {
+                    rows,
+                    dark,
+                    signature,
+                }) => {
                     let quoted = serde_json::to_string(&rows).unwrap_or_default();
                     let class = if dark {
                         "trayscripter-dark"
@@ -1894,7 +1900,7 @@ mod menu_process {
                             // them. New rows are new pixels, and an X11 surface
                             // under a compositor shows only what it is told to
                             // damage.
-                            applied = rows;
+                            applied = signature;
                             use gtk::prelude::WidgetExt;
                             engine_for_rows.queue_draw();
                         }
@@ -1903,6 +1909,9 @@ mod menu_process {
                         Err(e) => log::warn!("menu process: cannot update the rows: {e}"),
                     }
                 }
+                // The tray answered with the signature it was given: the rows
+                // on screen are current, and nothing is rebuilt or evaluated.
+                Ok(crate::control::ControlResponse::RowsUnchanged) => {}
                 Ok(crate::control::ControlResponse::Error { message }) => {
                     log::warn!("menu process: the tray refused the rows: {message}");
                 }

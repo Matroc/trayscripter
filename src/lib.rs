@@ -23,6 +23,7 @@ pub mod metadata;
 pub mod model;
 pub mod notify;
 pub mod package;
+pub mod params;
 pub mod parse;
 pub mod platform;
 pub mod plugin;

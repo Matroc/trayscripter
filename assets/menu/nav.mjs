@@ -1,0 +1,58 @@
+// Keyboard navigation for the rich menu.
+//
+// The functions are pure: a list of rows, a current row, a step. The page keeps
+// the focus itself (`focus({preventScroll:true})` and the `tabindex` swap), and
+// `tests/page/nav.test.mjs` checks the arithmetic without a browser.
+//
+// The page inlines this file (minus the `export ` keywords) into the menu
+// document, so a function added here is available there with the same body.
+
+/** The rows of one panel that the keyboard may reach, in drawing order. */
+export function reachable(rows) {
+  return Array.from(rows || []).filter((row) => {
+    if (!row || row.hidden) return false;
+    if (row.classList && row.classList.contains("disabled")) return false;
+    return true;
+  });
+}
+
+/** The first reachable row of a panel, or null. */
+export function firstRow(panel) {
+  if (!panel || !panel.querySelectorAll) return null;
+  const rows = reachable(panel.querySelectorAll(":scope > .row"));
+  return rows.length ? rows[0] : null;
+}
+
+/** The last reachable row of a panel, or null. */
+export function lastRow(panel) {
+  if (!panel || !panel.querySelectorAll) return null;
+  const rows = reachable(panel.querySelectorAll(":scope > .row"));
+  return rows.length ? rows[rows.length - 1] : null;
+}
+
+/**
+ * The row `step` places from `current`, wrapping at the ends.
+ *
+ * `current` may be null, which answers the first (or last) row: that is what
+ * opening a panel and pressing the arrow key twice in a row both need.
+ */
+export function nextRow(panel, current, step) {
+  const rows = panel && panel.querySelectorAll
+    ? reachable(panel.querySelectorAll(":scope > .row"))
+    : [];
+  if (!rows.length) return null;
+  const at = rows.indexOf(current);
+  if (at < 0) return step < 0 ? rows[rows.length - 1] : rows[0];
+  const moved = (at + step) % rows.length;
+  return rows[moved < 0 ? moved + rows.length : moved];
+}
+
+/**
+ * The row that owns `panel`: a submenu's row is the panel's previous sibling,
+ * which is the one that opened it.
+ */
+export function parentRow(panel) {
+  if (!panel || !panel.previousElementSibling) return null;
+  const row = panel.previousElementSibling;
+  return row.classList && row.classList.contains("row") ? row : null;
+}

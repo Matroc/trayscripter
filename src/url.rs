@@ -103,9 +103,45 @@ pub enum EphemeralBody {
     Url(String),
 }
 
+/// Why a `trayscripter://` command was refused, a download failed, or the
+/// scheme could not be registered.
+///
+/// The variants are the classes a caller can act on — a bad URL, a failed
+/// download, a desktop integration that did not work — and each carries the
+/// sentence the UI shows, unchanged from when it was built inline.
+#[derive(Debug)]
+pub enum UrlError {
+    /// The URL or one of its parameters is not one this program accepts.
+    Parse(String),
+    /// A download failed, or the result was larger than allowed.
+    Download(String),
+    /// Writing, removing or registering the desktop entry failed.
+    Scheme(String),
+    /// The desktop entry could not be read or written.
+    File {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for UrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(message) | Self::Download(message) | Self::Scheme(message) => {
+                f.write_str(message)
+            }
+            Self::File { path, source } => {
+                write!(f, "cannot read or write {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for UrlError {}
+
 /// Parse `trayscripter://<verb>?<query>` into a command.
-pub fn parse(url: &str) -> Result<Command, String> {
-    let malformed = || format!("not a trayscripter:// url: {url}");
+pub fn parse(url: &str) -> Result<Command, UrlError> {
+    let malformed = || UrlError::Parse(format!("not a trayscripter:// url: {url}"));
     let rest = url
         .split_once(':')
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("trayscripter"))
@@ -132,21 +168,22 @@ pub fn parse(url: &str) -> Result<Command, String> {
         "addplugin" => add_plugin(&params),
         "notify" => Ok(Command::Notify(notification(&params))),
         "setephemeralplugin" => set_ephemeral_plugin(&params),
-        other => Err(format!("unknown url command: {other}")),
+        other => Err(UrlError::Parse(format!("unknown url command: {other}"))),
     }
 }
 
-fn refresh_plugin(params: &Params) -> Result<Command, String> {
+fn refresh_plugin(params: &Params) -> Result<Command, UrlError> {
     let name = params.non_empty("name");
     let index = match params.non_empty("index") {
-        Some(raw) => Some(
-            raw.parse::<usize>()
-                .map_err(|_| format!("refreshplugin index is not a number: {raw:?}"))?,
-        ),
+        Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+            UrlError::Parse(format!("refreshplugin index is not a number: {raw:?}"))
+        })?),
         None => None,
     };
     if name.is_none() && index.is_none() {
-        return Err("refreshplugin needs ?name= or ?index=".to_string());
+        return Err(UrlError::Parse(
+            "refreshplugin needs ?name= or ?index=".to_string(),
+        ));
     }
     let env = params
         .map
@@ -170,21 +207,27 @@ fn refresh_plugin(params: &Params) -> Result<Command, String> {
     Ok(Command::RefreshPlugin { name, index, env })
 }
 
-fn set_plugin_enabled(params: &Params, verb: &str, state: Option<bool>) -> Result<Command, String> {
+fn set_plugin_enabled(
+    params: &Params,
+    verb: &str,
+    state: Option<bool>,
+) -> Result<Command, UrlError> {
     let name = params
         .non_empty("name")
-        .ok_or_else(|| format!("{verb} needs ?name="))?;
+        .ok_or_else(|| UrlError::Parse(format!("{verb} needs ?name=")))?;
     Ok(Command::SetPluginEnabled { name, state })
 }
 
 /// Most files one `addplugin` URL may name.
 const MAX_SOURCES: usize = 32;
 
-fn add_plugin(params: &Params) -> Result<Command, String> {
+fn add_plugin(params: &Params) -> Result<Command, UrlError> {
     let src = params.non_empty("src");
     let content = params.non_empty("content");
     if src.is_some() && content.is_some() {
-        return Err("addplugin takes ?src= or ?name=&content=, not both".to_string());
+        return Err(UrlError::Parse(
+            "addplugin takes ?src= or ?name=&content=, not both".to_string(),
+        ));
     }
     // `src1`, `src2`, … are the files of one package, ordered by their number
     // and not by the order the query string happens to carry them.
@@ -202,25 +245,35 @@ fn add_plugin(params: &Params) -> Result<Command, String> {
     numbered.sort_by_key(|(number, _)| *number);
 
     if src.is_some() && !numbered.is_empty() {
-        return Err("addplugin takes ?src= or ?src1…?srcN=, not all".to_string());
+        return Err(UrlError::Parse(
+            "addplugin takes ?src= or ?src1…?srcN=, not all".to_string(),
+        ));
     }
     if !numbered.is_empty() {
         if content.is_some() {
-            return Err("addplugin takes ?content= or ?src1…?srcN=, not all".to_string());
+            return Err(UrlError::Parse(
+                "addplugin takes ?content= or ?src1…?srcN=, not all".to_string(),
+            ));
         }
         if numbered.len() > MAX_SOURCES {
-            return Err(format!("addplugin takes at most {MAX_SOURCES} sources"));
+            return Err(UrlError::Parse(format!(
+                "addplugin takes at most {MAX_SOURCES} sources"
+            )));
         }
         let mut seen: Vec<String> = Vec::new();
         let mut sources = Vec::with_capacity(numbered.len());
         for (_, raw) in numbered {
             let raw = raw.trim().to_string();
             if !is_http_url(&raw) {
-                return Err("addplugin needs ?src=http(s)://…".to_string());
+                return Err(UrlError::Parse(
+                    "addplugin needs ?src=http(s)://…".to_string(),
+                ));
             }
             let name = name_from_url(&raw);
             if seen.contains(&name) {
-                return Err("two sources name the same file".to_string());
+                return Err(UrlError::Parse(
+                    "two sources name the same file".to_string(),
+                ));
             }
             seen.push(name);
             sources.push(raw);
@@ -232,7 +285,9 @@ fn add_plugin(params: &Params) -> Result<Command, String> {
     }
     if let Some(src) = src {
         if !is_http_url(&src) {
-            return Err("addplugin needs ?src=http(s)://…".to_string());
+            return Err(UrlError::Parse(
+                "addplugin needs ?src=http(s)://…".to_string(),
+            ));
         }
         return Ok(Command::AddPlugin {
             name: params.non_empty("name"),
@@ -242,19 +297,23 @@ fn add_plugin(params: &Params) -> Result<Command, String> {
     if let Some(content) = content {
         let name = params
             .non_empty("name")
-            .ok_or_else(|| "addplugin with content needs ?name=".to_string())?;
+            .ok_or_else(|| UrlError::Parse("addplugin with content needs ?name=".to_string()))?;
         if !valid_name(&name) {
-            return Err(format!("invalid plugin name {name:?}"));
+            return Err(UrlError::Parse(format!("invalid plugin name {name:?}")));
         }
         if content.len() > MAX_PLUGIN_BYTES {
-            return Err(format!("content is larger than {MAX_PLUGIN_BYTES} bytes"));
+            return Err(UrlError::Download(format!(
+                "content is larger than {MAX_PLUGIN_BYTES} bytes"
+            )));
         }
         return Ok(Command::AddPlugin {
             name: Some(name),
             sources: PluginSources::Single(PluginSource::Content(content)),
         });
     }
-    Err("addplugin needs ?src=http(s)://… or ?name=&content=".to_string())
+    Err(UrlError::Parse(
+        "addplugin needs ?src=http(s)://… or ?name=&content=".to_string(),
+    ))
 }
 
 fn notification(params: &Params) -> Notification {
@@ -281,34 +340,44 @@ fn notification(params: &Params) -> Notification {
     }
 }
 
-fn set_ephemeral_plugin(params: &Params) -> Result<Command, String> {
+fn set_ephemeral_plugin(params: &Params) -> Result<Command, UrlError> {
     let name = params
         .non_empty("name")
-        .ok_or_else(|| "setephemeralplugin needs ?name=".to_string())?;
+        .ok_or_else(|| UrlError::Parse("setephemeralplugin needs ?name=".to_string()))?;
     if !valid_name(&name) {
-        return Err(format!("invalid ephemeral plugin name {name:?}"));
+        return Err(UrlError::Parse(format!(
+            "invalid ephemeral plugin name {name:?}"
+        )));
     }
     let content = params.non_empty("content");
     let src = params.get("src");
     if content.is_some() && src.is_some_and(|src| !src.trim().is_empty()) {
-        return Err("setephemeralplugin takes ?content= or ?src=, not both".to_string());
+        return Err(UrlError::Parse(
+            "setephemeralplugin takes ?content= or ?src=, not both".to_string(),
+        ));
     }
     let body = match src {
         Some(src) => {
             if !is_http_url(src.trim()) {
-                return Err("setephemeralplugin needs ?src=http(s)://…".to_string());
+                return Err(UrlError::Parse(
+                    "setephemeralplugin needs ?src=http(s)://…".to_string(),
+                ));
             }
             // An ephemeral plugin is written as one file and removed when the
             // tray stops, so a package has nowhere to live.
             if crate::package::is_zip_source(src.trim()) {
-                return Err("an ephemeral plugin is one file".to_string());
+                return Err(UrlError::Parse(
+                    "an ephemeral plugin is one file".to_string(),
+                ));
             }
             EphemeralBody::Url(src.trim().to_string())
         }
         None => {
             let content = content.unwrap_or_default();
             if content.len() > MAX_PLUGIN_BYTES {
-                return Err(format!("content is larger than {MAX_PLUGIN_BYTES} bytes"));
+                return Err(UrlError::Download(format!(
+                    "content is larger than {MAX_PLUGIN_BYTES} bytes"
+                )));
             }
             EphemeralBody::Content(content)
         }
@@ -486,13 +555,13 @@ fn clamp(value: &str, limit: usize) -> String {
 ///
 /// One agent per call, so a hung server cannot hold a pooled connection open
 /// behind a later command, and one global deadline bounds the whole exchange.
-pub fn download(src: &str) -> Result<Vec<u8>, String> {
+pub fn download(src: &str) -> Result<Vec<u8>, UrlError> {
     download_with_limit(src, MAX_PLUGIN_BYTES)
 }
 
 /// `download` with a caller's own cap: a package archive, or one file of a
 /// package, is allowed to be larger than a single script.
-pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, UrlError> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build();
@@ -500,13 +569,15 @@ pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, String> {
     let mut response = agent
         .get(src)
         .call()
-        .map_err(|e| format!("cannot download {src}: {e}"))?;
+        .map_err(|e| UrlError::Download(format!("cannot download {src}: {e}")))?;
     if response
         .body()
         .content_length()
         .is_some_and(|len| len > limit as u64)
     {
-        return Err(format!("the download is larger than {limit} bytes"));
+        return Err(UrlError::Download(format!(
+            "the download is larger than {limit} bytes"
+        )));
     }
     // One byte past the limit, so a body that did not announce its size is
     // caught as well.
@@ -519,14 +590,16 @@ pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, String> {
             // The reader stops with its own error at the limit, which is not a
             // read failure: say what actually happened.
             ureq::Error::BodyExceedsLimit(_) => {
-                format!("the download is larger than {limit} bytes")
+                UrlError::Download(format!("the download is larger than {limit} bytes"))
             }
-            other => format!("cannot read {src}: {other}"),
+            other => UrlError::Download(format!("cannot read {src}: {other}")),
         })?;
     // A body of exactly one byte past the limit reads to the end without an
     // error, so its length is still checked.
     if bytes.len() > limit {
-        return Err(format!("the download is larger than {limit} bytes"));
+        return Err(UrlError::Download(format!(
+            "the download is larger than {limit} bytes"
+        )));
     }
     Ok(bytes)
 }
@@ -536,17 +609,21 @@ pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, String> {
 /// The desktop finds a handler through a registration of its own; which one is
 /// platform-specific, and macOS needs a bundle rather than a flag.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn register_scheme() -> Result<(), String> {
-    let data = dirs::data_dir()
-        .ok_or_else(|| "cannot register the URL scheme: no data directory".to_string())?;
+pub fn register_scheme() -> Result<(), UrlError> {
+    let data = dirs::data_dir().ok_or_else(|| {
+        UrlError::Scheme("cannot register the URL scheme: no data directory".to_string())
+    })?;
     let dir = data.join("applications");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| UrlError::Scheme(format!("cannot create {}: {e}", dir.display())))?;
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())
-        .map_err(|e| format!("cannot find the executable: {e}"))?;
+        .map_err(|e| UrlError::Scheme(format!("cannot find the executable: {e}")))?;
     let exe = exe.to_string_lossy();
     if exe.contains('"') {
-        return Err("cannot register the URL scheme: the executable path contains a quote".into());
+        return Err(UrlError::Scheme(
+            "cannot register the URL scheme: the executable path contains a quote".to_string(),
+        ));
     }
     let desktop = dir.join(DESKTOP_FILE);
     // The home-manager module installs this entry as a store symlink, and
@@ -569,7 +646,7 @@ pub fn register_scheme() -> Result<(), String> {
         // `applications/` is predictable, so a symlink planted there must not
         // make this truncate another file.
         crate::fsutil::write_private(&desktop, body.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", desktop.display()))?;
+            .map_err(|e| UrlError::Scheme(format!("cannot write {}: {e}", desktop.display())))?;
     }
     let (associations, managed_associations) = set_association(true)?;
     update_desktop_database(&dir);
@@ -658,7 +735,7 @@ fn exec_program(exe: &str) -> String {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn set_association(
     present: bool,
-) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), String> {
+) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), UrlError> {
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     if let Some(config) = dirs::config_dir() {
         paths.push(config.join("mimeapps.list"));
@@ -667,7 +744,9 @@ fn set_association(
         paths.push(data.join("applications").join("mimeapps.list"));
     }
     if paths.is_empty() {
-        return Err("cannot locate the configuration or the data directory".to_string());
+        return Err(UrlError::Parse(
+            "cannot locate the configuration or the data directory".to_string(),
+        ));
     }
     let mut wrote = Vec::new();
     let mut managed = Vec::new();
@@ -692,9 +771,11 @@ fn set_association(
 /// entry, the association, and still no handler; writing the one line the tool
 /// would have written removes that dependency.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn set_cache_entry(present: bool) -> Result<Edited, String> {
+fn set_cache_entry(present: bool) -> Result<Edited, UrlError> {
     let Some(dir) = dirs::data_dir().map(|data| data.join("applications")) else {
-        return Err("cannot locate the data directory".to_string());
+        return Err(UrlError::Parse(
+            "cannot locate the data directory".to_string(),
+        ));
     };
     edit_shared_file(&dir.join("mimeinfo.cache"), |text| {
         cache_edit(text, present)
@@ -720,7 +801,7 @@ enum Edited {
 fn edit_shared_file(
     path: &std::path::Path,
     edit: impl FnOnce(&str) -> String,
-) -> Result<Edited, String> {
+) -> Result<Edited, UrlError> {
     let previous = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             log::debug!("{} is managed elsewhere; left alone", path.display());
@@ -728,11 +809,16 @@ fn edit_shared_file(
         }
         Ok(metadata) => Some(metadata),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Err(e) => {
+            return Err(UrlError::Scheme(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )))
+        }
     };
     let text = match &previous {
         Some(_) => std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            .map_err(|e| UrlError::Scheme(format!("cannot read {}: {e}", path.display())))?,
         None => String::new(),
     };
     let edited = edit(&text);
@@ -746,22 +832,24 @@ fn edit_shared_file(
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            .map_err(|e| UrlError::Scheme(format!("cannot create {}: {e}", parent.display())))?;
     }
     let tmp = path.with_file_name(format!(
         ".{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
     crate::fsutil::write_private(&tmp, edited.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        .map_err(|e| UrlError::Scheme(format!("cannot write {}: {e}", tmp.display())))?;
     // Every other line is the person's, so the file keeps the mode it had.
     if let Some(metadata) = &previous {
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata.permissions().mode();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("cannot set the mode of {}: {e}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+            UrlError::Scheme(format!("cannot set the mode of {}: {e}", tmp.display()))
+        })?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| UrlError::Scheme(format!("cannot write {}: {e}", path.display())))?;
     log::debug!("updated {}", path.display());
     Ok(Edited::Wrote)
 }
@@ -894,7 +982,7 @@ fn update_desktop_database(dir: &std::path::Path) {
 /// removed: a symlink or a hand-written file with the same name belongs to
 /// whoever made it.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn unregister_scheme() -> Result<(), String> {
+pub fn unregister_scheme() -> Result<(), UrlError> {
     set_association(false)?;
     let Some(data) = dirs::data_dir() else {
         log::debug!("no data directory, so there is no handler entry to remove");
@@ -905,14 +993,19 @@ pub fn unregister_scheme() -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(&desktop) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("cannot read {}: {e}", desktop.display())),
+        Err(e) => {
+            return Err(UrlError::Scheme(format!(
+                "cannot read {}: {e}",
+                desktop.display()
+            )))
+        }
     };
     if !metadata.is_file() {
         log::debug!("{} is not a regular file; left alone", desktop.display());
         return Ok(());
     }
     let body = std::fs::read_to_string(&desktop)
-        .map_err(|e| format!("cannot read {}: {e}", desktop.display()))?;
+        .map_err(|e| UrlError::Scheme(format!("cannot read {}: {e}", desktop.display())))?;
     if !body.contains(&format!("MimeType={SCHEME_TYPE};")) {
         log::debug!(
             "{} was not written by this app; left alone",
@@ -921,7 +1014,7 @@ pub fn unregister_scheme() -> Result<(), String> {
         return Ok(());
     }
     std::fs::remove_file(&desktop)
-        .map_err(|e| format!("cannot remove {}: {e}", desktop.display()))?;
+        .map_err(|e| UrlError::Scheme(format!("cannot remove {}: {e}", desktop.display())))?;
     update_desktop_database(&dir);
     set_cache_entry(false)?;
     log::info!("unregistered trayscripter:// for {}", desktop.display());
@@ -929,11 +1022,12 @@ pub fn unregister_scheme() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn register_scheme() -> Result<(), String> {
+pub fn register_scheme() -> Result<(), UrlError> {
     // Plain, not canonicalised: `canonicalize` answers with an extended-length
     // `\\?\C:\…` path, and that form is not what a registry command line or the
     // shell's own launcher accepts.
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| UrlError::Scheme(format!("cannot find the executable: {e}")))?;
     let exe = exe.to_string_lossy();
     let key = r"HKCU\Software\Classes\trayscripter";
     let command = format!("\"{exe}\" --url \"%1\"");
@@ -954,13 +1048,15 @@ pub fn register_scheme() -> Result<(), String> {
         };
         process.args(["/d", value, "/f"]);
         crate::platform::hide_console(&mut process);
-        let status = process
-            .status()
-            .map_err(|e| format!("cannot register the URL scheme: cannot run reg: {e}"))?;
+        let status = process.status().map_err(|e| {
+            UrlError::Scheme(format!(
+                "cannot register the URL scheme: cannot run reg: {e}"
+            ))
+        })?;
         if !status.success() {
-            return Err(format!(
+            return Err(UrlError::Scheme(format!(
                 "cannot register the URL scheme: reg exited with {status}"
-            ));
+            )));
         }
     }
     log::info!("registered trayscripter:// as {command}");
@@ -972,7 +1068,7 @@ pub fn register_scheme() -> Result<(), String> {
 /// A key that is not there is already what the caller asked for, and only this
 /// app's key is deleted.
 #[cfg(windows)]
-pub fn unregister_scheme() -> Result<(), String> {
+pub fn unregister_scheme() -> Result<(), UrlError> {
     let key = r"HKCU\Software\Classes\trayscripter";
     let mut query = std::process::Command::new("reg");
     query
@@ -981,9 +1077,11 @@ pub fn unregister_scheme() -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::hide_console(&mut query);
-    let status = query
-        .status()
-        .map_err(|e| format!("cannot unregister the URL scheme: cannot run reg: {e}"))?;
+    let status = query.status().map_err(|e| {
+        UrlError::Scheme(format!(
+            "cannot unregister the URL scheme: cannot run reg: {e}"
+        ))
+    })?;
     if !status.success() {
         return Ok(());
     }
@@ -994,13 +1092,15 @@ pub fn unregister_scheme() -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::hide_console(&mut delete);
-    let status = delete
-        .status()
-        .map_err(|e| format!("cannot unregister the URL scheme: cannot run reg: {e}"))?;
+    let status = delete.status().map_err(|e| {
+        UrlError::Scheme(format!(
+            "cannot unregister the URL scheme: cannot run reg: {e}"
+        ))
+    })?;
     if !status.success() {
-        return Err(format!(
+        return Err(UrlError::Scheme(format!(
             "cannot unregister the URL scheme: reg exited with {status}"
-        ));
+        )));
     }
     log::info!("unregistered trayscripter://");
     Ok(())
@@ -1024,34 +1124,38 @@ fn bundle_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn register_scheme() -> Result<(), String> {
+pub fn register_scheme() -> Result<(), UrlError> {
     let Some(bundle) = bundle_path() else {
-        return Err(
+        return Err(UrlError::Scheme(
             "the URL scheme needs an app bundle on macOS: use the packaged Trayscripter.app and run its --register-scheme"
                 .to_string(),
-        );
+        ));
     };
     // LaunchServices reads the claim from the bundle's `Info.plist`; a bundle
     // without the URL type registers nothing, so say so instead of running
     // `lsregister` and reporting success.
     let plist_path = bundle.join("Contents/Info.plist");
     let plist = std::fs::read_to_string(&plist_path)
-        .map_err(|e| format!("cannot read {}: {e}", plist_path.display()))?;
+        .map_err(|e| UrlError::Scheme(format!("cannot read {}: {e}", plist_path.display())))?;
     if !plist.contains("CFBundleURLTypes") || !plist.contains("<string>trayscripter</string>") {
-        return Err(format!(
+        return Err(UrlError::Scheme(format!(
             "{} does not declare the trayscripter URL type; use the packaged Trayscripter.app",
             plist_path.display()
-        ));
+        )));
     }
     let status = std::process::Command::new(LSREGISTER)
         .arg("-f")
         .arg(&bundle)
         .status()
-        .map_err(|e| format!("cannot register the URL scheme: cannot run lsregister: {e}"))?;
+        .map_err(|e| {
+            UrlError::Scheme(format!(
+                "cannot register the URL scheme: cannot run lsregister: {e}"
+            ))
+        })?;
     if !status.success() {
-        return Err(format!(
+        return Err(UrlError::Scheme(format!(
             "cannot register the URL scheme: lsregister exited with {status}"
-        ));
+        )));
     }
     log::info!("registered trayscripter:// for {}", bundle.display());
     Ok(())
@@ -1063,7 +1167,7 @@ pub fn register_scheme() -> Result<(), String> {
 /// type, so macOS may register it again — the access level, not this call, is
 /// what refuses a link.
 #[cfg(target_os = "macos")]
-pub fn unregister_scheme() -> Result<(), String> {
+pub fn unregister_scheme() -> Result<(), UrlError> {
     let Some(bundle) = bundle_path() else {
         log::debug!("not running from an app bundle; there is no claim to withdraw");
         return Ok(());
@@ -1072,9 +1176,13 @@ pub fn unregister_scheme() -> Result<(), String> {
         .arg("-u")
         .arg(&bundle)
         .status()
-        .map_err(|e| format!("cannot unregister the URL scheme: cannot run lsregister: {e}"))?;
+        .map_err(|e| {
+            UrlError::Scheme(format!(
+                "cannot unregister the URL scheme: cannot run lsregister: {e}"
+            ))
+        })?;
     if !status.success() {
-        return Err(format!("lsregister exited with {status}"));
+        return Err(UrlError::Scheme(format!("lsregister exited with {status}")));
     }
     log::debug!("the bundle keeps declaring the URL type; macOS may register it again");
     Ok(())
@@ -1084,6 +1192,41 @@ pub fn unregister_scheme() -> Result<(), String> {
 mod tests {
     use super::{is_loopback, name_from_url, Access, Source};
 
+    /// The scheme entry points exist once per platform (`unix`, `windows`,
+    /// `macos`) and every call site expects one error type. A body that still
+    /// built a `String` compiled only on its own platform, which is how a
+    /// macOS-only mismatch reached CI twice: pin that the six declarations are
+    /// identical.
+    #[test]
+    fn the_platform_variants_of_the_scheme_entry_points_agree() {
+        let source = include_str!("url.rs");
+        let mut signatures: Vec<&str> = Vec::new();
+        for line in source.lines() {
+            let line = line.trim();
+            if line.starts_with("pub fn register_scheme(")
+                || line.starts_with("pub fn unregister_scheme(")
+            {
+                signatures.push(line);
+            }
+        }
+        assert_eq!(signatures.len(), 6, "{signatures:?}");
+        // Two names, three platforms each: the six declarations must agree on
+        // the error type, which is the part a per-platform body can break.
+        let error_type = |line: &str| {
+            line.split("->")
+                .nth(1)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let first = error_type(signatures[0]);
+        assert!(first.contains("UrlError"), "{first}");
+        assert!(
+            signatures.iter().all(|line| error_type(line) == first),
+            "the platform variants disagree on their signature: {signatures:?}"
+        );
+    }
+
     /// A shell and a desktop normalise `scheme://verb` to `scheme://verb/` — the
     /// empty path becomes a slash — and the verb is still the verb. Windows
     /// hands the handler exactly that text.
@@ -1091,25 +1234,22 @@ mod tests {
     fn a_trailing_slash_after_the_verb_is_accepted() {
         use crate::url::{parse, Command};
         assert_eq!(
-            parse("trayscripter://refreshallplugins/"),
+            parse("trayscripter://refreshallplugins/").map_err(|e| e.to_string()),
             Ok(Command::RefreshAllPlugins)
         );
         assert_eq!(
-            parse("TRAYSCRIPTER://RefreshAllPlugins/"),
+            parse("TRAYSCRIPTER://RefreshAllPlugins/").map_err(|e| e.to_string()),
             Ok(Command::RefreshAllPlugins)
         );
         let parsed = parse("trayscripter://notify/?title=Hi&body=there").unwrap();
         assert!(matches!(parsed, Command::Notify(_)), "{parsed:?}");
         // What Edge handed the handler: a slash before the query, not after it.
-        assert_eq!(
-            parse("trayscripter://addplugin/?name=inline.5m.sh&content=%23!%2Fbin%2Fsh%0Aecho%20Inline"),
-            Ok(Command::AddPlugin {
+        assert_eq!(parse("trayscripter://addplugin/?name=inline.5m.sh&content=%23!%2Fbin%2Fsh%0Aecho%20Inline").map_err(|e| e.to_string()), Ok(Command::AddPlugin {
                 name: Some("inline.5m.sh".into()),
                 sources: crate::url::PluginSources::Single(crate::url::PluginSource::Content(
                     "#!/bin/sh\necho Inline".into()
                 )),
-            })
-        );
+            }));
         // A path is not a verb, and neither is a verb with something after it.
         for bad in [
             "trayscripter:///refreshallplugins",

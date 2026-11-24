@@ -78,9 +78,9 @@ impl Installer {
                     "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
                 ));
             }
-            write_plugin(dir, name, bytes, replace)
+            write_plugin(dir, name, bytes, replace).map_err(|e| e.to_string())
         } else {
-            crate::package::write_package(dir, name, files, replace)
+            crate::package::write_package(dir, name, files, replace).map_err(|e| e.to_string())
         }
     }
 }
@@ -143,11 +143,12 @@ fn fetch_package(
     match sources {
         PluginSources::Single(PluginSource::Url(src)) => {
             if crate::package::is_zip_source(src) {
-                let bytes = crate::url::download_with_limit(src, MAX_TOTAL_BYTES)?;
-                let package = crate::package::stage_zip(&bytes)?;
+                let bytes = crate::url::download_with_limit(src, MAX_TOTAL_BYTES)
+                    .map_err(|e| e.to_string())?;
+                let package = crate::package::stage_zip(&bytes).map_err(|e| e.to_string())?;
                 Ok((package.root, package.files))
             } else {
-                let bytes = crate::url::download(src)?;
+                let bytes = crate::url::download(src).map_err(|e| e.to_string())?;
                 Ok((
                     None,
                     vec![StagedFile {
@@ -160,7 +161,8 @@ fn fetch_package(
         PluginSources::Files(urls) => {
             let mut files = Vec::with_capacity(urls.len());
             for src in urls {
-                let bytes = crate::url::download_with_limit(src, MAX_FILE_BYTES)?;
+                let bytes = crate::url::download_with_limit(src, MAX_FILE_BYTES)
+                    .map_err(|e| e.to_string())?;
                 files.push(StagedFile {
                     path: std::path::PathBuf::from(crate::url::name_from_url(src)),
                     bytes,
@@ -270,8 +272,8 @@ fn install_plugin(
                 "{name} would not be discovered: a plugin here is named .sh, or starts with a #! line"
             ));
         }
-        write_plugin(&dir, &name, bytes, false)
+        write_plugin(&dir, &name, bytes, false).map_err(|e| e.to_string())
     } else {
-        crate::package::write_package(&dir, &name, &files, false)
+        crate::package::write_package(&dir, &name, &files, false).map_err(|e| e.to_string())
     }
 }

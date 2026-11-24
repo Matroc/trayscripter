@@ -77,13 +77,20 @@ fn malformed_output_reports_diagnostics() {
     assert_eq!(json["header"][0]["title"], "Bad");
     assert_eq!(json["diagnostics"][0]["line"], 1);
     assert_eq!(json["diagnostics"][0]["severity"], "warning");
+    // The key is not one this program acts on, and the value is unterminated:
+    // both are reported, in that order.
+    // One letter away from `md`, so the diagnostic points at it.
     assert_eq!(
         json["diagnostics"][0]["message"],
-        "unterminated quoted value for \"x\""
+        "unknown parameter \"x\"; did you mean \"md\"?"
     );
-    assert_eq!(json["diagnostics"][1]["line"], 3);
     assert_eq!(
         json["diagnostics"][1]["message"],
+        "unterminated quoted value for \"x\""
+    );
+    assert_eq!(json["diagnostics"][2]["line"], 3);
+    assert_eq!(
+        json["diagnostics"][2]["message"],
         "length is not an integer: abc"
     );
 }
