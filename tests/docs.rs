@@ -11,8 +11,12 @@ fn repository_file(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name)
 }
 
-/// The body between `start` and `end` markers in `text`, as written.
-fn region<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+/// The body between `start` and `end` markers in `text`.
+///
+/// Line endings are normalised: a Windows checkout (`core.autocrlf`) has the
+/// same document with `\r\n`, and the tables are compared by their text, not by
+/// how git stored it.
+fn region(text: &str, start: &str, end: &str) -> String {
     let open = text
         .find(start)
         .unwrap_or_else(|| panic!("{start} is missing from the file"));
@@ -20,7 +24,10 @@ fn region<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
     let close = text[from..]
         .find(end)
         .unwrap_or_else(|| panic!("{end} is missing from the file"));
-    text[from..from + close].trim_matches('\n')
+    text[from..from + close]
+        .replace("\r\n", "\n")
+        .trim_matches('\n')
+        .to_string()
 }
 
 #[test]

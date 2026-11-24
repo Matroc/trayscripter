@@ -5,3 +5,7 @@
 
 # A batch file is read by cmd.exe, which expects its own line ending.
 *.cmd text eol=crlf
+
+# The reference's generated tables are compared by their text; a checkout that
+# rewrites line endings must not change what the document says.
+*.md text eol=lf
