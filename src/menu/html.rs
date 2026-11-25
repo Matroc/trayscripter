@@ -705,9 +705,15 @@ fn css(font_px: f32, shadow: bool) -> String {
          border:1px solid var(--edge);border-radius:.54em;background:var(--bg);{shadow}}}\
          .row{{display:flex;align-items:center;gap:.62em;min-height:2.15em;\
          padding:0 .77em;white-space:nowrap;cursor:default}}\
-         .row:hover,.row.open,.row:focus{{background:var(--accent);color:#fff;outline:none}}\
+         .row.open{{background:var(--accent);color:#fff}}\
+         /* One highlight, and only from the input method that was used last:\
+            a keyboard row and a hovered row lit at the same time read as two\
+            selections. `body.kbd` is set by a navigation key and cleared by a\
+            real pointer move. */\
+         body.kbd .row:focus{{background:var(--accent);color:#fff;outline:none}}\
+         body:not(.kbd) .row:hover{{background:var(--accent);color:#fff}}\
          .row.disabled{{opacity:.45}}\
-         .row.disabled:hover{{background:none;color:var(--fg)}}\
+         body:not(.kbd) .row.disabled:hover{{background:none;color:var(--fg)}}\
          .row[hidden]{{display:none}}\
          .row.alt{{display:none}}\
          body.option .row.alt{{display:flex}}\
@@ -718,7 +724,7 @@ fn css(font_px: f32, shadow: bool) -> String {
          .row .text{{overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}}\
          .badge{{margin-left:auto;padding:0 .46em;border-radius:.62em;\
          background:var(--accent);color:#fff;font-size:.85em}}\
-         .row:hover .badge,.row.open .badge{{background:#fff;color:var(--accent)}}\
+         body:not(.kbd) .row:hover .badge,.row.open .badge{{background:#fff;color:var(--accent)}}\
          .shortcut{{margin-left:auto;opacity:.6;font-size:.85em}}\
          .arrow{{display:inline-block;opacity:.55;font-size:.85em;margin-left:.3em}}\
          .arrow::before{{content:'\\25B8'}}\
@@ -794,10 +800,19 @@ fn script(damage: bool) -> String {
         reader is looking at, so it is reopened after the replacement. */\
      window.trayscripterSetRows=(html)=>{const open=[...document.querySelectorAll('.panel')]\
      .filter((panel)=>panel!==root&&!panel.hidden).map((panel)=>panel.id);\
+     /* The rows are replaced wholesale, so the row that had the keyboard is\
+        remembered by its id and focused again afterwards: a refresh every few\
+        seconds must not throw the reader back to the first row. */\
+     const focused=document.activeElement&&document.activeElement.closest?\
+     document.activeElement.closest('.row'):null;\
+     const key=focused?(focused.dataset.id||focused.dataset.panel||''):'';\
      root.innerHTML=html;\
      open.forEach((id)=>{const panel=document.getElementById(id);\
      const row=panel&&panel.previousElementSibling;\
      if(panel&&row){placePanel(row,panel);row.classList.add('open');}});\
+     if(key){const back=root.querySelector('[data-id=\"'+key+'\"]')\
+     ||root.querySelector('[data-panel=\"'+key+'\"]');\
+     if(back){back.tabIndex=0;back.focus({preventScroll:true});}}\
      placeRoot();};\
      const toggleFold=(row)=>{const block=document.getElementById(row.dataset.fold);\
      if(!block)return;block.hidden=!block.hidden;\
@@ -814,6 +829,7 @@ fn script(damage: bool) -> String {
         and the row holding focus is the one Enter activates: the tab order
         never enters a panel, so the arrows are the only way in. */\
      const NAV_KEYS=['ArrowDown','ArrowUp','Home','End','ArrowRight','ArrowLeft','Enter',' ','Escape','Tab'];\
+     document.body.classList.add('kbd');\
      const focusRow=(row)=>{if(!row)return;\
      root.querySelectorAll('.row[tabindex=\"0\"]').forEach((other)=>{if(other!==row)other.tabIndex=-1;});\
      row.tabIndex=0;row.focus({preventScroll:true});};\
@@ -827,6 +843,7 @@ fn script(damage: bool) -> String {
      return next&&next.classList&&(next.classList.contains('panel')\
      ||next.classList.contains('folded'))?next:null;};\
      document.addEventListener('keydown',(e)=>{if(!NAV_KEYS.includes(e.key))return;\
+     document.body.classList.add('kbd');\
      if(e.key==='Escape'||e.key==='Tab'){e.preventDefault();post({close:true});return;}\
      const current=focusedRow();\
      const panel=(current&&panelOf(current))||root;\
@@ -845,17 +862,27 @@ fn script(damage: bool) -> String {
      if(current.classList.contains('sub')){openAt(current);return;}\
      if(current.dataset.id){post({activate:current.getAttribute('data-id')});return;}\
      current.click();}});\
-     /* Focus follows the pointer, so the keyboard continues from wherever the\
-        mouse left it. */\
-     document.addEventListener('mouseover',(e)=>{const row=e.target.closest('.row');\
-     if(row&&row.closest('.panel'))focusRow(row);});\
+     /* The pointer highlights a row through CSS only: it never takes the\
+        keyboard's place. A repaint fires a synthetic `mouseover` for whatever\
+        now sits under the pointer, so following it would pull the cursor back\
+        to the mouse after every refresh while the reader navigates. */\
      focusRow(firstRow(root));\
      placeRoot();\
      /* Layout can still settle after the script runs (a surface gets its\
         size, fonts finish loading): place again rather than showing an\
         unplaced panel. */\
      [0,50,150,400,900].forEach((t)=>setTimeout(()=>placeRoot(),t));\
-     document.addEventListener('mouseover',(e)=>{clearTimeout(hoverTimer);\
+     /* A repaint replaces the rows, and the engine then fires a synthetic\
+        `mouseover` for whatever now sits under a pointer that has not moved.\
+        Acting on it closed the submenu the reader had opened and dropped the\
+        keyboard's row. Only a pointer that actually moved counts: a real move\
+        always carries new coordinates. */\
+     let pointerMoved=false;\
+     document.addEventListener('mousemove',()=>{pointerMoved=true;\
+     document.body.classList.remove('kbd');},true);\
+     document.addEventListener('mouseover',(e)=>{if(!pointerMoved)return;\
+     pointerMoved=false;\
+     clearTimeout(hoverTimer);\
      const row=e.target.closest('.row');\
      if(!row||!row.closest('.panel'))return;\
      if(row.dataset.panel){if(row.classList.contains('disabled'))return;\
@@ -864,6 +891,7 @@ fn script(damage: bool) -> String {
      document.documentElement.addEventListener('mouseleave',()=>{clearTimeout(hoverTimer);\
      closeBelow(root);});\
      document.addEventListener('click',(e)=>{clearTimeout(hoverTimer);\
+     document.body.classList.remove('kbd');\
      const folded=e.target.closest('.row.fold');\
      if(folded){toggleFold(folded);return;}\
      const sub=e.target.closest('.row.sub');\
@@ -1551,6 +1579,97 @@ mod tests {
         assert!(nested.contains("id=\"panel0\" hidden"), "{nested}");
         assert!(nested.contains("data-panel=\"panel1\""), "{nested}");
         assert!(nested.contains("id=\"panel1\" hidden"), "{nested}");
+    }
+
+    /// A refresh replaces every row, so the page has to remember which row had
+    /// the keyboard: without it an idle plugin's next frame sends the reader
+    /// back to the first row every few seconds.
+    #[test]
+    fn replacing_the_rows_keeps_the_keyboard_on_its_row() {
+        let script = script(false);
+        // The id of the focused row, captured before the replacement…
+        assert!(
+            script.contains("document.activeElement.closest('.row')"),
+            "{script}"
+        );
+        // …and used to focus the same row again afterwards.
+        assert!(
+            script.contains("back.tabIndex=0;back.focus({preventScroll:true})"),
+            "{script}"
+        );
+    }
+
+    /// Two lit rows read as two selections. The keyboard's row is shown only
+    /// while the keyboard is what is being used; the pointer's row only while
+    /// the pointer is.
+    #[test]
+    fn one_input_method_lights_one_row() {
+        let style = css(13.0, true);
+        assert!(style.contains("body.kbd .row:focus"), "{style}");
+        assert!(style.contains("body:not(.kbd) .row:hover"), "{style}");
+        assert!(
+            !style.contains(".row:hover,.row.open,.row:focus"),
+            "the unqualified rule lights both methods at once\n{style}"
+        );
+        let script = script(false);
+        // Opens in keyboard mode, so Enter acts on a row the reader can see.
+        assert!(
+            script.contains("document.body.classList.add('kbd')"),
+            "{script}"
+        );
+        // A real pointer move, and a click, hand the highlight to the pointer.
+        assert!(
+            script.contains("pointerMoved=true;document.body.classList.remove('kbd')"),
+            "{script}"
+        );
+        assert!(
+            script.contains("clearTimeout(hoverTimer);document.body.classList.remove('kbd');"),
+            "{script}"
+        );
+    }
+
+    /// The pointer must not move the keyboard's row. A repaint fires a
+    /// synthetic `mouseover` for whatever is under the pointer, so a handler
+    /// that focused the hovered row pulled the cursor back to the mouse after
+    /// every refresh, while the reader was navigating with the keys.
+    #[test]
+    fn the_pointer_never_takes_the_keyboard_row() {
+        let script = script(false);
+        let focus_on_hover = script.contains("document.activeElement.closest('.row')");
+        assert!(focus_on_hover, "the restore still reads the focused row");
+        // The only `focusRow(` calls are the keyboard's own, the panel open and
+        // the first row: none is inside a `mouseover` handler.
+        let hover_focus = script
+            .split("document.addEventListener('mouseover'")
+            .skip(1)
+            .any(|rest| {
+                rest.split(");")
+                    .next()
+                    .unwrap_or_default()
+                    .contains("focusRow")
+            });
+        assert!(!hover_focus, "{script}");
+    }
+
+    /// A repaint fires `mouseover` for whatever sits under a pointer that has
+    /// not moved. Acting on it closed the submenu the reader had opened and
+    /// dropped the keyboard's row — the case that survived the first fix on
+    /// macOS and Windows, where the popup rewrites its rows in-process.
+    #[test]
+    fn a_synthetic_mouse_over_is_ignored() {
+        let script = script(false);
+        assert!(script.contains("let pointerMoved=false"), "{script}");
+        assert!(
+            script.contains(
+                "document.addEventListener('mousemove',()=>{pointerMoved=true;\
+                 document.body.classList.remove('kbd');},true)"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("document.addEventListener('mouseover',(e)=>{if(!pointerMoved)return;"),
+            "{script}"
+        );
     }
 
     #[test]

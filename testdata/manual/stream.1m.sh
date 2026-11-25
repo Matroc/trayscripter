@@ -4,7 +4,7 @@
 # A row with `stdin=` writes its value into this script's input; there is no
 # terminal to type into.
 frame() {
-  echo ':waveform: Stream'
+  echo ':waveform:'
   echo '---'
   echo "$1 | stdin=send"
   echo '~~~'

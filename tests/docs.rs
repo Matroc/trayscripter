@@ -71,6 +71,25 @@ fn every_parameter_is_named_in_the_reference() {
     assert!(missing.is_empty(), "not documented: {missing:?}");
 }
 
+/// The feature matrix stays hand-written (its columns are per platform
+/// renderer, not per host), but coverage is checked: a parameter added to the
+/// registry has to appear there, or the table silently omits it.
+#[test]
+fn every_parameter_is_named_in_the_feature_matrix() {
+    let text = std::fs::read_to_string(repository_file("docs/feature-matrix.md"))
+        .expect("the matrix is there");
+    let mut missing = Vec::new();
+    for param in trayscripter::params::PARAMS {
+        if !trayscripter::params::render::matrix_names_parameter(&text, param.name) {
+            missing.push(param.name);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "not in docs/feature-matrix.md: {missing:?}"
+    );
+}
+
 #[test]
 fn every_tag_is_named_in_the_reference() {
     let text = std::fs::read_to_string(repository_file("docs/plugin-reference.md"))

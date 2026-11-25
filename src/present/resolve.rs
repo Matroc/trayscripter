@@ -59,7 +59,13 @@ pub fn row(line: &MenuLine, context: &ResolveContext) -> RowView {
     };
     let rich = usable_colour(colour.as_deref())
         || usable_colour(sfcolor.as_deref())
-        || inline_colours.iter().any(Option::is_some)
+        // A per-symbol colour is checked the same way: the page drops one it
+        // cannot parse, so counting it would pick a renderer that styles
+        // nothing.
+        || inline_colours
+            .iter()
+            .flatten()
+            .any(|value| theme_value(value, context.theme).is_some())
         || font
             .as_deref()
             .is_some_and(|value| css_font_family(value).is_some())
@@ -271,8 +277,9 @@ fn decode_sfconfig(value: &str) -> Result<SfConfig, String> {
 }
 
 /// `key=` in both spellings a presenter needs: the text the row shows, and the
-/// page's own chord. A chord whose modifiers are not understood has no
-/// accelerator at all, so no presenter draws one it cannot honour.
+/// page's own chord. A chord whose modifiers are not understood keeps its text
+/// — the plugin author wrote it — but carries no chord, so no presenter binds
+/// a key it cannot honour.
 fn accelerator(params: &Params) -> Option<AcceleratorView> {
     let raw = params.get("key")?.trim();
     if raw.is_empty() {
@@ -283,16 +290,15 @@ fn accelerator(params: &Params) -> Option<AcceleratorView> {
     if key.is_empty() {
         return None;
     }
-    for modifier in &pieces {
-        match modifier.trim().to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "ctrl" | "control" | "alt" | "option"
-            | "shift" => {}
-            _ => return None,
-        }
-    }
+    let understood = pieces.iter().all(|modifier| {
+        matches!(
+            modifier.trim().to_ascii_lowercase().as_str(),
+            "cmd" | "command" | "super" | "meta" | "ctrl" | "control" | "alt" | "option" | "shift"
+        )
+    });
     Some(AcceleratorView {
         display: raw.to_string(),
-        chord: page_chord(raw),
+        chord: if understood { page_chord(raw) } else { None },
     })
 }
 
@@ -437,7 +443,11 @@ mod tests {
         let view = accelerator(&line_with(&[("key", "ctrl+k")]).params).expect("a chord");
         assert_eq!(view.display, "ctrl+k");
         assert_eq!(view.chord.as_deref(), Some("ctrl+k"));
-        assert!(accelerator(&line_with(&[("key", "hyper+k")]).params).is_none());
+        // A modifier no presenter understands leaves the text visible and the
+        // key unbound, rather than hiding what the plugin author wrote.
+        let view = accelerator(&line_with(&[("key", "hyper+k")]).params).expect("displayed");
+        assert_eq!(view.display, "hyper+k");
+        assert_eq!(view.chord, None);
         assert!(accelerator(&line_with(&[("shortcut", "ctrl+k")]).params).is_none());
     }
 

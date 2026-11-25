@@ -77,6 +77,8 @@ picture is skipped there, because that slot is a small bitmap.
 | `alternate` (forces rich) | yes | no | no | no | no |
 | `fold` (forces rich) | yes | no | no | no | no |
 | `alwaysvisible` | no | no | no | no | no |
+| `symbolize=false` (keeps `:name:` literal) | yes | yes | yes | no | yes |
+| `scale=` (a row picture's size) | yes | no | no | no | no |
 | `dropdown=false` (row hidden from the menu) | yes | yes | yes | yes | yes |
 | `trim` | yes | yes | yes | yes | yes |
 | `sfconfig` palette, `sfvalue` | yes | partial³ | partial⁴ | no | no |
@@ -95,7 +97,7 @@ picture is skipped there, because that slot is a small bitmap.
 | `length=` | yes | yes | yes | yes | yes |
 | `---` separators | yes | yes | yes | yes | n/a |
 | submenus | yes | yes | yes | yes | n/a |
-| `webview=`, `terminal=`, `refresh=`, `bash=`/`shell=`/`stdin=`, `param1..N`, `href` | yes | yes | yes | yes | n/a |
+| `webview=`, `webvieww=`, `webviewh=`, `zoom=`, `terminal=`, `refresh=`, `bash=`/`shell=`/`stdin=`, `param1..N`, `href` | yes | yes | yes | yes | n/a |
 | drop targets (`droptypes`) | no | no | no | no | no |
 | `~~~` streaming | yes | yes | yes | yes | yes |
 | a failed run (non-zero exit or timeout) | reported in the `Plugins` submenu and the window | no item | no item | no item | no item; the app tray appears when nothing else shows |

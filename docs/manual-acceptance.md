@@ -122,7 +122,7 @@ deliberately plain, so `auto` draws it natively.
    `Expect:` a native menu: the plugin carries no styling, so the rich renderer
    is not used.
 4. `Do:` open `error.1m.sh`'s menu, then `trayscripter` → `Plugins`.
-   `Expect:` the menu starts with `2 problems with this plugin`; clicking that
+   `Expect:` the menu starts with `3 problems with this plugin`; clicking that
    row opens the configuration window on that plugin's `Output & logs`, where
    the diagnostics are listed under the shaded output lines (`error.1m.sh`
    exits 0; its three problems are the parse and render-hint warnings). The
@@ -278,13 +278,15 @@ live plugin.
    `Disabled` group, and the detail pane clears; renaming it back (enable, name
    `error`, interval `1m`) restores it. An invalid interval is refused with a
    message and nothing is renamed.
-6. `Do:` open a rich menu and read the `Settings` help under `Tray scale`.
-   `Expect:` it says the bitmap the tray publishes is drawn at that scale and
-   that each platform's tray fits the icon into its own slot, so the setting
-   changes sharpness (and `--render-tray`'s output) rather than the visible
-   size. A symbol-only line, which the panel draws as an icon, fills its slot
-   the same as its neighbours; `menu_scale` is what changes a rich menu's
-   size.
+6. `Do:` open `Settings` and read the `Scale` section, under `Tray icons` and
+   `Rich menu`.
+   `Expect:` it says the tray icons and the rich menu can be scaled, with
+   sliders covering 0.25 to 4 and a field beside each that takes any number. On
+   Linux the section adds that the tray host picks the size it draws, so `Tray
+   icons` sets the resolution the icon is rendered at and sharpens it rather
+   than enlarging it. A symbol-only line, which the panel draws as an icon,
+   fills its slot the same as its neighbours; `Rich menu` is what changes a
+   rich menu's size.
 7. `Do:` look at the tray items of the demo plugins on Windows or Linux, then
    open one's dropdown.
    `Expect:` each item is a single glyph — the line's own symbol or image, or
@@ -502,10 +504,12 @@ For each combination below, open a rich menu and look behind the panels.
    `Expect:` `drop types` lists `public.png, public.file-url`; the log has one
    `droptypes has no effect: this tray exposes no drop target` warning, not one
    per refresh.
-7. `Do:` open `error.1m.sh` → `Logs`.
-   `Expect:` the parse diagnostics (`length is not an integer: banana` on the
-   header line, `unterminated quoted value for "color"`) and one
-   `invalid sfconfig: cannot decode base64` warning for the body row.
+7. `Do:` open `error.1m.sh` → `Output & logs`.
+   `Expect:` three parse diagnostics — `length is not an integer: banana` on the
+   header line, `unterminated quoted value for "color"`, and `sfconfig: cannot
+   decode base64` for the body row — each under its shaded output line; a
+   render hint this renderer cannot use is reported there rather than in the
+   plugin log.
 
 ## Regressions to watch
 

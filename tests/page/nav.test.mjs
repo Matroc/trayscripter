@@ -19,6 +19,17 @@ test("only visible, enabled rows are reachable", () => {
   assert.deepEqual(reachable(rows).map((entry) => entry.label), ["a", "d"]);
 });
 
+test("a row the layout does not render cannot take focus", () => {
+  // An alternate row (`alternate=true`) is not `hidden`; the CSS hides it
+  // until Option is held. Focus lands on it only when it is laid out.
+  const hiddenByCss = { ...row("alt"), getClientRects: () => [] };
+  const laidOut = { ...row("plain"), getClientRects: () => [{ width: 10 }] };
+  assert.deepEqual(
+    reachable([row("a"), hiddenByCss, laidOut]).map((entry) => entry.label),
+    ["a", "plain"],
+  );
+});
+
 test("first and last skip past what cannot be focused", () => {
   const rows = [row("skip", { disabled: true }), row("a"), row("b"), row("off", { hidden: true })];
   const menu = panel(rows);

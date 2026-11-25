@@ -378,3 +378,8 @@ mod tests {
         assert!(css_font_family("").is_none());
     }
 }
+
+/// The Linux window processes: the menu and the configuration window, which run
+/// beside the tray rather than inside it.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub(crate) mod linux_window;

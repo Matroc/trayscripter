@@ -1074,7 +1074,11 @@ pub(crate) fn muda_text(text: &str, has_icon: bool) -> String {
 /// wants.
 #[cfg(target_os = "linux")]
 fn display_accelerator(view: &RowView) -> Option<&str> {
-    view.accelerator.as_ref().map(|view| view.display.as_str())
+    let accelerator = view.accelerator.as_ref()?;
+    // A chord with an unknown modifier is text only: a host would either warn
+    // about it or show a shortcut that does nothing.
+    accelerator.chord.as_ref()?;
+    Some(accelerator.display.as_str())
 }
 
 #[cfg(test)]

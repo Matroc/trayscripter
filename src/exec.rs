@@ -133,10 +133,11 @@ const COMMAND_NAMES: [&str; 8] = [
 ];
 
 /// Placeholders a body understands: the plugin it runs.
-const BODY_NAMES: [&str; 13] = [
+const BODY_NAMES: [&str; 14] = [
     "plugin",
     "plugin_dir",
     "plugin_name",
+    "plugin_rel",
     "plugin_posix",
     "args",
     "cwd",
@@ -154,13 +155,14 @@ const PRESENTATION_SCRIPT_NAMES: [&str; 1] = ["run"];
 
 /// Names `:slash` applies to: converting a path's separators only means
 /// something for a path.
-const PATH_NAMES: [&str; 11] = [
+const PATH_NAMES: [&str; 12] = [
     "script",
     "script_dir",
     "script_posix",
     "plugin",
     "plugin_dir",
     "plugin_name",
+    "plugin_rel",
     "plugin_posix",
     "cwd",
     "cwd_posix",
@@ -377,6 +379,13 @@ fn plain_value(name: &str, values: &Values, slash: bool) -> String {
         "plugin" => path(values.plugin),
         "plugin_dir" => parent(values.plugin),
         "plugin_name" => name_of(values.plugin),
+        // The plugin's path inside the directory a body's `{cwd}` is mounted
+        // at, which is how a container reaches a plugin: the host's absolute
+        // path does not exist there.
+        "plugin_rel" => match values.plugin.strip_prefix(values.cwd) {
+            Ok(rel) if !rel.as_os_str().is_empty() => separator_fix(rel, slash),
+            _ => name_of(values.plugin),
+        },
         "plugin_posix" => posix_path(values.plugin),
         "cwd" => path(values.cwd),
         "cwd_posix" => posix_path(values.cwd),
@@ -854,6 +863,24 @@ impl Rendered<'_> {
     }
 }
 
+/// Whether a command template names the body file: `{script}` and its path
+/// forms, but not `{script_text}`, which carries the body itself.
+fn names_the_body_file(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        let end = rest.find(['}', ':']).unwrap_or(rest.len());
+        if matches!(
+            &rest[..end],
+            "script" | "script_dir" | "script_name" | "script_posix"
+        ) {
+            return true;
+        }
+        rest = &rest[end..];
+    }
+    false
+}
+
 impl Environment<'_> {
     fn rendered(&self, dir: &Path, language: Language) -> Result<Rendered<'_>, LaunchError> {
         // A script removed between discovery and this run is a clear failure,
@@ -917,15 +944,17 @@ impl Environment<'_> {
     /// The headless command: the first candidate of the environment command
     /// that resolves, or the body file itself when the command is empty.
     ///
-    /// The body is always written first: the command names it with `{script}`,
-    /// so a command that does not resolve has still had its file written, and
-    /// the file is what makes a body length-independent (no argument or pipe
-    /// limit applies to it).
+    /// The body file is written only when the command names it (`{script}` and
+    /// its path forms) or when there is no command at all. A command that runs
+    /// something else must prepare without a writable directory — a sandboxed
+    /// build and a user whose cache directory is read-only both have none.
     pub fn prepare(&self, dir: &Path) -> Result<Prepared, LaunchError> {
         let (rendered, body) = self.render_body(dir)?;
-        write_launcher(&rendered.launcher, &body)?;
-        let values = rendered.values();
         let candidates = split_command(self.command);
+        if candidates.is_empty() || names_the_body_file(self.command) {
+            write_launcher(&rendered.launcher, &body)?;
+        }
+        let values = rendered.values();
         if candidates.is_empty() {
             let mut command = Command::new(&rendered.launcher);
             with_environment_path(&mut command, self.dirs);

@@ -76,6 +76,31 @@ pub fn all() -> String {
     )
 }
 
+/// One row of the feature matrix: a parameter and what answers it.
+///
+/// The matrix is hand-written because its columns are per platform *renderer*
+/// (macOS keeps a tint where Windows does not), which the coarse
+/// [`super::presenters`] set cannot express. What is checked is coverage: every
+/// parameter the parser knows is named in the matrix, so a new one cannot be
+/// added without saying whether the renderers draw it.
+pub fn matrix_names_parameter(text: &str, name: &str) -> bool {
+    // A row names the parameter as `` `image=` `` or `` `image` ``, and a
+    // combined row as `` `font`, `size` ``; the prefix covers all three.
+    text.contains(&format!("`{}", name)) || text.contains(&format!("`{}", family(name)))
+}
+
+/// The name a numbered family is documented under (`param1` → `param`).
+fn family(name: &str) -> &str {
+    for prefix in ["param", "sfcolor"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return prefix;
+            }
+        }
+    }
+    name
+}
+
 /// Replace the region between `start` and `end` markers in `text`, and answer
 /// the result. A file without the markers is left alone.
 pub fn replace_region(text: &str, start: &str, end: &str, body: &str) -> String {

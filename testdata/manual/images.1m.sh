@@ -1,7 +1,7 @@
 #!/bin/sh
 # The first line is the menu-bar item; the rows below show the three picture
 # forms a plugin can write: an SVG file, a symbol, and a raster file.
-printf ':chart-line: Images | tooltip="Every picture form on one menu"\n'
+printf ':chart-line: | tooltip="Every picture form on one menu"\n'
 printf -- '---\n'
 # No title: a picture on its own spans the row, so the chart is drawn across
 # the icon column and the text column together.

@@ -40,7 +40,9 @@ sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libx11-dev libxrandr-dev l
 ```
 
 The Nix package lists the complete set in `buildInputs` in `flake.nix`; a
-Nix build needs none of the above installed system-wide. `pkg-config --modversion
+Nix build needs none of the above installed system-wide. Its check phase runs
+the test suite, whose notification tests start a private session bus, so
+`dbus` is a build input of the package too. `pkg-config --modversion
 webkit2gtk-4.1` must answer with an installed version, or the Linux build stops
 in `webkit2gtk-sys`'s build script.
 

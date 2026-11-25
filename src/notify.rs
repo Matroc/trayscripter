@@ -136,7 +136,17 @@ pub fn send(notification: &Notification) -> Result<(), String> {
             REFUSED.call_once(|| log::warn!("{e}; falling back to the script host"));
             script_host(notification)
         }
-        None => script_host(notification),
+        None => {
+            // No in-process notifier: the binary runs outside a bundle. The
+            // script host's identity is a fallback, not a silent choice.
+            static NO_IDENTITY: std::sync::Once = std::sync::Once::new();
+            NO_IDENTITY.call_once(|| {
+                log::warn!(
+                    "no app bundle: notifications carry the script host's identity; run the bundled app for the app's own"
+                )
+            });
+            script_host(notification)
+        }
     }
 }
 

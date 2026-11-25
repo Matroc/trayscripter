@@ -2388,6 +2388,12 @@ impl App {
         if let Err(audit) = self.store.save(next) {
             return Err(SaveFailure::Problems(audit));
         }
+        // The presentation reads the renderer, the backdrop, the menu scale and
+        // the app-tray rule from its own copy: without this it kept every one of
+        // them at the value the process started with, so a saved change looked
+        // applied while the menu still used the old setting.
+        let saved = self.config().clone();
+        self.presentation.set_config(&saved);
         logging::set_level(&self.config().log_level);
         self.warn_about_rich_availability();
         let scale = crate::tray::render::scale_for(

@@ -904,6 +904,19 @@ fn a_junk_style_value_does_not_choose_the_rich_renderer() {
     // A usable value still chooses rich.
     let styled = state("H\n---\nRow | color=#ff0000 bash=true terminal=false");
     assert!(build(&styled).needs_rich());
+    // A per-symbol colour the page would drop does not choose the renderer
+    // either. The first symbol becomes the row's icon, so the second one is the
+    // inline symbol `sfcolor1` belongs to.
+    let inline = state("H\n---\nRow :gear: :clock: | sfcolor1=#12345 bash=true terminal=false");
+    assert!(
+        !build(&inline).needs_rich(),
+        "the symbol colour cannot be applied"
+    );
+    let inline = state("H\n---\nRow :gear: :clock: | sfcolor1=#00ff00 bash=true terminal=false");
+    assert!(
+        build(&inline).needs_rich(),
+        "a usable symbol colour still does"
+    );
 }
 
 /// `sfimage` names a symbol the host draws: the row's style carries the bundled

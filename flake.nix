@@ -17,8 +17,13 @@
             in base != "target" && base != ".git" && base != "result";
         };
         cargoLock.lockFile = ./Cargo.lock;
+        # `dbus` is a test dependency: the notification tests start a private
+        # session bus, and the build sandbox has no session of its own.
         nativeBuildInputs = [ pkgs.pkg-config ]
-          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.wrapGAppsHook3;
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.wrapGAppsHook3
+            pkgs.dbus
+          ];
         buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.gtk3
           pkgs.webkitgtk_4_1

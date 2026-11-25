@@ -262,6 +262,44 @@ fn an_interpreter_is_read_from_the_shebang() {
     assert_eq!(exec::shebang_of(&script), None);
 }
 
+/// A container mounts the plugin's directory; the host's absolute path does
+/// not exist inside it, so a body that runs a plugin there names the plugin's
+/// path inside that directory. A package nests its entry, and the relative path
+/// carries the nesting.
+#[test]
+fn a_body_can_name_the_plugin_inside_its_own_directory() {
+    let dirs: Vec<PathBuf> = Vec::new();
+    let root = common::temp_dir("exec-plugin-rel");
+    let script = root.join("a.sh");
+    common::write(&script, "#!/bin/sh\nexit 0\n");
+    let values = sample(&script, &root, &[], &dirs);
+    assert_eq!(
+        exec::substitute("{plugin_rel}", &values, Quoting::Argv, Context::Body).unwrap(),
+        "a.sh"
+    );
+    // In a shell body the value is one quoted word, as every path is; the `/w/`
+    // in front of it belongs to the target, not to this machine.
+    assert_eq!(
+        exec::substitute("/w/{plugin_rel}", &values, Quoting::Shell, Context::Body).unwrap(),
+        "/w/'a.sh'"
+    );
+    // A packaged plugin's entry sits below the directory the container mounts.
+    let nested = root.join("tools").join("x.sh");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    common::write(&nested, "#!/bin/sh\nexit 0\n");
+    let values = sample(&nested, &root, &[], &dirs);
+    assert_eq!(
+        exec::substitute("{plugin_rel:slash}", &values, Quoting::Argv, Context::Body).unwrap(),
+        "tools/x.sh"
+    );
+    // A command names the body file, not the plugin: the name is a body's.
+    assert!(exec::validate_in("{plugin_rel}", Context::Command)
+        .unwrap_err()
+        .to_string()
+        .contains("unknown placeholder {plugin_rel}"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn the_script_body_is_inserted_as_written() {
     let dirs: Vec<PathBuf> = Vec::new();
@@ -338,6 +376,60 @@ fn stale_launchers_are_pruned() {
 /// The body is always written, because the command names it with `{script}`:
 /// a body directory that cannot be created is reported, and a command that
 /// starts the body by its path gets that path in its argv.
+/// A command that runs something other than the body must prepare without a
+/// writable directory: a sandboxed build (`HOME=/homeless-shelter`) and a user
+/// whose cache directory is read-only both have none. A command that names the
+/// body file still writes it — and still fails when it cannot.
+#[test]
+fn an_environment_that_does_not_name_the_launcher_needs_no_directory() {
+    let root = common::temp_dir("exec-no-launcher");
+    let script = root.join("p.1m.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    // A file where the body directory would go: nothing can be created there.
+    let blocked = root.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let dirs: Vec<PathBuf> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    let body = "#!/bin/sh\nexec {shebang} {plugin} {args}\n";
+    let environment = |command: &'static str| exec::Environment {
+        template: body,
+        command,
+        plugin: &script,
+        cwd: &root,
+        args: &args,
+        dirs: &dirs,
+        login: false,
+    };
+
+    // The body travels as text; no file, so no directory is needed.
+    let carrying = if cfg!(windows) {
+        "cmd /c echo {script_text}"
+    } else {
+        "sh -c echo {script_text}"
+    };
+    let prepared = environment(carrying)
+        .prepare(&blocked)
+        .expect("a command that carries the body needs no directory");
+    let named: Vec<String> = prepared
+        .command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !named.iter().any(|arg| arg.contains("run-")),
+        "no body file is named: {named:?}"
+    );
+
+    // Naming the file is what requires the directory.
+    let naming = if cfg!(windows) {
+        "cmd /c {script}"
+    } else {
+        "sh {script}"
+    };
+    assert!(environment(naming).prepare(&blocked).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn prepare_writes_the_body_and_names_it_in_the_command() {
     let root = common::temp_dir("exec-body-file");

@@ -13,7 +13,7 @@ use crate::tray::{Activate, Presentation, Sink};
 // The two backends, one per platform family: `tray-icon`'s `NSStatusItem` /
 // `Shell_NotifyIcon` item, and the Linux `StatusNotifierItem` this process owns.
 #[cfg(not(target_os = "linux"))]
-mod trayicon;
+pub(crate) mod trayicon;
 
 /// One tray item: a plugin's, or the app's.
 pub(crate) trait Item {

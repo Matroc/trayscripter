@@ -7,10 +7,27 @@
 // The page inlines this file (minus the `export ` keywords) into the menu
 // document, so a function added here is available there with the same body.
 
+/**
+ * Whether a row is on screen.
+ *
+ * `hidden` covers the attribute; the alternate rows (`alternate=true`) are
+ * hidden by the `alt` class until Option is held, and a row the CSS does not
+ * render cannot take focus — asking for it silently leaves the focus where it
+ * was, which is how the list stopped at the first alternate row. The layout
+ * query answers both; a test stands in for it with a plain object.
+ */
+function shown(row) {
+  if (!row) return false;
+  if (typeof row.getClientRects === "function") {
+    return row.getClientRects().length > 0;
+  }
+  return !row.hidden;
+}
+
 /** The rows of one panel that the keyboard may reach, in drawing order. */
 export function reachable(rows) {
   return Array.from(rows || []).filter((row) => {
-    if (!row || row.hidden) return false;
+    if (!shown(row)) return false;
     if (row.classList && row.classList.contains("disabled")) return false;
     return true;
   });

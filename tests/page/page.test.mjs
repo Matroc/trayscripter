@@ -11,6 +11,7 @@ import * as draftModule from "../../assets/settings/page/draft.mjs";
 import * as presets from "../../assets/settings/page/presets.mjs";
 import * as fields from "../../assets/settings/page/fields.mjs";
 import * as diff from "../../assets/settings/page/diff.mjs";
+import * as deeplink from "../../assets/settings/page/deeplink.mjs";
 import vm from "node:vm";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -68,6 +69,7 @@ function loadPage() {
     ...presets,
     ...fields,
     ...diff,
+    ...deeplink,
     URLSearchParams,
     JSON,
     Date,
@@ -459,4 +461,20 @@ test("the rows a configuration needs are present", () => {
     ENVIRONMENT_FIELDS.map((row) => row[0]),
     ["script", "command", "path", "action_uses_environment", "action_script", "action_command"],
   );
+});
+
+test("a page URL picks the tab a menu row named", () => {
+  // The app's own `Settings` row names a top-level tab and no plugin; it used
+  // to open on `Plugins` because only a plugin deep link was understood.
+  assert.deepEqual(deeplink.deepLinkFrom("?ticket=abc&tab=settings"), { tab: "settings" });
+  assert.deepEqual(deeplink.deepLinkFrom("?tab=logs"), { tab: "logs" });
+  // A plugin's row opens that plugin on the detail tab it named.
+  assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview&tab=output"),
+    { plugin: "overview", tab: "output" });
+  assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview"), { plugin: "overview", tab: "diagnostics" });
+  // Nothing named, or a tab that does not exist, leaves the default page.
+  assert.equal(deeplink.deepLinkFrom(""), null);
+  assert.equal(deeplink.deepLinkFrom("?ticket=abc"), null);
+  assert.equal(deeplink.deepLinkFrom("?tab=diagnostics"), null);
+  assert.deepEqual(deeplink.TOP_TABS, ["plugins", "environments", "settings", "logs"]);
 });

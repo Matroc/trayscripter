@@ -11,6 +11,8 @@
 
 #![cfg(all(target_os = "linux", feature = "webview"))]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,23 +24,7 @@ use trayscripter::url::Notification;
 use zbus::zvariant::OwnedValue;
 
 /// A session bus of our own, so the test does not depend on the machine's.
-static BUS_ADDRESS: LazyLock<String> = LazyLock::new(|| {
-    let output = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--fork", "--print-address=1", "--print-pid=1"])
-        .output()
-        .expect("dbus-daemon must run for this test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let address = stdout
-        .lines()
-        .next()
-        .expect("dbus-daemon prints an address")
-        .trim()
-        .to_string();
-    // Safety: written before any test thread calls into the notifier and never
-    // changed afterwards.
-    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
-    address
-});
+static BUS_ADDRESS: LazyLock<String> = LazyLock::new(common::session_bus_address);
 
 /// The runtime the fake service is served from, kept alive for the binary.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {

@@ -11,6 +11,8 @@
 
 #![cfg(all(target_os = "linux", feature = "webview"))]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,25 +22,9 @@ use trayscripter::portal;
 use zbus::zvariant::{ObjectPath, OwnedValue};
 
 /// A session bus of our own: a real `dbus-daemon`, so the test does not depend
-/// on whatever bus the machine running the suite happens to have.
-static BUS_ADDRESS: LazyLock<String> = LazyLock::new(|| {
-    let output = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--fork", "--print-address=1", "--print-pid=1"])
-        .output()
-        .expect("dbus-daemon must run for this test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let address = stdout
-        .lines()
-        .next()
-        .expect("dbus-daemon prints an address")
-        .trim()
-        .to_string();
-    // The daemon outlives this test on purpose.
-    // Safety: the value is written before any test spawns a worker thread and
-    // never changes afterwards.
-    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
-    address
-});
+/// on whatever bus the machine running the suite happens to have. The daemon
+/// outlives this test on purpose.
+static BUS_ADDRESS: LazyLock<String> = LazyLock::new(common::session_bus_address);
 
 /// The tokio runtime the fake portal is served from, kept alive for the whole
 /// binary: `zbus` is built with that backend here, so its tasks need one.

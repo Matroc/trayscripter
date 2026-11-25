@@ -16,9 +16,16 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn register(data: &std::path::Path) -> std::process::Output {
+    // The home a test gives the binary is the test's own: a build sandbox has
+    // no writable `$HOME`, and the binary writes its log and configuration
+    // where the XDG variables point.
     std::process::Command::new(env!("CARGO_BIN_EXE_trayscripter"))
         .arg("--register-scheme")
-        .env("XDG_DATA_HOME", data)
+        .env("HOME", data)
+        .env("XDG_DATA_HOME", data.join("data"))
+        .env("XDG_CONFIG_HOME", data.join("config"))
+        .env("XDG_STATE_HOME", data.join("state"))
+        .env("XDG_CACHE_HOME", data.join("cache"))
         .output()
         .expect("the binary runs")
 }
@@ -32,7 +39,7 @@ fn a_desktop_entry_claims_the_scheme() {
         "registration failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let desktop = data.join("applications/trayscripter-url.desktop");
+    let desktop = data.join("data/applications/trayscripter-url.desktop");
     let text = std::fs::read_to_string(&desktop).expect("the desktop entry");
     assert!(
         text.contains("MimeType=x-scheme-handler/trayscripter;"),

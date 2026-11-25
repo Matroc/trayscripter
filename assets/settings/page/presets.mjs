@@ -31,7 +31,7 @@ export function environmentPresets(defaults, platform) {
       fields: fill(platform === "windows"
         ? "docker run --rm -v {script_dir:slash}:/b:ro -v {cwd:slash}:/w -w /w alpine sh /b/{script_name}"
         : "docker run --rm -v {script_dir}:/b:ro -v {cwd}:/w -w /w alpine sh /b/{script_name}",
-        "", "#!/bin/sh\nexec {shebang} {plugin} {args}\n") },
+        "", "#!/bin/sh\nexec {shebang} /w/{plugin_rel:slash} {args}\n") },
     { label: "SSH — the script itself runs on a remote host", platforms: null,
       fields: fill("ssh user@host sh -c {script_text}", "", "{script_body}") },
     { label: "PuTTY — the script itself runs on a remote host", platforms: ["windows"],

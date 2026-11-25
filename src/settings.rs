@@ -65,6 +65,22 @@ pub const PAGE_PRESETS: &str = include_str!("../assets/settings/page/presets.mjs
 pub const PAGE_DIFF: &str = include_str!("../assets/settings/page/diff.mjs");
 /// The page's field registry: one row per configuration key it edits.
 pub const PAGE_FIELDS: &str = include_str!("../assets/settings/page/fields.mjs");
+/// The page's deep-link module: which tab a window opens on.
+pub const PAGE_DEEPLINK: &str = include_str!("../assets/settings/page/deeplink.mjs");
+
+/// The page's modules, each served at the path the script imports it by.
+///
+/// One list, so a module cannot exist as a file and be forgotten by the server:
+/// an import the page cannot fetch fails before any of the script runs, and the
+/// window opens empty.
+pub const PAGE_MODULES: &[(&str, &str)] = &[
+    ("/page/format.mjs", PAGE_FORMAT),
+    ("/page/draft.mjs", PAGE_DRAFT),
+    ("/page/presets.mjs", PAGE_PRESETS),
+    ("/page/diff.mjs", PAGE_DIFF),
+    ("/page/fields.mjs", PAGE_FIELDS),
+    ("/page/deeplink.mjs", PAGE_DEEPLINK),
+];
 
 #[cfg(test)]
 mod tests {
@@ -209,6 +225,23 @@ mod tests {
         assert!(PAGE_FORMAT.contains("export function formatInterval"));
         assert!(!PAGE_FORMAT.contains("export function pluginStatus"));
         assert!(JS.contains("from \"./page/format.mjs\""));
+        // Every module the script imports has to be in the served list: a
+        // missing route makes the import fail and the window opens empty.
+        let mut imported = 0;
+        for part in JS.split("from \"./page/").skip(1) {
+            let name = part.split('"').next().unwrap_or_default();
+            let route = format!("/page/{name}");
+            assert!(
+                PAGE_MODULES.iter().any(|(path, _)| *path == route),
+                "{route} is imported but not served"
+            );
+            imported += 1;
+        }
+        assert_eq!(
+            imported,
+            PAGE_MODULES.len(),
+            "a served module is never imported"
+        );
     }
 
     /// A plugin arrives from the snapshot as JSON, where `name`, `entry`,

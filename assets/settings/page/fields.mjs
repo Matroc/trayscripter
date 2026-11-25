@@ -34,7 +34,7 @@ export const SETTINGS_FIELDS = [
    tab edits these; the default entry is `form.environments[0]`. */
 export const ENVIRONMENT_FIELDS = [
   ["script", "Environment script", "code",
-    "runs the plugin; {plugin} {plugin_dir} {plugin_name} {args} {shebang} {command} {cwd} {path}; :raw disables quoting", null, null],
+    "runs the plugin; {plugin} {plugin_dir} {plugin_name} {plugin_rel} {args} {shebang} {command} {cwd} {path}; :raw disables quoting", null, null],
   ["command", "Environment runner", "area",
     "argv templates separated by ; tried in order; {script} is the body file; empty runs the body directly", null, null],
   ["path", "Environment PATH", "wide",

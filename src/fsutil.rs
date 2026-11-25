@@ -28,7 +28,10 @@ pub fn warn_if_not_private(path: &Path) {
 }
 
 /// An existing directory keeps its mode; tokens, scripts and logs live under
-/// these paths, so a group- or world-writable one is worth a warning.
+/// these paths, so one another user can *write* into is worth a warning: that
+/// is what lets them plant a script this process runs or replace the endpoint
+/// file. A directory that is merely readable — the 755 an older version left,
+/// or the 700 `~/Library/Application Support` itself — cannot be influenced.
 #[cfg(unix)]
 pub fn warn_if_not_private(path: &Path) {
     use std::os::unix::fs::MetadataExt;
@@ -38,7 +41,7 @@ pub fn warn_if_not_private(path: &Path) {
     if !metadata.is_dir() {
         return;
     }
-    let unsafe_bits = metadata.mode() & 0o077;
+    let unsafe_bits = metadata.mode() & 0o022;
     let owned = metadata.uid() == unsafe { libc::geteuid() };
     if unsafe_bits != 0 || !owned {
         log::warn!(

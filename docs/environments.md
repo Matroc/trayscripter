@@ -63,9 +63,10 @@ window runs.
 | `{script_name}` | that file's name | `command`, `presentation_command` |
 | `{script_posix}` | that path as a WSL2 distro sees it (`C:\a\b` → `/mnt/c/a/b`) | `command`, `presentation_command` |
 | `{script_text}` | the body itself, quoted as one argument — for a command that carries it to another machine (`ssh host sh -c {script_text}`) | `command`, `presentation_command` |
-| `{plugin}` | path of the plugin's own file | `script` only |
+| `{plugin}` | path of the plugin's own file, as this machine spells it | `script` only |
 | `{plugin_dir}` | the plugin's directory (its package directory for a package) | `script` only |
 | `{plugin_name}` | the plugin's file name | `script` only |
+| `{plugin_rel}` | the plugin's path inside `{cwd}` — what a container reaches it by, since the host's absolute path does not exist there | `script` only |
 | `{plugin_posix}` | the plugin path in distro form | `script` only |
 | `{args}` | the item's arguments, one argv entry each (`param1`, `param2`, … in order); joined with spaces under `:raw` | `script` only |
 | `{cwd}` | the working directory the child starts in (a packaged plugin's own directory, else the plugin's directory) | `command`, `script` |
@@ -242,14 +243,14 @@ body file is mounted read-only at `/b`.
 | Field | Linux, macOS | Windows |
 |---|---|---|
 | `command` | `docker run --rm -v {script_dir}:/b:ro -v {cwd}:/w -w /w alpine sh /b/{script_name}` | `docker run --rm -v {script_dir:slash}:/b:ro -v {cwd:slash}:/w -w /w alpine sh /b/{script_name}` |
-| `script` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` | `#!/bin/sh\nexec {shebang} {plugin} {args}\n` |
+| `script` | `#!/bin/sh\nexec {shebang} /w/{plugin_rel:slash} {args}\n` | `#!/bin/sh\nexec {shebang} /w/{plugin_rel:slash} {args}\n` |
 | `path` | empty | empty |
 
 ```toml
 [[environments]]
 name = "docker"
 command = "docker run --rm -v {script_dir}:/b:ro -v {cwd}:/w -w /w alpine sh /b/{script_name}"
-script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
+script = "#!/bin/sh\nexec {shebang} /w/{plugin_rel:slash} {args}\n"
 path = ""
 ```
 
@@ -260,16 +261,17 @@ backslashes:
 [[environments]]
 name = "docker"
 command = "docker run --rm -v {script_dir:slash}:/b:ro -v {cwd:slash}:/w -w /w alpine sh /b/{script_name}"
-script = "#!/bin/sh\nexec {shebang} {plugin} {args}\n"
+script = "#!/bin/sh\nexec {shebang} /w/{plugin_rel:slash} {args}\n"
 path = ""
 ```
 
-What a plugin sees: the image's `sh` and whatever the image ships, `/w` as the
-working directory (the plugin directory, the same path it has on the host),
-the body at `/b/{script_name}`, and the item arguments. `{plugin}` is the
-host's absolute path, which is why the body runs the plugin through `/w`: a
-plugin that needs its siblings uses the working directory. Only those two
-directories cross into the container.
+What a plugin sees: the image's `sh` and whatever the image ships, the plugin
+directory mounted at `/w` and made the working directory, the body at
+`/b/{script_name}`, and the item arguments. The body runs `/w/{plugin_rel}`,
+because `{plugin}` — the host's absolute path — does not exist inside the
+container; `$0` and `dirname "$0"` therefore point into `/w`, so a helper beside
+the plugin resolves the same way as on the host. Only those two directories
+cross into the container.
 Substitute `podman` for `docker` and the same arguments work, because the
 engine's `run`, `-v` and `-w` syntax is shared.
 

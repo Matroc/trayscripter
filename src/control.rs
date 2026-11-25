@@ -886,6 +886,21 @@ fn handle_http(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("x-trayscripter-token"))
         .map(|(_, value)| value.clone());
+    // The page's modules come from one list, so a module the script imports is
+    // one the server knows how to serve.
+    if request.method == "GET" {
+        if let Some((_, source)) = crate::settings::PAGE_MODULES
+            .iter()
+            .find(|(route, _)| *route == path)
+        {
+            return write_http(
+                &mut stream,
+                200,
+                "text/javascript; charset=utf-8",
+                source.as_bytes(),
+            );
+        }
+    }
     match (request.method.as_str(), path) {
         ("GET", "/settings" | "/settings/" | "/") => {
             // One ticket, one page. The token goes into that document and
@@ -947,36 +962,6 @@ fn handle_http(
             200,
             "text/javascript; charset=utf-8",
             crate::settings::JS.as_bytes(),
-        ),
-        ("GET", "/page/format.mjs") => write_http(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            crate::settings::PAGE_FORMAT.as_bytes(),
-        ),
-        ("GET", "/page/draft.mjs") => write_http(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            crate::settings::PAGE_DRAFT.as_bytes(),
-        ),
-        ("GET", "/page/presets.mjs") => write_http(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            crate::settings::PAGE_PRESETS.as_bytes(),
-        ),
-        ("GET", "/page/diff.mjs") => write_http(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            crate::settings::PAGE_DIFF.as_bytes(),
-        ),
-        ("GET", "/page/fields.mjs") => write_http(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            crate::settings::PAGE_FIELDS.as_bytes(),
         ),
         ("POST", "/rpc") => {
             // The credential is checked before the body is parsed: an

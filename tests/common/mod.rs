@@ -94,3 +94,63 @@ pub fn plugin_with(
         metadata,
     }
 }
+
+/// The address of a private session bus started for this test binary, also
+/// exported as `DBUS_SESSION_BUS_ADDRESS`.
+///
+/// A real `dbus-daemon`, so a test does not depend on whatever bus the machine
+/// running the suite happens to have. A distribution daemon reads
+/// `/etc/dbus-1/session.conf` for `--session`; a build with no sysconfdir — the
+/// Nix package — has no such file, so the `session.conf` beside the binary is
+/// named instead. The two are alternatives: a daemon given both refuses.
+pub fn session_bus_address() -> String {
+    let output = start_bus(None).expect("dbus-daemon must run for this test");
+    let output = if output.status.success() {
+        output
+    } else {
+        let config = session_config().expect("dbus-daemon ships session.conf");
+        start_bus(Some(&config)).expect("dbus-daemon must run for this test")
+    };
+    let address = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "dbus-daemon prints an address; it said: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })
+        .trim()
+        .to_string();
+    // Safety: written before any test thread calls into the notifier and never
+    // changed afterwards.
+    unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
+    address
+}
+
+/// One attempt at a private session bus, printing its address and pid.
+fn start_bus(config: Option<&Path>) -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new("dbus-daemon");
+    match config {
+        Some(config) => command.arg(format!("--config-file={}", config.display())),
+        None => command.arg("--session"),
+    };
+    command
+        .args(["--fork", "--print-address=1", "--print-pid=1"])
+        .output()
+}
+
+/// `<prefix>/bin/dbus-daemon` ships `<prefix>/share/dbus-1/session.conf`.
+fn session_config() -> Option<PathBuf> {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v dbus-daemon"])
+        .output()
+        .ok()?;
+    if !found.status.success() {
+        return None;
+    }
+    let binary = PathBuf::from(String::from_utf8_lossy(&found.stdout).trim().to_string());
+    let prefix = binary.parent()?.parent()?;
+    let config = prefix.join("share/dbus-1/session.conf");
+    config.is_file().then_some(config)
+}

@@ -1052,7 +1052,7 @@ trayscripter://refreshplugin?name=style
 trayscripter://refreshplugin?index=2&FOO=bar
 ```
 
-`name` resolves case-insensitively to the first enabled plugin with that name; `index` selects the *n*-th enabled plugin in discovery order, counting from zero (`README.md`, URL scheme; `src/url.rs`). At least one of the two is required (`refreshplugin needs ?name= or ?index=`). Every other query key becomes an environment variable for that run: the name is upper-cased and any character that is not a letter, digit or `_` becomes `_` (`src/url.rs`). When the caller is external, those variables are shown in a prompt first (`src/app.rs`).
+`name` resolves case-insensitively to the first enabled plugin with that name; `index` selects the *n*-th enabled plugin in discovery order, counting from zero (`src/url.rs`). At least one of the two is required (`refreshplugin needs ?name= or ?index=`). Every other query key becomes an environment variable for that run: the name is upper-cased and any character that is not a letter, digit or `_` becomes `_` (`src/url.rs`). When the caller is external, those variables are shown in a prompt first (`src/app.rs`).
 
 ### `enableplugin`
 
@@ -1107,7 +1107,7 @@ The rules, each enforced with a sentence the log shows:
 
 The installed name is the last path segment of the URL by default; a package's own root name takes precedence (`weather.1h.swiftbar` becomes `weather.1h`), and `name=` overrides both (`src/app.rs`). A package directory name must be at most 100 bytes, not start with a dot, contain no separator, `..` or NUL, and use only letters, digits, `.`, `_`, `(`, `)`, `+`, `-` and space (`src/package.rs`).
 
-An external caller gets a prompt listing every file, its byte count and its kind, with picture previews and a red warning when anything is not text or an image; nothing is written before the prompt is answered (`src/app.rs`, `src/confirm.rs`, [the user guide](user-guide.md)). A row inside a menu runs the command directly, because a menu names code that is already installed (`README.md`, URL scheme).
+An external caller gets a prompt listing every file, its byte count and its kind, with picture previews and a red warning when anything is not text or an image; nothing is written before the prompt is answered (`src/app.rs`, `src/confirm.rs`, [the user guide](user-guide.md)). A row inside a menu runs the command directly, because a menu names code that is already installed.
 
 ### `setephemeralplugin`
 
@@ -1115,7 +1115,7 @@ An external caller gets a prompt listing every file, its byte count and its kind
 trayscripter://setephemeralplugin?name=life&content=echo%20alive&exitafter=15
 ```
 
-Writes a session-only plugin into a private directory that only this run discovers. It disappears after `exitafter` seconds, on quit, and on the next start (`src/url.rs`). `name=` is required and uses the same 1–64 character rule as `addplugin`; `content` and `src` are alternatives (`setephemeralplugin takes ?content= or ?src=, not both`); an `src` must be http(s); an empty `content` removes a plugin of that name (`README.md`, URL scheme). It is one file by construction, so a `.zip` source is refused with `an ephemeral plugin is one file` (`src/url.rs`, `src/app.rs`).
+Writes a session-only plugin into a private directory that only this run discovers. It disappears after `exitafter` seconds, on quit, and on the next start (`src/url.rs`). `name=` is required and uses the same 1–64 character rule as `addplugin`; `content` and `src` are alternatives (`setephemeralplugin takes ?content= or ?src=, not both`); an `src` must be http(s); an empty `content` removes a plugin of that name. It is one file by construction, so a `.zip` source is refused with `an ephemeral plugin is one file` (`src/url.rs`, `src/app.rs`).
 
 ### `notify`
 

@@ -20,6 +20,7 @@ import {
   paramsText,
 } from "./page/format.mjs";
 import { configFrom, draftFrom } from "./page/draft.mjs";
+import { DETAIL_TABS, deepLinkFrom, TOP_TABS } from "./page/deeplink.mjs";
 import {
   applyFields,
   environmentPresets,
@@ -74,11 +75,7 @@ const state = {
   edit: null,               // the rename draft of the selected plugin
   // {plugin, tab} from the page URL, applied to the first snapshot: a menu row
   // that reports problems opens the window on that plugin's diagnostics.
-  deepLink: (() => {
-    const query = new URLSearchParams(location.search);
-    const plugin = query.get("plugin");
-    return plugin ? { plugin, tab: query.get("tab") || "diagnostics" } : null;
-  })(),
+  deepLink: deepLinkFrom(location.search),
   // The prompt an external URL is waiting on. A window gets it from the
   // snapshot; a browser page gets it from the URL and asks for it directly.
   confirmId: confirmParam,
@@ -307,11 +304,13 @@ function applySnapshot(snapshot) {
   if (state.deepLink) {
     const wanted = state.deepLink;
     state.deepLink = null;
-    if ((snapshot.plugins || []).some((plugin) => plugin.id === wanted.plugin)) {
+    if (!wanted.plugin) {
+      // A row that opens the configuration itself names the tab to land on.
+      if (TOP_TABS.includes(wanted.tab)) state.tab = wanted.tab;
+    } else if ((snapshot.plugins || []).some((plugin) => plugin.id === wanted.plugin)) {
       state.tab = "plugins";
       state.selection = { kind: "enabled", id: wanted.plugin };
-      const tabs = ["status", "output", "source", "info", "variables"];
-      state.detailTab = tabs.includes(wanted.tab) ? wanted.tab : "status";
+      state.detailTab = DETAIL_TABS.includes(wanted.tab) ? wanted.tab : "status";
     }
   }
   if (state.selection) {
