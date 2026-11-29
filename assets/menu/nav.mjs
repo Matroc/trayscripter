@@ -24,6 +24,9 @@ function shown(row) {
   return !row.hidden;
 }
 
+/** The rows a panel draws itself, which are the ones the keyboard walks. */
+const rowsOf = (panel) => panel.querySelectorAll(":scope > .row");
+
 /** The rows of one panel that the keyboard may reach, in drawing order. */
 export function reachable(rows) {
   return Array.from(rows || []).filter((row) => {
@@ -36,14 +39,14 @@ export function reachable(rows) {
 /** The first reachable row of a panel, or null. */
 export function firstRow(panel) {
   if (!panel || !panel.querySelectorAll) return null;
-  const rows = reachable(panel.querySelectorAll(":scope > .row"));
+  const rows = reachable(rowsOf(panel));
   return rows.length ? rows[0] : null;
 }
 
 /** The last reachable row of a panel, or null. */
 export function lastRow(panel) {
   if (!panel || !panel.querySelectorAll) return null;
-  const rows = reachable(panel.querySelectorAll(":scope > .row"));
+  const rows = reachable(rowsOf(panel));
   return rows.length ? rows[rows.length - 1] : null;
 }
 
@@ -54,9 +57,7 @@ export function lastRow(panel) {
  * opening a panel and pressing the arrow key twice in a row both need.
  */
 export function nextRow(panel, current, step) {
-  const rows = panel && panel.querySelectorAll
-    ? reachable(panel.querySelectorAll(":scope > .row"))
-    : [];
+  const rows = panel && panel.querySelectorAll ? reachable(rowsOf(panel)) : [];
   if (!rows.length) return null;
   const at = rows.indexOf(current);
   if (at < 0) return step < 0 ? rows[rows.length - 1] : rows[0];

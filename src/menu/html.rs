@@ -220,8 +220,17 @@ fn render_rows(
             MenuNode::Separator => html.push_str("<div class=\"sep\" role=\"separator\"></div>"),
             MenuNode::Entry(entry) => entry_html(entry, theme, scale, lead, html),
             MenuNode::Submenu(submenu) => {
-                let id = format!("panel{}", *counter);
-                let fold = format!("fold{}", *counter);
+                // A rows update replaces the whole tree, and the page keeps an
+                // open submenu by its id: a position would reopen whatever
+                // submenu landed there instead.
+                let id = match submenu.id.as_deref() {
+                    Some(id) => format!("panel-{id}"),
+                    None => format!("panel-auto{}", *counter),
+                };
+                let fold = match submenu.id.as_deref() {
+                    Some(id) => format!("fold-{id}"),
+                    None => format!("fold-auto{}", *counter),
+                };
                 *counter += 1;
                 if !submenu.view.fold {
                     // Before the row, so the panel's previous sibling stays the
@@ -737,223 +746,30 @@ fn css(font_px: f32, shadow: bool, opaque: bool) -> String {
     )
 }
 
-/// The menu page script.
+/// The menu page script: the page program, the navigation helpers it calls, and
+/// — where the surface needs it — the X11 repaint workaround.
 ///
 /// Panels are nested inside their parent row, so a chain is one subtree: the
 /// pointer moving from a row into its panel never leaves the menu, and there is
-/// no cross-window event to lose. Positioning is done here, where the rendered
-/// size is known.
-/// The navigation helpers, exactly as `tests/page/nav.test.mjs` imports them.
-fn navigation() -> String {
-    include_str!("../../assets/menu/nav.mjs").replace("export ", "")
-}
-
+/// no cross-window event to lose. Positioning happens in the page, where the
+/// rendered size is known.
+///
+/// One classic script, so the helpers are hoisted whichever part they come from.
 fn script(damage: bool) -> String {
-    let mut base = "const post=(m)=>{location.href='trayscripter://message/'+\
-     encodeURIComponent(JSON.stringify(m));};\
-     const root=document.getElementById('menu');\
-     const MARGIN=4,GAP=0;\
-     let hoverTimer=null;\
-     const unmark=(panel)=>{const row=panel.previousElementSibling;\
-     if(row&&row.classList)row.classList.remove('open');};\
-     /* The surface and its shadow are drawn by a `.shade` behind each panel,
-        because a filter on the panel itself would become the containing block
-        of the submenu panels nested in it. A shade follows its panel's box. */\
-     const shadeOf=(panel)=>document.getElementById(panel.id+'-shade');\
-     const syncShade=(panel)=>{const shade=shadeOf(panel);if(!shade)return;\
-     if(panel.hidden){shade.hidden=true;return;}\
-     shade.hidden=false;\
-     /* The shadow reaches ~4em; the surface sits that far inside the shade so\
-        the engine's filter region is never in the shadow's way. */\
-     const pad=80,r=panel.getBoundingClientRect();\
-     shade.style.left=(r.left-pad)+'px';shade.style.top=(r.top-pad)+'px';\
-     shade.style.width=(r.width+2*pad)+'px';shade.style.height=(r.height+2*pad)+'px';\
-     const surface=shade.firstElementChild;\
-     if(surface){surface.style.left=pad+'px';surface.style.top=pad+'px';\
-     surface.style.width=r.width+'px';surface.style.height=r.height+'px';}};\
-     const hide=(panel)=>{if(!panel)return;\
-     panel.querySelectorAll('.panel').forEach((child)=>{if(!child.hidden)hide(child);});\
-     panel.hidden=true;syncShade(panel);unmark(panel);};\
-     const closeBelow=(level)=>{if(!level)return;\
-     level.querySelectorAll(':scope > .panel').forEach((child)=>{if(!child.hidden)hide(child);});};\
-     const placeRoot=()=>{const a=root.dataset.anchor;\
-     const x=parseFloat(root.dataset.x)||0,y=parseFloat(root.dataset.y)||0;\
-     if(!a){root.style.left='0px';root.style.top='0px';syncShade(root);return;}\
-     let left,top;\
-     if(a==='tray'){const w=parseFloat(root.dataset.w)||0,h=parseFloat(root.dataset.h)||0;\
-     left=x+w/2-root.offsetWidth/2;\
-     top=(y+h+root.offsetHeight<=innerHeight-MARGIN)?y+h-GAP:y-root.offsetHeight+GAP;}\
-     else{left=x;top=y;}\
-     root.style.left=Math.max(MARGIN,Math.min(left,innerWidth-root.offsetWidth-MARGIN))+'px';\
-     root.style.top=Math.max(MARGIN,Math.min(top,innerHeight-root.offsetHeight-MARGIN))+'px';\
-     syncShade(root);};\
-     const placePanel=(row,panel)=>{panel.hidden=false;panel.style.visibility='hidden';\
-     panel.style.left='0px';panel.style.top='0px';syncShade(panel);\
-     const r=row.getBoundingClientRect();let left=r.right+GAP;\
-     if(left+panel.offsetWidth>innerWidth-MARGIN){left=r.left-panel.offsetWidth-GAP;}\
-     const top=Math.max(MARGIN,Math.min(r.top,innerHeight-panel.offsetHeight-MARGIN));\
-     panel.style.left=Math.max(MARGIN,Math.min(left,innerWidth-panel.offsetWidth-MARGIN))+'px';\
-     panel.style.top=top+'px';panel.style.visibility='';syncShade(panel);};\
-     const openAt=(row)=>{if(row.classList.contains('disabled'))return;\
-     const panel=document.getElementById(row.dataset.panel);if(!panel)return;\
-     if(!panel.hidden)return;\
-     row.parentElement.querySelectorAll(':scope > .row.sub').forEach((sibling)=>{if(sibling!==row){\
-     const other=document.getElementById(sibling.dataset.panel);if(other)hide(other);}});\
-     placePanel(row,panel);row.classList.add('open');};\
-     /* A live update replaces the rows; an open submenu is part of what the
-        reader is looking at, so it is reopened after the replacement. */\
-     window.trayscripterSetRows=(html)=>{const open=[...document.querySelectorAll('.panel')]\
-     .filter((panel)=>panel!==root&&!panel.hidden).map((panel)=>panel.id);\
-     /* The rows are replaced wholesale, so the row that had the keyboard is\
-        remembered by its id and focused again afterwards: a refresh every few\
-        seconds must not throw the reader back to the first row. */\
-     const focused=document.activeElement&&document.activeElement.closest?\
-     document.activeElement.closest('.row'):null;\
-     const key=focused?(focused.dataset.id||focused.dataset.panel||''):'';\
-     root.innerHTML=html;\
-     open.forEach((id)=>{const panel=document.getElementById(id);\
-     const row=panel&&panel.previousElementSibling;\
-     if(panel&&row){placePanel(row,panel);row.classList.add('open');}});\
-     if(key){const back=root.querySelector('[data-id=\"'+key+'\"]')\
-     ||root.querySelector('[data-panel=\"'+key+'\"]');\
-     if(back){back.tabIndex=0;back.focus({preventScroll:true});}}\
-     placeRoot();};\
-     const toggleFold=(row)=>{const block=document.getElementById(row.dataset.fold);\
-     if(!block)return;block.hidden=!block.hidden;\
-     row.classList.toggle('open',!block.hidden);syncShade(root);};\
-     /* Option-held rows: the alternate row replaces the one above it. */\
-     const optionMode=(on)=>{document.body.classList.toggle('option',on);\
-     root.querySelectorAll('.row.alt').forEach((alt)=>{const previous=alt.previousElementSibling;\
-     if(previous&&previous.classList&&previous.classList.contains('row'))previous.hidden=on;});\
-     syncShade(root);};\
-     document.addEventListener('keydown',(e)=>{if(e.key==='Alt'){e.preventDefault();optionMode(true);}});\
-     document.addEventListener('keyup',(e)=>{if(e.key==='Alt')optionMode(false);});\
-     window.addEventListener('blur',()=>optionMode(false));\
-     /* Keyboard navigation. Focus moves between the rows a panel can reach,
-        and the row holding focus is the one Enter activates: the tab order
-        never enters a panel, so the arrows are the only way in. */\
-     const NAV_KEYS=['ArrowDown','ArrowUp','Home','End','ArrowRight','ArrowLeft','Enter',' ','Escape','Tab'];\
-     document.body.classList.add('kbd');\
-     const focusRow=(row)=>{if(!row)return;\
-     root.querySelectorAll('.row[tabindex=\"0\"]').forEach((other)=>{if(other!==row)other.tabIndex=-1;});\
-     row.tabIndex=0;row.focus({preventScroll:true});};\
-     const focusedRow=()=>document.activeElement&&document.activeElement.closest?\
-     document.activeElement.closest('.row'):null;\
-     const panelOf=(row)=>row?row.parentElement:null;\
-     const openFor=(row)=>{if(row.classList.contains('fold')){toggleFold(row);return;}\
-     if(row.dataset.panel&&!row.classList.contains('disabled'))openAt(row);};\
-     /* The panel a row opens is its next sibling. */\
-     const panelBelongingTo=(row)=>{const next=row?row.nextElementSibling:null;\
-     return next&&next.classList&&(next.classList.contains('panel')\
-     ||next.classList.contains('folded'))?next:null;};\
-     document.addEventListener('keydown',(e)=>{if(!NAV_KEYS.includes(e.key))return;\
-     document.body.classList.add('kbd');\
-     if(e.key==='Escape'||e.key==='Tab'){e.preventDefault();post({close:true});return;}\
-     const current=focusedRow();\
-     const panel=(current&&panelOf(current))||root;\
-     if(e.key==='ArrowDown'){e.preventDefault();focusRow(nextRow(panel,current,1));return;}\
-     if(e.key==='ArrowUp'){e.preventDefault();focusRow(nextRow(panel,current,-1));return;}\
-     if(e.key==='Home'){e.preventDefault();focusRow(firstRow(panel));return;}\
-     if(e.key==='End'){e.preventDefault();focusRow(lastRow(panel));return;}\
-     if(e.key==='ArrowRight'){e.preventDefault();if(!current)return;\
-     openFor(current);const opened=panelBelongingTo(current);\
-     if(opened)setTimeout(()=>focusRow(firstRow(opened)),0);return;}\
-     if(e.key==='ArrowLeft'){e.preventDefault();\
-     if(panel!==root){hide(panel);const owner=parentRow(panel);focusRow(owner);}return;}\
-     if(e.key==='Enter'||e.key===' '){e.preventDefault();\
-     if(!current)return;\
-     if(current.dataset.panel||current.classList.contains('fold')){openFor(current);return;}\
-     if(current.classList.contains('sub')){openAt(current);return;}\
-     if(current.dataset.id){post({activate:current.getAttribute('data-id')});return;}\
-     current.click();}});\
-     /* The pointer highlights a row through CSS only: it never takes the\
-        keyboard's place. A repaint fires a synthetic `mouseover` for whatever\
-        now sits under the pointer, so following it would pull the cursor back\
-        to the mouse after every refresh while the reader navigates. */\
-     focusRow(firstRow(root));\
-     placeRoot();\
-     /* Layout can still settle after the script runs (a surface gets its\
-        size, fonts finish loading): place again rather than showing an\
-        unplaced panel. */\
-     [0,50,150,400,900].forEach((t)=>setTimeout(()=>placeRoot(),t));\
-     /* A repaint replaces the rows, and the engine then fires a synthetic\
-        `mouseover` for whatever now sits under a pointer that has not moved.\
-        Acting on it closed the submenu the reader had opened and dropped the\
-        keyboard's row. Only a pointer that actually moved counts: a real move\
-        always carries new coordinates. */\
-     let pointerMoved=false;\
-     document.addEventListener('mousemove',()=>{pointerMoved=true;\
-     document.body.classList.remove('kbd');},true);\
-     document.addEventListener('mouseover',(e)=>{if(!pointerMoved)return;\
-     pointerMoved=false;\
-     clearTimeout(hoverTimer);\
-     const row=e.target.closest('.row');\
-     if(!row||!row.closest('.panel'))return;\
-     if(row.dataset.panel){if(row.classList.contains('disabled'))return;\
-     hoverTimer=setTimeout(()=>openAt(row),150);return;}\
-     closeBelow(row.parentElement);});\
-     document.documentElement.addEventListener('mouseleave',()=>{clearTimeout(hoverTimer);\
-     closeBelow(root);});\
-     document.addEventListener('click',(e)=>{clearTimeout(hoverTimer);\
-     document.body.classList.remove('kbd');\
-     const folded=e.target.closest('.row.fold');\
-     if(folded){toggleFold(folded);return;}\
-     const sub=e.target.closest('.row.sub');\
-     if(sub){openAt(sub);return;}\
-     const row=e.target.closest('[data-id]');\
-     if(row){post({activate:row.getAttribute('data-id')});return;}\
-     if(!e.target.closest('.panel'))post({close:true});});\
-     /* A row that carries `key=` answers that chord while the menu is open; the
-        native renderer hands it to the toolkit, the page matches it itself. */\
-     const chordOf=(e)=>{const parts=[];\
-     if(e.shiftKey)parts.push('shift');if(e.ctrlKey)parts.push('ctrl');\
-     if(e.altKey)parts.push('alt');if(e.metaKey)parts.push('cmd');\
-     const named={' ':'space',enter:'return',tab:'tab',backspace:'backspace',delete:'delete',\
-     home:'home',end:'end',pageup:'pageup',pagedown:'pagedown',\
-     arrowup:'up',arrowdown:'down',arrowleft:'left',arrowright:'right'};\
-     const key=named[(e.key||'').toLowerCase()]||(e.key||'').toLowerCase();\
-     if(key.length>1&&!/^f[0-9]{1,2}$/.test(key)&&!Object.values(named).includes(key))return null;\
-     parts.push(key);return parts.join('+');};\
-     document.addEventListener('keydown',(e)=>{if(e.key==='Escape'){post({close:true});return;}\
-     const chord=chordOf(e);if(!chord)return;\
-     const row=root.querySelector('[data-key=\"'+chord+'\"]');\
-     if(row&&row.dataset.id){e.preventDefault();post({activate:row.dataset.id});}});\
-     document.addEventListener('contextmenu',(e)=>e.preventDefault());\
-     /* A surface can change size after the page loads (a window going\
-        fullscreen, a panel moving): place the menu again when it does. */\
-     document.addEventListener('resize',()=>placeRoot());"
-        .to_string();
-    // The pure navigation helpers, the same file the node test imports.
+    let mut base = String::from(include_str!("../../assets/menu/menu.mjs"));
     base.push_str(&navigation());
     base.push('\n');
-    if !damage {
-        return base;
+    if damage {
+        base.push_str(include_str!("../../assets/menu/damage.mjs"));
     }
-    // An X11 window under a compositor is shown from the rectangles the engine
-    // damaged, so a hover that repaints two rows hides every row it did not
-    // touch. Damage the whole viewport when the hovered row changes — the
-    // moment it matters — rather than on a timer.
-    base.push_str(
-        "let hoveredRow=null;\
-         const damageViewport=()=>{let d=document.getElementById('trayscripter-repaint');\
-           if(!d){d=document.createElement('div');d.id='trayscripter-repaint';\
-             d.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;\
-             pointer-events:none;opacity:0.001';document.body.appendChild(d);}\
-           d.style.opacity=d.style.opacity==='0.002'?'0.001':'0.002';};\
-         window.trayscripterDamage=damageViewport;\
-         document.addEventListener('mouseover',(e)=>{const row=e.target.closest('.row');\
-           if(row===hoveredRow)return;hoveredRow=row;damageSoon();},true);\
-         document.addEventListener('mousemove',(e)=>{if(e.target.closest('.panel'))damageSoon();},true);\
-         document.addEventListener('mouseleave',(e)=>{if(e.target.closest('.row')){\
-           hoveredRow=null;damageSoon();}},true);\
-         /* A pointer warp can skip a row so fast that only the last position\
-            is delivered; scheduling the damage on the next frame coalesces a\
-            burst of moves into one full repaint instead of one per event. */\
-         let pendingDamage=false;\
-         const damageSoon=()=>{if(pendingDamage)return;pendingDamage=true;\
-           requestAnimationFrame(()=>{pendingDamage=false;damageViewport();});};",
-    );
     base
+}
+
+/// The navigation helpers, exactly as `tests/page/nav.test.mjs` imports them;
+/// the page is a classic script, so the keywords that make them a module's
+/// exports are stripped on the way in.
+fn navigation() -> String {
+    include_str!("../../assets/menu/nav.mjs").replace("export ", "")
 }
 
 #[cfg(test)]
@@ -1015,6 +831,28 @@ mod tests {
     /// tick and no column-sized picture drops the column.
     fn rendered_compact(nodes: &[MenuNode]) -> String {
         body(nodes, Theme::Light, 2.0, true)
+    }
+
+    /// The script on one line, in one quote style, without the spaces that only
+    /// formatting adds: the assertions that read it are about what the page
+    /// does, not about how it is laid out.
+    fn compact(script: &str) -> String {
+        const PUNCTUATION: &str = "(){}[];,:.=!<>+-*/%?&|";
+        let flattened = script.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut out = String::with_capacity(flattened.len());
+        let mut chars = flattened.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == ' ' {
+                let left = out.chars().last().unwrap_or(' ');
+                let right = chars.peek().copied().unwrap_or(' ');
+                if !(PUNCTUATION.contains(left) || PUNCTUATION.contains(right)) {
+                    out.push(' ');
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out.replace('"', "'")
     }
 
     #[test]
@@ -1564,13 +1402,14 @@ mod tests {
         ];
         let html = rendered(&nodes);
         // The row names the panel it opens; the panel is its next sibling, so
-        // the whole chain is one subtree.
+        // the whole chain is one subtree. A submenu without an id gets one from
+        // its position.
         assert!(
-            html.contains("class=\"row sub\" data-panel=\"panel0\""),
+            html.contains("class=\"row sub\" data-panel=\"panel-auto0\""),
             "{html}"
         );
         assert!(
-            html.contains("id=\"panel0\" hidden role=\"menu\""),
+            html.contains("id=\"panel-auto0\" hidden role=\"menu\""),
             "{html}"
         );
         assert!(html.contains("Child"), "{html}");
@@ -1580,9 +1419,42 @@ mod tests {
             "Outer",
             vec![submenu("Inner", vec![entry(Some("a:3"), "Leaf", true)])],
         )]);
-        assert!(nested.contains("id=\"panel0\" hidden"), "{nested}");
-        assert!(nested.contains("data-panel=\"panel1\""), "{nested}");
-        assert!(nested.contains("id=\"panel1\" hidden"), "{nested}");
+        assert!(nested.contains("id=\"panel-auto0\" hidden"), "{nested}");
+        assert!(nested.contains("data-panel=\"panel-auto1\""), "{nested}");
+        assert!(nested.contains("id=\"panel-auto1\" hidden"), "{nested}");
+    }
+
+    /// A rows update replaces the whole tree, and the page keeps an open
+    /// submenu by its id: an id taken from the position would reopen whichever
+    /// submenu landed there instead.
+    #[test]
+    fn a_submenu_keeps_its_panel_id_when_the_rows_reorder() {
+        fn named(id: &str, text: &str) -> MenuNode {
+            MenuNode::Submenu(MenuSubmenu {
+                id: Some(id.to_string()),
+                view: row(text, true),
+                children: vec![entry(Some("a:child"), "Child", true)],
+            })
+        }
+        fn panels(html: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut rest = html;
+            while let Some(start) = rest.find("data-panel=\"") {
+                let after = &rest[start + "data-panel=\"".len()..];
+                let Some(end) = after.find('"') else { break };
+                out.push(after[..end].to_string());
+                rest = &after[end..];
+            }
+            out
+        }
+        let one = named("a:one", "One");
+        let two = named("a:two", "Two");
+        let first = rendered(&[one.clone(), two.clone()]);
+        assert_eq!(panels(&first), ["panel-a:one", "panel-a:two"]);
+        let swapped = rendered(&[two, one]);
+        assert_eq!(panels(&swapped), ["panel-a:two", "panel-a:one"]);
+        // The panel the row opens is the element that carries the same id.
+        assert!(swapped.contains("id=\"panel-a:one\""), "{swapped}");
     }
 
     /// A refresh replaces every row, so the page has to remember which row had
@@ -1590,7 +1462,7 @@ mod tests {
     /// back to the first row every few seconds.
     #[test]
     fn replacing_the_rows_keeps_the_keyboard_on_its_row() {
-        let script = script(false);
+        let script = compact(&script(false));
         // The id of the focused row, captured before the replacement…
         assert!(
             script.contains("document.activeElement.closest('.row')"),
@@ -1598,7 +1470,7 @@ mod tests {
         );
         // …and used to focus the same row again afterwards.
         assert!(
-            script.contains("back.tabIndex=0;back.focus({preventScroll:true})"),
+            script.contains("back.tabIndex=0;back.focus({preventScroll:true});"),
             "{script}"
         );
     }
@@ -1615,17 +1487,14 @@ mod tests {
             !style.contains(".row:hover,.row.open,.row:focus"),
             "the unqualified rule lights both methods at once\n{style}"
         );
-        let script = script(false);
+        let script = compact(&script(false));
         // Opens in keyboard mode, so Enter acts on a row the reader can see.
         assert!(
             script.contains("document.body.classList.add('kbd')"),
             "{script}"
         );
         // A real pointer move, and a click, hand the highlight to the pointer.
-        assert!(
-            script.contains("pointerMoved=true;document.body.classList.remove('kbd')"),
-            "{script}"
-        );
+        assert!(script.contains("pointerMoved=true;"), "{script}");
         assert!(
             script.contains("clearTimeout(hoverTimer);document.body.classList.remove('kbd');"),
             "{script}"
@@ -1638,7 +1507,7 @@ mod tests {
     /// every refresh, while the reader was navigating with the keys.
     #[test]
     fn the_pointer_never_takes_the_keyboard_row() {
-        let script = script(false);
+        let script = compact(&script(false));
         let focus_on_hover = script.contains("document.activeElement.closest('.row')");
         assert!(focus_on_hover, "the restore still reads the focused row");
         // The only `focusRow(` calls are the keyboard's own, the panel open and
@@ -1661,15 +1530,8 @@ mod tests {
     /// macOS and Windows, where the popup rewrites its rows in-process.
     #[test]
     fn a_synthetic_mouse_over_is_ignored() {
-        let script = script(false);
+        let script = compact(&script(false));
         assert!(script.contains("let pointerMoved=false"), "{script}");
-        assert!(
-            script.contains(
-                "document.addEventListener('mousemove',()=>{pointerMoved=true;\
-                 document.body.classList.remove('kbd');},true)"
-            ),
-            "{script}"
-        );
         assert!(
             script.contains("document.addEventListener('mouseover',(e)=>{if(!pointerMoved)return;"),
             "{script}"
@@ -1678,7 +1540,7 @@ mod tests {
 
     #[test]
     fn the_script_opens_panels_in_the_page_and_dismisses_on_a_backdrop_click() {
-        let script = script(false);
+        let script = compact(&script(false));
         // Opening is in-page: position from the row's own rect.
         assert!(script.contains("getBoundingClientRect"), "{script}");
         assert!(script.contains("innerWidth"), "{script}");

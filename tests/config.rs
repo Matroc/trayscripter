@@ -23,13 +23,26 @@ fn missing_explicit_file_names_the_path() {
     assert!(error.contains("nope.toml"), "{error}");
 }
 
+/// A key this build does not read is ignored, and the keys it does read still
+/// load: a file from a newer build, or one with a typo, is not a dead end.
 #[test]
-fn unknown_key_is_reported() {
+fn an_unknown_key_is_ignored() {
     let dir = common::temp_dir("config-unknown");
     let path = dir.join("config.toml");
-    common::write_raw(&path, "mystery = 3\n");
-    let error = format!("{:#}", Config::load(Some(&path)).unwrap_err());
-    assert!(error.contains("mystery"), "{error}");
+    common::write_raw(&path, "mystery = 3\ntimeout_secs = 5\n");
+    let config = Config::load(Some(&path)).unwrap();
+    assert_eq!(config.timeout_secs, 5);
+}
+
+/// Ignoring an unknown key must not turn the check off: a known key with a
+/// value of the wrong type is still refused.
+#[test]
+fn a_known_key_of_the_wrong_type_is_an_error() {
+    let dir = common::temp_dir("config-wrong-type");
+    let path = dir.join("config.toml");
+    common::write_raw(&path, "timeout_secs = \"x\"\n");
+    let error = Config::load(Some(&path)).unwrap_err().to_string();
+    assert!(error.contains("timeout_secs"), "{error}");
 }
 
 #[test]

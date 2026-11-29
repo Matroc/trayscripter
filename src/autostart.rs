@@ -86,6 +86,18 @@ fn is_ours(text: &str) -> bool {
 #[cfg(not(windows))]
 fn set_enabled_at(enabled: bool, path: &Path) -> Result<(), String> {
     if enabled {
+        // A file a package manager owns is a symlink into its own store, and
+        // the session reads that entry. Writing here would replace the link
+        // with a copy that goes stale on the next update.
+        let managed =
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if managed {
+            log::info!(
+                "the autostart entry at {} is managed outside trayscripter; leaving it alone",
+                path.display()
+            );
+            return Ok(());
+        }
         let exe = std::env::current_exe()
             .and_then(|path| path.canonicalize())
             .map_err(|e| format!("cannot find the executable: {e}"))?;
@@ -215,6 +227,28 @@ mod tests {
         std::fs::write(&path, "[Desktop Entry]\nExec=/bin/true\n").unwrap();
         set_enabled_at(false, &path).unwrap();
         assert!(path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A home-manager module publishes the entry as a store symlink. Enabling
+    /// must not replace the link with a copy: the module owns the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_autostart_entry_is_left_alone() {
+        let path = scratch("symlink");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.parent().unwrap().join("managed.desktop");
+        std::fs::write(&target, "[Desktop Entry]\nExec=/bin/managed\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        set_enabled_at(true, &path).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is still a link"
+        );
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

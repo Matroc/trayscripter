@@ -41,7 +41,7 @@ The detail pane has five tabs, and **Variables** appears only when the plugin de
 |Tab|Contents|
 |---|---|
 |**Status**|Title, version, author, entry file, root, running state, next due, last updated, last run and reason, last error, the cron schedule with any rejected entries, and an **Effective environment** disclosure listing every variable the script receives.|
-|**Output & logs**|Last run status, stdout with line numbers, stderr, parser diagnostics as a table with line numbers, the parsed output tree, and the plugin's own log entries with a substring filter.|
+|**Output & logs**|Last run status, stdout with line numbers, stderr, parser diagnostics as a table with line numbers, the parsed output tree, and the plugin's own log entries with a substring filter. A `trayscripter://settingspage?tab=diagnostics` link and a row that asks for a plugin's diagnostics both land here.|
 |**Source**|The entry file's text, capped at the first 256 KiB (`ControlRequest::PluginSource`).|
 |**Info**|Metadata, the chosen renderer and the reason for it, and the declared variables with type, default and description.|
 |**Variables**|One control per declared variable; **Save variables** writes them to the plugin's `<entry>.vars.json` beside the entry. A boolean is a checkbox, a select offers its options, and a number that is not a number blocks saving.|
@@ -323,7 +323,7 @@ A plugin that disappears from the list while its file is present is the symptom:
 Four things a reader may need to do when moving an existing setup to this build:
 
 - A plugin disabled in an older version's `state.json` is renamed to `<name>.disabled` once at startup, and a `state-migrated` marker beside the state file records that the list has been consumed. From then on `state.json` is not read at all; disabling and enabling happen through the file name (`src/plugin.rs`, `migrate_legacy_disabled_at`). What you see is the plugin under **Disabled**, not in the tray.
-- An existing `config.toml` needs no change: no configuration key is renamed in this build. A key this build does not know is refused at load, so keep a copy before hand-editing (`src/config.rs`, `deny_unknown_fields`).
+- An existing `config.toml` needs no change: no configuration key is renamed in this build. A value of the wrong type is refused at load and the file is left alone; a key this build does not know is logged as `ignoring unknown configuration key` and ignored, so a file written by a newer build still loads (`src/config.rs`).
 - A SwiftBar packaged plugin that was copied into the plugin folder by hand keeps working; drop the directory in with or without its `.swiftbar` suffix. Its `plugin.*` entry is what makes it a package (`src/plugin.rs`, `is_bundle_dir`; [the plugin reference](plugin-reference.md)).
 - A package installed from a link now arrives as a directory named after the source, and **Add package…** stages a directory through the preview dialog. Its files, pictures and binaries are listed before anything is written (`src/package.rs`).
 

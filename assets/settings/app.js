@@ -108,14 +108,6 @@ function platformName() {
   return (state.snapshot && state.snapshot.platform) || "";
 }
 
-/* A row names the platforms it applies to, and `@`-prefixed entries are
-   conditions on the environment being edited rather than platforms: the action
-   templates exist only while actions may use their own environment. */
-
-/* The preset that matches `target`, or null when a field was edited by hand. */
-
-/* The presets that mean something on this machine. */
-
 function presetRow(title, presets, target) {
   const row = el("div", "setting");
   row.append(el("label", "name", title));
@@ -144,9 +136,6 @@ function presetRow(title, presets, target) {
   row.append(el("span", "help", chosen ? "" : "edited by hand"));
   return row;
 }
-
-/* Write every field of a preset into `target`: a whole environment pair, or the
-   presentation pair of the form. */
 
 function $(selector, root) { return (root || document).querySelector(selector); }
 function $$(selector, root) { return Array.from((root || document).querySelectorAll(selector)); }
@@ -239,9 +228,6 @@ const regions = new Map();
 const ui = { tab: "", shell: null, parts: {}, confirmShell: false };
 let replacements = 0;
 let forced = false;
-
-/* What a node shows, as one string: the value a region compares to decide
-   whether it has to be replaced at all. */
 
 /* Whether replacing `node` would take something out from under the reader. A
    button is not that: the reader clicked it, and it is replaced with its pane. */
@@ -2113,10 +2099,8 @@ function revertDraft() {
 
 /// A scale setting: a slider over 0.25..4 in 0.05 steps and a field that takes
 /// any positive number, kept in step with each other.
-function scaleRow(form, key, label, apply, initial) {
-  const value = initial !== undefined
-    ? initial
-    : (form && form[key] !== undefined ? Number(form[key]) : 1);
+function scaleRow(form, key, label, apply) {
+  const value = form && form[key] !== undefined ? Number(form[key]) : 1;
   const row = el("div", "row scale-row");
   row.append(el("span", "index", label));
   const slider = el("input");
@@ -2151,9 +2135,6 @@ function scaleRow(form, key, label, apply, initial) {
   row.append(slider, field);
   return row;
 }
-
-/** Strict conversion, as the previous window's form did: a value that is not
-    a whole number is refused, not truncated. */
 
 /* ---------- logs tab ---------- */
 
@@ -2244,14 +2225,6 @@ function logPane() {
 /* ---------- scale ---------- */
 
 let scaleFactor = 1;
-
-/* The page unit is 0.1vw (1000 design units are the viewport width); this
-   multiplies it, because some WebKitGTK builds draw at a scale the page cannot
-   discover. The value is the reader's, kept per browser. */
-function loadScale() {
-  const saved = Number(localStorage.getItem("trayscripter.pageScale"));
-  return isFinite(saved) && saved > 0 ? saved : 1;
-}
 
 function setScale(value) {
   localStorage.setItem("trayscripter.pageScale", String(value));

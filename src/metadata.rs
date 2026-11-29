@@ -187,7 +187,13 @@ fn tags(script: &str) -> Vec<(String, String)> {
         }
         let content_start = &after_prefix[name_end + 1..];
         let closing = format!("</{prefix}.{name}>");
-        let Some(close) = content_start.find(&closing) else {
+        // The closing tag matches whatever case the plugin wrote: an HTML tag
+        // name is case-insensitive, and the offsets are the same because a tag
+        // name and prefix are ASCII.
+        let Some(close) = content_start
+            .to_ascii_lowercase()
+            .find(&closing.to_ascii_lowercase())
+        else {
             rest = content_start;
             continue;
         };
@@ -475,13 +481,8 @@ pub fn write_vars(path: &Path, map: &VarsMap) -> Result<(), String> {
         }
         _ => path.to_path_buf(),
     };
-    let tmp = target.with_file_name(format!(
-        ".{}.tmp",
-        target.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    crate::fsutil::write_private(&tmp, text.as_bytes())
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))
+    crate::fsutil::replace_private(&target, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", target.display()))
 }
 
 #[cfg(test)]
@@ -504,6 +505,14 @@ mod tests {
         assert!(!m.run_in_bash);
         assert_eq!(m.plugin_type, "streamable");
         assert!(m.has_about());
+    }
+
+    /// HTML tag names are case-insensitive, so a plugin that writes
+    /// `</Xbar.Title>` still gets its title.
+    #[test]
+    fn a_closing_tag_matches_in_any_case() {
+        let metadata = parse("<xbar.title>Mixed</Xbar.Title>");
+        assert_eq!(metadata.title, "Mixed");
     }
 
     #[test]

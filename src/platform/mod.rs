@@ -118,9 +118,17 @@ impl seams::FilePicker for DesktopPicker {
 fn chooser(picked: Option<PathBuf>, started: std::time::Instant) -> Option<PathBuf> {
     match &picked {
         Some(path) => log::info!("chooser returned {}", path.display()),
-        None if started.elapsed() < std::time::Duration::from_secs(1) => log::warn!(
-            "no chooser opened: the XDG desktop portal is not running and zenity is not installed, so type the path in the field instead"
-        ),
+        None if started.elapsed() < std::time::Duration::from_secs(1) => {
+            // Linux asks the XDG portal first and falls back to `zenity`; the
+            // other platforms ask the desktop's own API, which either answers
+            // or is not there.
+            #[cfg(target_os = "linux")]
+            log::warn!(
+                "no chooser opened: the XDG desktop portal is not running and zenity is not installed, so type the path in the field instead"
+            );
+            #[cfg(not(target_os = "linux"))]
+            log::warn!("no chooser opened; type the path in the field instead");
+        }
         None => log::info!("chooser cancelled"),
     }
     picked

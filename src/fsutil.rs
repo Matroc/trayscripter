@@ -84,6 +84,63 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Replace `target` with `contents` atomically: a private temporary file in the
+/// same directory, then a rename over the target.
+///
+/// The temporary name carries the process and a counter, so two writers in one
+/// directory never share it.
+pub fn replace_private(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = target
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let tmp = target.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    write_private(&tmp, contents)?;
+    match fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Write a file that is meant to be executed, and only by its owner: created
+/// with mode 0700 and never through a symlink.
+pub fn write_private_executable(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a symlink; refusing to write through it",
+                path.display()
+            )));
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// The permissions these paths are created with, and the symlink refusal that
 /// keeps a predictable file name from becoming a write into someone's file.
 #[cfg(all(test, unix))]

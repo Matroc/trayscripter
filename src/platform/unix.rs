@@ -76,11 +76,6 @@ pub fn default_environment_command() -> String {
 /// exists on Debian-style systems, so the first installed candidate is used
 /// instead of handing the user a template that cannot work.
 pub fn default_presentation_command() -> String {
-    if let Ok(terminal) = std::env::var("TERMINAL") {
-        if !terminal.trim().is_empty() {
-            return "$TERMINAL -e {script}".to_string();
-        }
-    }
     // `-e` is not universal: kitty and foot take the program positionally and
     // wezterm needs `start`. Each entry carries the form its program accepts.
     const CANDIDATES: [(&str, &str); 8] = [
@@ -93,6 +88,23 @@ pub fn default_presentation_command() -> String {
         ("foot", "{program} {script}"),
         ("xterm", "{program} -e {script}"),
     ];
+    if let Ok(terminal) = std::env::var("TERMINAL") {
+        let terminal = terminal.trim();
+        if !terminal.is_empty() {
+            // A `$TERMINAL` that names one of the programs above needs that
+            // program's form, with the value's own path as the program; another
+            // terminal keeps the template's `-e` and the variable, so the
+            // session decides what it means.
+            let base = std::path::Path::new(terminal)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some((_, form)) = CANDIDATES.iter().find(|(program, _)| *program == base) {
+                return form.replace("{program}", terminal);
+            }
+            return "$TERMINAL -e {script}".to_string();
+        }
+    }
     match CANDIDATES
         .iter()
         .find(|(program, _)| on_path(program))

@@ -429,6 +429,13 @@ fn query_params(query: &str) -> Result<Params, String> {
         // gets the escape that is wrong, not a plugin name it never meant.
         let key = crate::webview::percent_decode(key)?;
         let value = crate::webview::percent_decode(value)?;
+        // A NUL cannot travel in an environment variable: std refuses it at
+        // `Command::env`, which disables the plugin until the entry is
+        // consumed. The link is where the value comes from, so it is refused
+        // here, with the key the link named.
+        if value.contains('\0') {
+            return Err(format!("{key}: the value contains a NUL byte"));
+        }
         map.insert(key.to_lowercase(), value);
     }
     Ok(Params { map })
@@ -591,6 +598,18 @@ pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, UrlError>
         .get(src)
         .call()
         .map_err(|e| UrlError::Download(format!("cannot download {src}: {e}")))?;
+    // A redirect is followed before the body is read, so the final URI is where
+    // the bytes come from. An https source that lands on http has lost the
+    // transport the caller asked for, and the body is dropped unread.
+    {
+        use ureq::ResponseExt;
+        let final_uri = response.get_uri().to_string();
+        if scheme_downgraded(src, &final_uri) {
+            return Err(UrlError::Download(format!(
+                "refused a redirect from https to http: {final_uri}"
+            )));
+        }
+    }
     if response
         .body()
         .content_length()
@@ -623,6 +642,22 @@ pub fn download_with_limit(src: &str, limit: usize) -> Result<Vec<u8>, UrlError>
         )));
     }
     Ok(bytes)
+}
+
+/// Whether following a redirect from `from` to `final_uri` dropped https for
+/// plain http.
+///
+/// `download_with_limit` drops such a response unread: a source the caller
+/// named as https must not arrive over a transport it never accepted.
+pub(crate) fn scheme_downgraded(from: &str, final_uri: &str) -> bool {
+    let scheme = |value: &str| {
+        value
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    scheme(from) == "https" && scheme(final_uri) == "http"
 }
 
 /// Install the `trayscripter://` handler for this user.
@@ -1011,34 +1046,36 @@ pub fn unregister_scheme() -> Result<(), UrlError> {
     };
     let dir = data.join("applications");
     let desktop = dir.join(DESKTOP_FILE);
-    let metadata = match std::fs::symlink_metadata(&desktop) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    match std::fs::symlink_metadata(&desktop) {
+        Ok(metadata) if !metadata.is_file() => {
+            log::debug!("{} is not a regular file; left alone", desktop.display());
+        }
+        Ok(_) => {
+            let body = std::fs::read_to_string(&desktop)
+                .map_err(|e| UrlError::Scheme(format!("cannot read {}: {e}", desktop.display())))?;
+            if !body.contains(&format!("MimeType={SCHEME_TYPE};")) {
+                log::debug!(
+                    "{} was not written by this app; left alone",
+                    desktop.display()
+                );
+            } else {
+                std::fs::remove_file(&desktop).map_err(|e| {
+                    UrlError::Scheme(format!("cannot remove {}: {e}", desktop.display()))
+                })?;
+                update_desktop_database(&dir);
+                log::info!("unregistered trayscripter:// for {}", desktop.display());
+            }
+        }
+        // No handler entry: the cache entry is still this app's to withdraw.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(UrlError::Scheme(format!(
                 "cannot read {}: {e}",
                 desktop.display()
             )))
         }
-    };
-    if !metadata.is_file() {
-        log::debug!("{} is not a regular file; left alone", desktop.display());
-        return Ok(());
     }
-    let body = std::fs::read_to_string(&desktop)
-        .map_err(|e| UrlError::Scheme(format!("cannot read {}: {e}", desktop.display())))?;
-    if !body.contains(&format!("MimeType={SCHEME_TYPE};")) {
-        log::debug!(
-            "{} was not written by this app; left alone",
-            desktop.display()
-        );
-        return Ok(());
-    }
-    std::fs::remove_file(&desktop)
-        .map_err(|e| UrlError::Scheme(format!("cannot remove {}: {e}", desktop.display())))?;
-    update_desktop_database(&dir);
     set_cache_entry(false)?;
-    log::info!("unregistered trayscripter:// for {}", desktop.display());
     Ok(())
 }
 
@@ -1458,5 +1495,16 @@ mod tests {
         assert_eq!(name_from_url("http://x/"), "plugin.1m.sh");
         assert_eq!(name_from_url("http://x/.hidden"), "plugin.1m.sh");
         assert_eq!(name_from_url("http://x/a b.sh"), "plugin.1m.sh");
+    }
+
+    /// The final URI is what ureq reports after following redirects; only a
+    /// plain-http destination below an https source counts as a downgrade.
+    #[test]
+    fn a_downgrade_is_https_that_lands_on_http() {
+        assert!(super::scheme_downgraded("https://a/x", "http://a/x"));
+        assert!(super::scheme_downgraded("HTTPS://a/x", "http://a/x"));
+        assert!(!super::scheme_downgraded("http://a/x", "http://a/x"));
+        assert!(!super::scheme_downgraded("https://a/x", "https://a/x"));
+        assert!(!super::scheme_downgraded("https://a/x", "https://b/x"));
     }
 }

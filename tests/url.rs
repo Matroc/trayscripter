@@ -393,6 +393,17 @@ fn query_values_are_percent_decoded_and_last_key_wins() {
     );
 }
 
+#[test]
+fn a_nul_in_a_value_is_a_parse_error() {
+    // An environment value cannot carry a NUL, so the link that names one is
+    // refused where it is read, naming the key.
+    let error = url::parse("trayscripter://notify?title=a%00b")
+        .expect_err("a NUL in a value")
+        .to_string();
+    assert!(error.contains("title"), "{error}");
+    assert!(error.contains("NUL"), "{error}");
+}
+
 /// The download cases must reach the loopback listener, not the session's
 /// proxy: `ureq` reads `ALL_PROXY`/`HTTP(S)_PROXY` from the environment.
 static NO_PROXY_SET: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {

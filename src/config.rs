@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub plugin_dirs: Vec<PathBuf>,
     pub timeout_secs: u64,
@@ -618,10 +618,24 @@ impl Config {
             path: path.clone(),
             source,
         })?;
-        let config: Config = toml_edit::de::from_str(&text).map_err(|e| ConfigError::Parse {
-            path: path.clone(),
-            message: e.to_string(),
-        })?;
+        let document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| ConfigError::Parse {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+        // A key this build does not read is reported by its full path and
+        // ignored: a file written by a newer build, or one with a typo, still
+        // loads with every key it does know. A value of the wrong type is
+        // still an error.
+        let config: Config =
+            serde_ignored::deserialize(toml_edit::de::Deserializer::from(document), |path| {
+                log::warn!("ignoring unknown configuration key `{path}`")
+            })
+            .map_err(|e| ConfigError::Parse {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
         Ok(config)
     }
 
@@ -670,26 +684,20 @@ impl Config {
         };
         merge_document(&mut document, &fresh);
         let text = document.to_string();
-        // One name per write: two saves into the same directory at once — the
-        // settings window and a test — must not share a temporary file.
-        static SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "config.toml".to_string());
-        let tmp = path.with_file_name(format!(
-            ".{name}.{}-{}.tmp",
-            std::process::id(),
-            SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        crate::fsutil::write_private(&tmp, text.as_bytes()).map_err(|e| ConfigError::Io {
+        // A configuration file may be a symlink into a dotfiles repository:
+        // replace the file it names rather than the link with a private copy.
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)
+                .map_err(|source| ConfigError::Io {
+                    what: "cannot resolve",
+                    path: path.to_path_buf(),
+                    source,
+                })?,
+            _ => path.to_path_buf(),
+        };
+        crate::fsutil::replace_private(&target, text.as_bytes()).map_err(|source| ConfigError::Io {
             what: "cannot write",
-            path: tmp.clone(),
-            source: std::io::Error::other(e.to_string()),
-        })?;
-        std::fs::rename(&tmp, path).map_err(|source| ConfigError::Io {
-            what: "cannot write",
-            path: path.to_path_buf(),
+            path: target,
             source,
         })
     }

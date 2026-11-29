@@ -714,22 +714,14 @@ pub fn launcher_path(dir: &Path, language: Language) -> PathBuf {
     ))
 }
 
-/// Write a launcher body, making it executable on Unix.
+/// Write a launcher body, owned and executable by this user only.
 pub fn write_launcher(path: &Path, body: &str) -> Result<(), LaunchError> {
     let parent = path.parent().unwrap_or(Path::new("."));
     crate::fsutil::create_private_dir(parent)
         .map_err(|e| LaunchError::BodyFile(format!("cannot create {}: {e}", parent.display())))?;
     prune_launchers(parent);
-    crate::fsutil::write_private(path, body.as_bytes())
-        .map_err(|e| LaunchError::BodyFile(format!("cannot write {}: {e}", path.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            LaunchError::BodyFile(format!("cannot make {} executable: {e}", path.display()))
-        })?;
-    }
-    Ok(())
+    crate::fsutil::write_private_executable(path, body.as_bytes())
+        .map_err(|e| LaunchError::BodyFile(format!("cannot write {}: {e}", path.display())))
 }
 
 /// Delete launchers a crashed run left behind. A per-file error is logged and
@@ -740,6 +732,11 @@ fn prune_launchers(dir: &Path) {
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
+        // Only this app's launchers: a file someone else keeps in the directory
+        // is not stale because it is old.
+        if !entry.file_name().to_string_lossy().starts_with("run-") {
+            continue;
+        }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
             continue;
         };
@@ -1151,11 +1148,21 @@ mod error_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{retry_while_busy, spawn_launcher, SPAWN_RETRY};
+    use super::{cmd_quote, retry_while_busy, spawn_launcher, SPAWN_RETRY};
     use crate::process::{ProcessError, ProcessSpec};
     use std::io::ErrorKind;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    /// `cmd.exe` has no escape for a quote inside a quoted argument; the
+    /// doubled form is what a batch file needs, and the value is quoted whether
+    /// or not it needed to be.
+    #[test]
+    fn a_quote_is_doubled_inside_the_argument() {
+        assert_eq!(cmd_quote(r#"a"b"#), r#""a""b""#);
+        assert_eq!(cmd_quote("plain"), "plain");
+        assert_eq!(cmd_quote("two words"), "\"two words\"");
+    }
 
     /// A launcher written for one run: executable, and meant to be executed
     /// while something else holds it open for writing.

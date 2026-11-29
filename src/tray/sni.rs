@@ -80,6 +80,9 @@ struct Notify<const MENU_ON_LEFT: bool> {
     view: Arc<Mutex<View>>,
     events: Arc<dyn Fn(Event) + Send + Sync>,
     activate: Arc<dyn Fn(String) + Send + Sync>,
+    /// When the last `menu_about_to_show` arrived. A host may send the signal
+    /// twice for one click, and each delivery runs plugin code.
+    last_open: Mutex<Option<std::time::Instant>>,
 }
 
 impl<const MENU_ON_LEFT: bool> ksni::Tray for Notify<MENU_ON_LEFT> {
@@ -155,6 +158,18 @@ impl<const MENU_ON_LEFT: bool> ksni::Tray for Notify<MENU_ON_LEFT> {
     }
 
     fn menu_about_to_show(&mut self) {
+        // A host that announces the open twice for one click would run the
+        // header action and a `refreshOnOpen` twice; the second delivery within
+        // a click's span is the same event.
+        const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+        if let Ok(mut last) = self.last_open.lock() {
+            let now = std::time::Instant::now();
+            if last.is_some_and(|previous| now.duration_since(previous) < REPEAT_WINDOW) {
+                log::debug!("ignoring a repeated menu_about_to_show");
+                return;
+            }
+            *last = Some(now);
+        }
         (self.events)(Event::MenuOpened {
             id: self.id.clone(),
         });
@@ -214,6 +229,7 @@ impl<const MENU_ON_LEFT: bool> Item<MENU_ON_LEFT> {
             view: Arc::clone(&view),
             events,
             activate,
+            last_open: Mutex::new(None),
         };
         let handle = notify
             .assume_sni_available(true)

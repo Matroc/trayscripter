@@ -3,17 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
-
-fn temp_dir(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "trayscripter-scheme-{label}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
+mod common;
 
 fn register(data: &std::path::Path) -> std::process::Output {
     // The home a test gives the binary is the test's own: a build sandbox has
@@ -32,7 +22,7 @@ fn register(data: &std::path::Path) -> std::process::Output {
 
 #[test]
 fn a_desktop_entry_claims_the_scheme() {
-    let data = temp_dir("entry");
+    let data = common::private_home("entry");
     let output = register(&data);
     assert!(
         output.status.success(),

@@ -328,6 +328,7 @@ impl App {
     }
 
     fn on_menu(&mut self, target: &tao::event_loop::EventLoopWindowTarget<UserEvent>, id: String) {
+        self.presentation.set_desktop(Self::desktop_rect(target));
         let Some(action) = self.presentation.action(&id) else {
             return;
         };
@@ -593,6 +594,9 @@ impl App {
         if click.state != tray::ButtonState::Up {
             return;
         }
+        // A tray click is the other path into a menu, so it adopts the desktop
+        // the same way a menu action does.
+        self.presentation.set_desktop(Self::desktop_rect(target));
         let Some(index) = self
             .states()
             .iter()
@@ -966,6 +970,49 @@ impl App {
         log::info!("{message}");
         Ok(message)
     }
+}
+
+/// The union of every monitor's rectangle, in physical pixels: one grab of the
+/// whole desktop covers exactly this.
+///
+/// Passed as the monitor list rather than a toolkit type, so the arithmetic is
+/// testable without a session.
+pub(crate) fn monitors_rect(
+    monitors: impl Iterator<Item = (f64, f64, f64, f64)>,
+) -> crate::portal::Rect {
+    monitors
+        .reduce(|left, right| {
+            let x = left.0.min(right.0);
+            let y = left.1.min(right.1);
+            let right_edge = (left.0 + left.2).max(right.0 + right.2);
+            let bottom_edge = (left.1 + left.3).max(right.1 + right.3);
+            (x, y, right_edge - x, bottom_edge - y)
+        })
+        // No monitor reported: a grab still has to cover something, and every
+        // desktop this app runs on is at least this big.
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0))
+}
+
+impl App {
+    /// The desktop as it is now: monitors come and go while the tray runs, so
+    /// every presentation asks again rather than reusing what startup saw.
+    pub(crate) fn desktop_rect(
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    ) -> crate::portal::Rect {
+        monitors_rect(target.available_monitors().map(monitor_rect))
+    }
+}
+
+/// One monitor's rectangle in physical pixels.
+pub(crate) fn monitor_rect(monitor: tao::monitor::MonitorHandle) -> (f64, f64, f64, f64) {
+    let position = monitor.position();
+    let size = monitor.size();
+    (
+        f64::from(position.x),
+        f64::from(position.y),
+        f64::from(size.width),
+        f64::from(size.height),
+    )
 }
 
 pub(crate) fn click_policy(refresh_on_open: bool, header_action: bool) -> (bool, bool) {

@@ -479,7 +479,7 @@ pub fn write_http(
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
          img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; \
-         base-uri 'none'\r\n\
+         frame-ancestors 'none'; base-uri 'none'\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );

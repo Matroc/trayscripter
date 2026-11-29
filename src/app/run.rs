@@ -139,26 +139,7 @@ pub fn run(
 
     // The grab covers the whole desktop, so the crop of one monitor can be
     // placed: the union of every monitor's rectangle.
-    let desktop = event_loop
-        .available_monitors()
-        .map(|monitor| {
-            let position = monitor.position();
-            let size = monitor.size();
-            (
-                f64::from(position.x),
-                f64::from(position.y),
-                f64::from(size.width),
-                f64::from(size.height),
-            )
-        })
-        .reduce(|left, right| {
-            let x = left.0.min(right.0);
-            let y = left.1.min(right.1);
-            let right_edge = (left.0 + left.2).max(right.0 + right.2);
-            let bottom_edge = (left.1 + left.3).max(right.1 + right.3);
-            (x, y, right_edge - x, bottom_edge - y)
-        })
-        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+    let desktop = super::monitors_rect(event_loop.available_monitors().map(super::monitor_rect));
     let mut app = App::new(
         config,
         config_path,

@@ -910,6 +910,7 @@ pub(crate) mod window {
     /// physical rect is divided by the monitor's factor.
     #[cfg(target_os = "macos")]
     fn capture_monitor(monitor: (f64, f64, f64, f64), factor: f64) -> Option<image::RgbaImage> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (x, y, width, height) = monitor;
         let factor = if factor > 0.0 { factor } else { 1.0 };
         let rect = format!(
@@ -919,13 +920,36 @@ pub(crate) mod window {
             (width / factor).round().max(1.0),
             (height / factor).round().max(1.0)
         );
-        let path =
-            std::env::temp_dir().join(format!("trayscripter-backdrop-{}.png", std::process::id()));
+        let path = backdrop_path(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let parent = path.parent()?.to_path_buf();
+        // Created private and fresh per grab: another process in the shared
+        // temporary directory cannot plant a file at a name this one opens.
+        crate::fsutil::create_private_dir(&parent).ok()?;
+        let image = screencapture(&rect, &path);
+        let _ = std::fs::remove_dir_all(&parent);
+        image
+    }
+
+    /// Where one grab writes its picture: a directory named for this process
+    /// and the grab, never a fixed path in the shared temporary directory.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn backdrop_path(counter: u64) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "trayscripter-backdrop-{}-{counter}",
+                std::process::id()
+            ))
+            .join("grab.png")
+    }
+
+    /// Run `screencapture` for `rect` into `path`, bounded.
+    #[cfg(target_os = "macos")]
+    fn screencapture(rect: &str, path: &std::path::Path) -> Option<image::RgbaImage> {
         // Bounded: `screencapture` waits for a session that a build sandbox or
         // a headless login does not have, and a menu must not wait with it.
         let mut child = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-t", "png", "-R", &rect])
-            .arg(&path)
+            .args(["-x", "-t", "png", "-R", rect])
+            .arg(path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -945,11 +969,9 @@ pub(crate) mod window {
                 Err(_) => break false,
             }
         };
-        let image = captured
-            .then(|| image::open(&path).ok().map(|image| image.to_rgba8()))
-            .flatten();
-        let _ = std::fs::remove_file(&path);
-        image
+        captured
+            .then(|| image::open(path).ok().map(|image| image.to_rgba8()))
+            .flatten()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -2002,5 +2024,34 @@ mod tests {
             1,
             image::Rgba([9, 9, 9, 255])
         )));
+    }
+
+    /// Two grabs never share a path, and the path is not the fixed name a
+    /// stranger in the shared temporary directory can predict and plant.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn each_backdrop_grab_gets_its_own_private_directory() {
+        let first = window::backdrop_path(0);
+        let second = window::backdrop_path(1);
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap(), "grab.png");
+        let directory = first.parent().unwrap();
+        let name = directory.file_name().unwrap().to_string_lossy();
+        assert!(
+            !name.ends_with(&format!("-{}.png", std::process::id())),
+            "{name}"
+        );
+        assert!(name.contains(&std::process::id().to_string()), "{name}");
+        assert!(name.ends_with("-0"), "{name}");
+        // `create_private_dir` is what the grab uses, so the mode it leaves is
+        // the mode the cast writes into.
+        crate::fsutil::create_private_dir(directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(directory).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "a private directory, or the grab is not");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

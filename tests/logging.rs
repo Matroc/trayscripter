@@ -56,7 +56,7 @@ fn expected_log(dir: &std::path::Path) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn startup_creates_a_private_log_file() {
-    let dir = common::temp_dir("logging-startup");
+    let dir = common::private_home("logging-startup");
     let state = dir.join("state");
     let config = dir.join("config.toml");
     common::write_raw(&config, "");

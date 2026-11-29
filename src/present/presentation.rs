@@ -358,6 +358,21 @@ impl Presentation {
         self.backdrop_cache.uri(monitor, width)
     }
 
+    /// Take the desktop the next grab covers.
+    ///
+    /// Monitors are added and removed while the tray runs, so a presentation
+    /// never keeps the rectangle startup happened to see.
+    pub fn set_desktop(&mut self, desktop: crate::portal::Rect) {
+        self.desktop = desktop;
+    }
+
+    /// The desktop the last grab was asked for. The presentation tests that
+    /// check it are Linux-only, so the accessor is too.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn desktop(&self) -> crate::portal::Rect {
+        self.desktop
+    }
+
     /// Take the screen picture the next menu will paint, unless one is not
     /// wanted: a grab that includes our own menu would paint it under the next
     /// one.
@@ -1809,6 +1824,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Monitors are added and removed while the tray runs; the presentation
+    /// adopts the desktop it is told about, so the next grab is of the screens
+    /// that are there now.
+    #[test]
+    fn the_desktop_a_grab_covers_follows_the_session() {
+        let dir = temp_dir("desktop");
+        let fake = FakeHost::default();
+        let mut presentation = presentation(&dir, &fake);
+        assert_eq!(presentation.desktop(), (0.0, 0.0, 1920.0, 1080.0));
+        presentation.set_desktop((-1280.0, 0.0, 3200.0, 1080.0));
+        assert_eq!(presentation.desktop(), (-1280.0, 0.0, 3200.0, 1080.0));
+        presentation.set_desktop((0.0, 0.0, 2560.0, 1440.0));
+        assert_eq!(presentation.desktop(), (0.0, 0.0, 2560.0, 1440.0));
     }
 
     /// One item per plugin, each drawn from that plugin's own header.

@@ -77,7 +77,7 @@ picture is skipped there, because that slot is a small bitmap.
 | `alternate` (forces rich) | yes | no | no | no | no |
 | `fold` (forces rich) | yes | no | no | no | no |
 | `alwaysvisible` | no | no | no | no | no |
-| `symbolize=false` (keeps `:name:` literal) | yes | yes | yes | no | yes |
+| `symbolize=false` (keeps `:name:` literal) | yes | yes | yes | yes (no icon column)¹⁴ | yes |
 | `dropdown=false` (row hidden from the menu) | yes | yes | yes | yes | yes |
 | `trim` | yes | yes | yes | yes | yes |
 | `sfconfig` palette, `sfvalue` | yes | partial³ | partial⁴ | no | no |
@@ -141,6 +141,9 @@ old menu; the platform keeps no state to restore.
 ¹² Same rebuild on Windows.
 
 ¹³ Same rebuild on Linux.
+
+¹⁴ Linux native menus draw no icons, so a resolved symbol is dropped from
+the text; set `symbolize=false` to keep the `:name:` token.
 
 In the `tray item` column `yes` for `open state across refreshes` means the item
 persists while the menu is closed and redrawn: a tray item has no submenu state

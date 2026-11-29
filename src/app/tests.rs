@@ -1,7 +1,7 @@
 //! The decisions `app` makes that can be checked without a loop: which policy a
 //! click takes, what a name rule refuses, and which keys a save keeps.
 
-use super::{click_policy, known_plugin_keys, page_anchor, url_refusal, Origin};
+use super::{click_policy, known_plugin_keys, monitors_rect, page_anchor, url_refusal, Origin};
 use crate::config::{Config, Override};
 use crate::plugin;
 
@@ -274,4 +274,30 @@ fn an_access_level_refuses_the_sources_it_excludes() {
             "{access:?} and {origin:?}"
         );
     }
+}
+
+/// One grab covers every monitor, wherever the session placed it: the union of
+/// the rectangles, not the primary's own.
+#[test]
+fn the_desktop_rect_covers_every_monitor() {
+    assert_eq!(
+        monitors_rect([(0.0, 0.0, 1920.0, 1080.0)].into_iter()),
+        (0.0, 0.0, 1920.0, 1080.0)
+    );
+    // A monitor left of the primary widens the union to the left, and the
+    // rectangle keeps its origin.
+    assert_eq!(
+        monitors_rect([(-1280.0, 0.0, 1280.0, 1024.0), (0.0, 0.0, 1920.0, 1080.0)].into_iter()),
+        (-1280.0, 0.0, 3200.0, 1080.0)
+    );
+    // A monitor above the primary moves the origin up.
+    assert_eq!(
+        monitors_rect([(0.0, -1080.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0)].into_iter()),
+        (0.0, -1080.0, 1920.0, 2160.0)
+    );
+    // No monitor at all: a grab still covers the default desktop.
+    assert_eq!(
+        monitors_rect(std::iter::empty()),
+        (0.0, 0.0, 1920.0, 1080.0)
+    );
 }

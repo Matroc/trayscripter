@@ -82,11 +82,6 @@ impl PluginHost {
         &mut self.states
     }
 
-    /// The plugin states, leaving the host empty; a discovery merges them back.
-    pub fn take_plugins(&mut self) -> Vec<PluginState> {
-        std::mem::take(&mut self.states)
-    }
-
     pub fn disabled(&self) -> &[DisabledPlugin] {
         &self.disabled
     }

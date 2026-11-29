@@ -634,10 +634,22 @@ pub fn retry_surface(spec: &std::path::Path, surface: &str) -> bool {
     }
 }
 
+/// The display sockets in numeric order, as `:N`.
+///
+/// `:9` comes before `:10`; a lexical sort would prefer the tenth display.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub fn display_order(mut names: Vec<String>) -> Vec<String> {
+    names.sort_by_key(|name| name.parse::<u32>().unwrap_or(u32::MAX));
+    names
+        .into_iter()
+        .map(|number| format!(":{number}"))
+        .collect()
+}
+
 /// The first X display with a socket in `/tmp/.X11-unix`, as `:0`.
 #[cfg(all(feature = "webview", target_os = "linux"))]
 pub fn find_x_display() -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir("/tmp/.X11-unix")
+    let names: Vec<String> = std::fs::read_dir("/tmp/.X11-unix")
         .ok()?
         .flatten()
         .filter_map(|entry| {
@@ -645,8 +657,21 @@ pub fn find_x_display() -> Option<String> {
             name.strip_prefix('X').map(str::to_string)
         })
         .collect();
-    names.sort();
-    names.into_iter().next().map(|number| format!(":{number}"))
+    display_order(names).into_iter().next()
+}
+
+#[cfg(all(test, feature = "webview", target_os = "linux"))]
+mod tests {
+    use super::display_order;
+
+    /// `:9` comes before `:10`, which a lexical sort gets backwards.
+    #[test]
+    fn displays_are_ordered_numerically() {
+        assert_eq!(
+            display_order(vec!["10".to_string(), "9".to_string()]),
+            [":9".to_string(), ":10".to_string()]
+        );
+    }
 }
 
 /// Start the window; if it dies on the Wayland display error the first time,

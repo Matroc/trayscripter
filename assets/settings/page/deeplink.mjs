@@ -18,7 +18,12 @@ export function deepLinkFrom(search) {
   const query = new URLSearchParams(search || "");
   const plugin = query.get("plugin");
   const tab = query.get("tab");
-  if (plugin) return { plugin, tab: tab || "diagnostics" };
+  if (plugin) {
+    // `diagnostics` is the name a menu row and a URL use for a plugin's
+    // diagnostics; the page calls that view `output`.
+    const detail = tab === "diagnostics" ? "output" : tab || "output";
+    return { plugin, tab: detail };
+  }
   if (tab && TOP_TABS.includes(tab)) return { tab };
   return null;
 }

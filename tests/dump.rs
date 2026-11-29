@@ -26,7 +26,7 @@ fn fixture_copy(name: &str) -> PathBuf {
 }
 
 fn command() -> Command {
-    let dir = common::temp_dir("dump");
+    let dir = common::private_home("dump");
     let config = dir.join("config.toml");
     common::write_raw(&config, "");
     let mut command = Command::new(bin());

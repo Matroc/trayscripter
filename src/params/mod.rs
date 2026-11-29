@@ -15,7 +15,10 @@ pub enum Kind {
     Bool,
     Number,
     Colour,
+    /// A length in pixels.
     Size,
+    /// A font size in points.
+    Points,
     Image,
     /// One of a fixed set, lower-cased before comparing.
     Enum(&'static [&'static str]),
@@ -70,7 +73,7 @@ pub const PARAMS: &[Param] = &[
         doc: "Runs the action in a terminal window through the presentation templates." },
     Param { name: "bash", kind: Kind::Text, presenters: presenters::ALL,
         doc: "Runs a shell command as this row's action; `shell=` is the alias." },
-    Param { name: "size", kind: Kind::Size, presenters: presenters::ALL,
+    Param { name: "size", kind: Kind::Points, presenters: presenters::ALL,
         doc: "Font size for this row, in points." },
     Param { name: "image", kind: Kind::Image, presenters: presenters::ALL,
         doc: "A picture for this row: a path, a `file://` URI, a `data:` URI or bare base64." },

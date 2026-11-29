@@ -830,7 +830,10 @@ fn run_settings_window_with(url: &str) -> anyhow::Result<()> {
                 }
                 let line = String::from_utf8_lossy(&line).into_owned();
                 let mut words = line.trim().split(' ');
-                let authorised = words.next().is_some_and(|word| word == token);
+                // Constant-time: the token authorises typing into the page.
+                let authorised = words
+                    .next()
+                    .is_some_and(|word| crate::control::tokens_match(&token, word));
                 let signal = words
                     .next()
                     .filter(|signal| matches!(*signal, "focus" | "close"))

@@ -27,6 +27,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Number => "number",
         Kind::Colour => "colour",
         Kind::Size => "pixels",
+        Kind::Points => "points",
         Kind::Image => "picture",
         Kind::Enum(_) => "choice",
     }
@@ -99,25 +100,6 @@ fn family(name: &str) -> &str {
         }
     }
     name
-}
-
-/// Replace the region between `start` and `end` markers in `text`, and answer
-/// the result. A file without the markers is left alone.
-pub fn replace_region(text: &str, start: &str, end: &str, body: &str) -> String {
-    let Some(open) = text.find(start) else {
-        return text.to_string();
-    };
-    let Some(close) = text[open..].find(end).map(|offset| open + offset) else {
-        return text.to_string();
-    };
-    format!(
-        "{}{}{}{}{}",
-        &text[..open + start.len()],
-        "\n",
-        body.trim_end(),
-        "\n",
-        &text[close..]
-    )
 }
 
 #[cfg(test)]

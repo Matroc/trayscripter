@@ -161,23 +161,18 @@ impl ControlServer {
         }
     }
 
-    /// The configuration page URL, as the window that shows it loads it.
+    /// A page URL that opens on a plugin's detail tab.
     ///
     /// The URL carries a **ticket**, never the token: a URL can end up in a
     /// process's arguments (a command line is readable by every local user) or
     /// in a browser's history. Redeeming the ticket answers with the page, and
     /// the token reaches the page inside that document only.
     ///
-    /// `None` when no ticket can be minted (no randomness): a predictable
-    /// ticket is worse than a page that refuses to open.
-    pub fn page_url(&self) -> Option<String> {
-        self.page_url_at(None, None)
-    }
-
-    /// A page URL that opens on a plugin's detail tab.
-    ///
     /// The values travel as query parameters on the one-use page URL, so the
     /// page needs no second channel and no credential is involved.
+    ///
+    /// `None` when no ticket can be minted (no randomness): a predictable
+    /// ticket is worse than a page that refuses to open.
     pub fn page_url_at(&self, plugin: Option<&str>, tab: Option<&str>) -> Option<String> {
         let mut url = ticket_url(&self.addr, &self.tickets, Ticket::Settings)?;
         if let Some(plugin) = plugin {
@@ -209,12 +204,6 @@ impl ControlServer {
         if let Ok(mut hint) = self.page_hint.lock() {
             *hint = None;
         }
-    }
-
-    /// A page URL for a process that can reach this server, used by the
-    /// configuration window and by anything that asks over the control protocol.
-    pub fn settings_url(&self) -> Result<String, String> {
-        self.settings_url_at(None, None)
     }
 
     /// The same URL, opening on `plugin`'s `tab`.

@@ -357,7 +357,7 @@ Every key below is a `key=value` item after the `|` on an output line. The first
 | `refresh` | true/false | every renderer | Re-runs the plugin after this row's action. |
 | `terminal` | true/false | every renderer | Runs the action in a terminal window through the presentation templates. |
 | `bash` | text | every renderer | Runs a shell command as this row's action; `shell=` is the alias. |
-| `size` | pixels | every renderer | Font size for this row, in points. |
+| `size` | points | every renderer | Font size for this row, in points. |
 | `image` | picture | every renderer | A picture for this row: a path, a `file://` URI, a `data:` URI or bare base64. |
 | `width` | pixels | every renderer | The picture's width in pixels, with `height`; both are needed to size it. |
 | `height` | pixels | every renderer | The picture's height in pixels, with `width`. |
@@ -1062,7 +1062,7 @@ trayscripter://refreshplugin?name=style
 trayscripter://refreshplugin?index=2&FOO=bar
 ```
 
-`name` resolves case-insensitively to the first enabled plugin with that name; `index` selects the *n*-th enabled plugin in discovery order, counting from zero (`src/url.rs`). At least one of the two is required (`refreshplugin needs ?name= or ?index=`). Every other query key becomes an environment variable for that run: the name is upper-cased and any character that is not a letter, digit or `_` becomes `_` (`src/url.rs`). When the caller is external, those variables are shown in a prompt first (`src/app.rs`).
+`name` resolves case-insensitively to the first enabled plugin with that name; `index` selects the *n*-th enabled plugin in discovery order, counting from zero (`src/app.rs`, `plugin_index_by_name`). At least one of the two is required (`refreshplugin needs ?name= or ?index=`). Every other query key becomes an environment variable for that run: the name is upper-cased and any character that is not a letter, digit or `_` becomes `_` (`src/url.rs`). When the caller is external, those variables are shown in a prompt first (`src/app.rs`).
 
 ### `enableplugin`
 

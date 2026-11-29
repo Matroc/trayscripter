@@ -1,5 +1,10 @@
 //! trayscripter: a SwiftBar/xbar/BitBar-compatible system tray application.
 
+// Three desktop platforms have a tray, a URL handler and a menu; the `cfg(unix)`
+// arms elsewhere cover their shared code, not a fourth target.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("trayscripter supports Linux, macOS and Windows");
+
 pub mod app;
 pub mod appicon;
 pub mod autostart;

@@ -6,13 +6,16 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 pub struct Store {
     /// `None` when the platform has no data directory: an ephemeral plugin
     /// then cannot be stored at all, which `set` reports.
     dir: Option<PathBuf>,
-    expires: BTreeMap<String, Instant>,
+    /// When each plugin's lifetime ends, on the wall clock: a monotonic clock
+    /// does not advance across a suspend on Linux, so an `exitafter` spanning
+    /// one would outlive itself.
+    expires: BTreeMap<String, SystemTime>,
 }
 
 impl Store {
@@ -69,7 +72,7 @@ impl Store {
         // must not leave a plugin behind that never expires.
         let expiry = match exit_after {
             Some(seconds) => Some(
-                Instant::now()
+                SystemTime::now()
                     .checked_add(Duration::from_secs(seconds))
                     .ok_or_else(|| format!("exitafter {seconds} is too large"))?,
             ),
@@ -118,7 +121,7 @@ impl Store {
 
     /// Remove every plugin whose instant has passed, and name it.
     pub fn expired(&mut self) -> Vec<String> {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let gone: Vec<String> = self
             .expires
             .iter()

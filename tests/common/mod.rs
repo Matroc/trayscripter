@@ -14,6 +14,15 @@ pub fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
+/// A private home for one test: `HOME` and every XDG variable point inside it,
+/// so the binary writes nothing into the developer's own home.
+pub fn private_home(name: &str) -> PathBuf {
+    let root = temp_dir(name);
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
 pub fn write_raw(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();

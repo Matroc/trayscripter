@@ -3,10 +3,11 @@
 One entry per confirmed problem, from the full adversarial audit of 2026-11-25. IDs match
 the audit report (`local://audit-2026-11-25.md`); `Status` moves to `fixed` when the fix is
 in the working tree with its regression, and the entry is removed once the user has
-acknowledged it. The final section lists claims the auditors could not settle — they are
-not defects yet.
+acknowledged it.
 
-Legend: `open`, `fixed`, `needs confirmation`.
+Legend: `open`, `fixed`.
+
+Every entry below is fixed or resolved; the 0.1.0 release has no open defects.
 
 ## Critical
 
@@ -583,102 +584,3 @@ Legend: `open`, `fixed`, `needs confirmation`.
   table), `manual-acceptance.md:82,103,527` (ten vs eleven demos, `styled.5m.sh`, duplicate
   numbering).
 - Status: fixed — the citations and tables listed were corrected.
-
-## Low and nit
-
-- Dead capability vocabulary read only by its own test while `ARCHITECTURE.md:660` claims
-  feature code asks it: `src/present/select.rs:8-135`.
-- Unreferenced wrappers: `ControlServer::{page_url,settings_url}` (`src/control.rs:1292`,
-  `:1335`), `is_script_name` (`src/package.rs:109`), `take_plugins` (`src/host/mod.rs:84`),
-  `replace_region` (`src/params/render.rs:104`), `Installer::{refresh,taken,dir}`
-  (`src/install/mod.rs:26-39`).
-- Test-only API shipped in the binary: `load_with_default`, `Store::with_dir`,
-  `with_cache_root`, `PluginPaths::set_entry`, `symbol_image`, `migration_marker_path`,
-  `parse_line`/`parse_params`, `matrix_names_parameter`.
-- Dead state: `PluginState::blocked` (`src/scheduler.rs:94`), `Prepared`'s phantom body file
-  (`src/exec.rs:778`), `Kind` metadata unread and mislabelling units
-  (`src/params/mod.rs:13-31`).
-- JS dead code: `loadScale()` never called, `scaleRow`'s `initial` never passed, orphaned
-  comment blocks (`assets/settings/app.js:2232`, `:2097`, `:111-117`, `:148`, `:243`,
-  `:2136`); `deepLinkFrom` returns `"diagnostics"` that no consumer accepts
-  (`assets/settings/page/deeplink.mjs:21`); the page-test import guard omits `deeplink`
-  (`tests/page/page.test.mjs:108`).
-- Dead fixtures and tools: `testdata/macos/*` unreferenced (and uses `bash=/bin/true`),
-  `scripts/doc-images.sh` referenced nowhere, `testdata/plugins/{vars,webview}` reachable
-  only through the directory-wide flag.
-- Duplicated test scaffolding: the private-home helper in `tests/cli.rs:9-25`,
-  `tests/dump.rs:28-43`, `tests/logging.rs:74-100`, `tests/dump_windows.rs:7-25`,
-  `tests/scheme.rs:19-31`; duplicated parse assertions between `src/parse.rs` tests and
-  `tests/parse.rs`.
-- `menu/html.rs` keeps a 200-line JS program in a Rust string (`:747`) and mangles a comment
-  with `include_str!(...).replace("export ", "")`; `assets/menu/nav.mjs:37` repeats the row
-  query three times.
-- Security nits: `metadata::write_vars` follows a symlink (`src/metadata.rs:468-485`);
-  `write_launcher` chmods by name (`src/exec.rs:714-729`); `prune_launchers` deletes
-  everything older than 600 s (`:733-757`); `cmd_quote` doubles `"` (`:559-570`);
-  `Config::write_to` replaces a symlinked config while `write_vars` follows it
-  (`src/config.rs:628-680`).
-- D-Bus surface: SNI accepts menu events from any session peer with no rate limit
-  (`src/tray/sni.rs:141-161`); `menu_about_to_show` runs plugin code
-  (`src/app.rs:620-700`); the settings-window token is compared with `==`
-  (`src/present/linux_window.rs:836`); the CSP lacks `frame-ancestors`
-  (`src/control.rs:1150`).
-- `$TERMINAL` hardcodes `-e` despite the candidate table (`src/platform/unix.rs:79-95`); an
-  empty `src=` is refused as a source (`src/url.rs:352-357`); unregister skips the cache
-  cleanup when the entry is missing (`:979-1019`); the picker failure names Linux tools
-  everywhere (`src/platform/mod.rs:119`); `plugin-reference` credits `src/url.rs` with
-  resolution that lives in `app.rs` (`docs/plugin-reference.md:1049`); the menu process
-  sorts X displays lexicographically (`src/control.rs:2016`).
-
-## Needs confirmation — not defects yet
-
-Each needs the stated evidence before it becomes an entry:
-
-1. **ZIP decompression bomb**: the cap sums declared `entry.size()`; whether `zip 9.6.0`
-   bounds the actual expansion. Settle with a crafted archive. (`src/package.rs:170-230`)
-2. **https→http redirect downgrade**: whether `ureq 3.5` follows one; the plain-http warning
-   is computed from the original URL. (`src/url.rs:569-625`, `src/confirm.rs:99-108`)
-3. **Windows device names** (`CON`, `NUL`) as archive members — settled and fixed:
-   `url::is_reserved_device_name` refuses `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9` and
-   `LPT1`..`LPT9` (with or without an extension) in both naming rules, so a package or a
-   plugin that could not be written on Windows is refused everywhere. Pinned by
-   `tests/url.rs::windows_device_names_are_refused` and the `PluginName` arm test.
-4. **macOS backdrop temp file** `$TMPDIR/trayscripter-backdrop-<pid>.png`: whether
-   `screencapture` follows a pre-planted symlink. (`src/webview.rs:912-955`)
-5. **`url_env` NUL values** stop a plugin's runs until consumption.
-   (`src/runner.rs:222-238`)
-6. **Mixed-case closing tags** are rejected while the architecture says tags match
-   case-insensitively. (`src/metadata.rs:189`)
-7. **`Config::write_to` never drops removed keys** while `Config` denies unknown fields —
-   latent until the first field removal. (`src/config.rs:335-344`)
-8. **`ephemeral` expiry uses `Instant`**, which does not advance across suspend on Linux.
-   (`src/ephemeral.rs:110`)
-9. **Positional panel ids** may reopen the wrong submenu after a rows update.
-10. **`Presentation.desktop` is captured once**, so a monitor hot-plug is not observed.
-11. **Unreachable non-Linux/macOS/Windows cfg arms** in four files: decide whether BSD is a
-    supported target.
-12. **home-manager module plus `run_at_startup`** can create two autostart entries.
-13. **`symbolize=false` in the Linux native column**: what `no` means there.
-14. **`PluginSettings` lands on Status** because `"diagnostics"` is not a page tab.
-
-## The permission design chosen for H6
-
-Exceptions-only model, recorded so the implementation matches the decision:
-
-- Fixed default: `internal` origins (menu rows) are allowed; `cli` and `handler` origins
-  **ask** for every command kind — run, run-with-variables, enable, disable, refresh-all,
-  notify, install, ephemeral.
-- Remembered exceptions are `{ plugin, kind, decision }` with `plugin: Option<String>` for
-  the verbs that name no plugin (`refreshallplugins`, `notify`, a `toggleplugin` without a
-  name). Listed in the settings page with **Revoke**, replacing the current `URL variables`
-  list, whose entries migrate to `RunWithVariables` allowances.
-- **`addplugin` always asks** and is never rememberable, from any origin.
-  **`setephemeralplugin`** asks only for external origins: a menu row may create an
-  ephemeral plugin without a prompt.
-- The notification `href` may use any absolute scheme; the prompt shows the scheme when it is
-  not `http(s)`.
-- `url_access` stays as the outer ceiling and the registration gate; the decision function
-  consults it first.
-- The prompt names the intent — "Run `overview` now", "Enable `x`", "Post a notification,
-  linking to `file://…`", "Install plugin `p` from https://…" — with **Allow once**,
-  **Always allow** (this plugin/kind), **Always deny**, **Cancel**.

@@ -105,13 +105,6 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
     "sh", "bash", "zsh", "py", "rb", "js", "ts", "mjs", "pl", "php", "swift",
 ];
 
-/// Whether a file name ends in a plugin extension, so installing it writes one
-/// file instead of a package.
-pub fn is_script_name(name: &str) -> bool {
-    name.rsplit_once('.')
-        .is_some_and(|(_, extension)| SCRIPT_EXTENSIONS.contains(&extension))
-}
-
 /// Whether `src` names a zip archive: the last path segment ends in `.zip`,
 /// after any query or fragment.
 pub fn is_zip_source(src: &str) -> bool {
@@ -176,27 +169,31 @@ pub fn stage_zip(bytes: &[u8]) -> Result<StagedPackage, InstallError> {
                 "the archive has a symbolic link".to_string(),
             ));
         }
-        if entry.size() > MAX_FILE_BYTES as u64 {
+        // `entry.size()` is the size the archive declares, which an attacker
+        // writes to whatever it likes. Read through a cap one byte past the
+        // file limit and judge the bytes that actually arrive.
+        let mut content = Vec::new();
+        let mut reader = std::io::Read::take(&mut entry, MAX_FILE_BYTES as u64 + 1);
+        std::io::Read::read_to_end(&mut reader, &mut content).map_err(|source| {
+            InstallError::Read {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        if content.len() > MAX_FILE_BYTES {
             return Err(InstallError::Limit(format!(
-                "{} is larger than {} MiB",
+                "the archive entry {} expands beyond {} MiB",
                 path.display(),
                 MAX_FILE_BYTES / (1024 * 1024)
             )));
         }
-        total = total.saturating_add(entry.size() as usize);
+        total = total.saturating_add(content.len());
         if total > MAX_TOTAL_BYTES {
             return Err(InstallError::Limit(format!(
                 "the archive is larger than {} MiB",
                 MAX_TOTAL_BYTES / (1024 * 1024)
             )));
         }
-        let mut content = Vec::with_capacity(entry.size() as usize);
-        std::io::Read::read_to_end(&mut entry, &mut content).map_err(|source| {
-            InstallError::Read {
-                path: path.clone(),
-                source,
-            }
-        })?;
         files.push(StagedFile {
             path,
             bytes: content,

@@ -4,6 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  # A dispatch builds every target and creates a draft release, so the pipeline
+  # can be exercised before the tag that publishes it.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v (a dispatch creates a draft release)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,14 +27,34 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - name: macos-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
           - name: windows-x86_64
             os: windows-2022
             target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+      # Before packaging: a dispatch leaves a branch name in `GITHUB_REF_NAME`,
+      # and the bundle's plist and the tarball's smoke test both need the
+      # version the release is about.
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version="${{ inputs.version }}"
+          [ -n "$version" ] || version="${GITHUB_REF_NAME#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -63,10 +91,12 @@ jobs:
       - name: Package macOS
         if: runner.os == 'macOS'
         run: |
-          bash scripts/bundle-macos.sh target/${{ matrix.target }}/release/trayscripter dist
+          bash scripts/bundle-macos.sh target/${{ matrix.target }}/release/trayscripter dist "${{ steps.version.outputs.version }}"
           cp LICENSE NOTICE THIRD_PARTY.md dist/
           tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz Trayscripter.app LICENSE NOTICE THIRD_PARTY.md
 
+      # Windows 10 and later ship `tar`, so the archive format is one thing on
+      # every platform.
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: bash
@@ -76,8 +106,86 @@ jobs:
           cp LICENSE NOTICE THIRD_PARTY.md dist/
           tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.exe LICENSE NOTICE THIRD_PARTY.md
 
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+          test "$("$RUNNER_TEMP/smoke/trayscripter" --version)" = "trayscripter ${{ steps.version.outputs.version }}"
+          test "$(tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | sort | tr '\n' ' ')" \
+            = "LICENSE NOTICE THIRD_PARTY.md trayscripter "
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+          app="$RUNNER_TEMP/smoke/Trayscripter.app"
+          test "$("$app/Contents/MacOS/trayscripter" --version)" = "trayscripter ${{ steps.version.outputs.version }}"
+          /usr/bin/codesign --verify --strict "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" \
+            = "${{ steps.version.outputs.version }}"
+          # The bundle is what LaunchServices activates, so the archive has to
+          # carry it whole.
+          tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | grep -qx "Trayscripter.app/Contents/Info.plist"
+          tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | grep -qx "Trayscripter.app/Contents/MacOS/trayscripter"
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+          # The release build carries `windows_subsystem = "windows"`, so it has
+          # no console and prints nothing; only the exit code is observable.
+          if "$RUNNER_TEMP/smoke/trayscripter.exe" --version; then
+            echo "the packaged binary starts"
+          else
+            echo "the packaged binary does not start" >&2
+            exit 1
+          fi
+          test "$(tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | sort | tr '\n' ' ')" \
+            = "LICENSE NOTICE THIRD_PARTY.md trayscripter.exe "
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: trayscripter-${{ matrix.target }}
           path: trayscripter-${{ matrix.target }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version="${{ inputs.version }}"
+          [ -n "$version" ] || version="${GITHUB_REF_NAME#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          # One place prefixes the tag: `v$version`, never `"v" + ref name`,
+          # which would publish `vv0.1.0` on a tag push.
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: trayscripter ${{ steps.version.outputs.version }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          generate_release_notes: true

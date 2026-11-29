@@ -8,9 +8,7 @@ use std::process::Command;
 /// shell script. The failure has to name the setting that fixes it.
 #[test]
 fn a_plugin_with_no_runner_names_the_settings() {
-    let dir = std::env::temp_dir().join(format!("trayscripter-win-dump-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::private_home("win-dump");
     let plugin = dir.join("p.1m.sh");
     std::fs::write(&plugin, "echo hello\n").unwrap();
 

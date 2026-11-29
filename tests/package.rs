@@ -54,6 +54,44 @@ fn as_symlink(bytes: &mut [u8]) {
     bytes[at + 38..at + 42].copy_from_slice(&mode.to_le_bytes());
 }
 
+/// A deflated archive whose entries lie about their size: every header declares
+/// `declared` bytes while the deflate stream expands to `actual`.
+fn lying_zip(entries: &[&str], actual: usize, declared: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .system(zip::System::Unix);
+        let body = vec![b'a'; actual];
+        for name in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(&body).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mut bytes = out.into_inner();
+    declare_size(&mut bytes, declared);
+    bytes
+}
+
+/// Rewrite the declared uncompressed size in every header, which is the field an
+/// archive's author controls; the deflate stream still expands to its real size.
+fn declare_size(bytes: &mut [u8], declared: u32) {
+    let mut index = 0;
+    while index + 28 <= bytes.len() {
+        let field = match &bytes[index..index + 4] {
+            b"PK\x03\x04" => Some(index + 22),
+            b"PK\x01\x02" => Some(index + 24),
+            _ => None,
+        };
+        if let Some(field) = field {
+            bytes[field..field + 4].copy_from_slice(&declared.to_le_bytes());
+        }
+        index += 1;
+    }
+}
+
 fn names(files: &[StagedFile]) -> Vec<String> {
     files
         .iter()
@@ -157,6 +195,38 @@ fn the_caps_are_refused_rather_than_truncated() {
         .unwrap_err()
         .to_string()
         .contains("larger than"));
+}
+
+/// An entry at the file limit is refused while it is being read, from the bytes
+/// that actually arrive rather than from the size its header announces. A
+/// deflated entry of 10 MiB declares that size (the deflate stream is what
+/// makes the archive small), so the refusal comes from the read.
+#[test]
+fn an_entry_over_the_file_limit_is_refused_while_reading() {
+    let bytes = lying_zip(&["plugin.sh"], 10 * 1024 * 1024, 10 * 1024 * 1024);
+    let error = package::stage_zip(&bytes).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the archive entry plugin.sh expands beyond {} MiB",
+            package::MAX_FILE_BYTES / (1024 * 1024)
+        )
+    );
+    assert!(matches!(error, package::InstallError::Limit(_)));
+}
+
+/// An archive that declares 1 KiB and expands to 10 MiB is a decompression bomb.
+/// `zip` stops at the declared size and refuses the entry, so the expansion is
+/// bounded and nothing is staged.
+#[test]
+fn an_entry_that_lies_about_its_size_is_refused() {
+    let bytes = lying_zip(&["plugin.sh", "helper.sh"], 10 * 1024 * 1024, 1024);
+    let error = package::stage_zip(&bytes).unwrap_err();
+    assert!(
+        error.to_string().contains("plugin.sh"),
+        "the entry is named: {error}"
+    );
+    assert!(matches!(error, package::InstallError::Read { .. }));
 }
 
 #[test]

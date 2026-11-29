@@ -90,6 +90,10 @@ happen). Anything else is a defect; note the checkpoint number with it.
 | `error.1m.sh` | parser diagnostics, invalid `sfconfig`, the `N problems` row |
 | `failing.1m.sh` | a run failure: exit status 3, the tray's error state |
 | `scheme.1m.sh` | rows that carry `trayscripter://` in `href` |
+| `testdata/plugins/vars.1h.sh` | `<xbar.var>` declarations and their values (`--plugin-dir testdata/plugins`) |
+| `testdata/plugins/webview.5m.sh` | a `webview=true` row that opens a document window (`--plugin-dir testdata/plugins`) |
+| `testdata/macos/smoke.10s.sh` | macOS: tray title, a symbol, an action and a submenu, on the platform whose menu is a real `NSMenu` |
+| `testdata/macos/refresh-on-open.1m.sh` | macOS: a `refreshOnOpen` run replaces the menu the click opened |
 
 `testdata/manual/tools/ephemeral-life.sh` is not a plugin: it asks the running
 tray for an ephemeral plugin that expires after 15 s, so the guide can watch one
@@ -528,3 +532,26 @@ These broke before and are the cheapest ones to notice:
    when the menu closes or another row in a parent menu is hovered.
 5. `Quit` leaves no ephemeral scripts behind (`$XDG_DATA_HOME/trayscripter/ephemeral`
    is gone) and no configuration window.
+
+## Release artifacts
+
+What a published release hands a new user. Do this once per platform, with the
+artifact the release actually published — not a binary built in the tree — so
+the checksums, the bundle and the packaging are all what a download gives.
+
+1. Download `trayscripter-<target>.tar.gz` and `SHA256SUMS` from the release
+   page.
+2. Check the archive: `sha256sum -c --ignore-missing SHA256SUMS` on Linux and
+   macOS, `Get-FileHash trayscripter-<target>.tar.gz -Algorithm SHA256` on
+   Windows.
+3. Unpack it: `tar xf trayscripter-<target>.tar.gz`.
+4. Run it and check the two things a release must show:
+   - the tray item appears in the panel, menu bar or notification area;
+   - `Settings` in its menu opens the configuration window.
+5. Confirm the version: `./trayscripter --version` (on Windows the release build
+   has no console, so only the exit code is observable there), and on macOS
+   `PlistBuddy -c 'Print :CFBundleShortVersionString'
+   Trayscripter.app/Contents/Info.plist`. Both must equal the tag.
+6. macOS only: the first start of the ad-hoc signed copy needs `System Settings`
+   → `Privacy & Security` → `Open Anyway`, once. After that the bundle starts
+   from `Applications` without a prompt.

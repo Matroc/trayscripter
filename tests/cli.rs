@@ -7,7 +7,7 @@ fn bin() -> &'static str {
 }
 
 fn command() -> Command {
-    let dir = common::temp_dir("cli");
+    let dir = common::private_home("cli");
     let config = dir.join("config.toml");
     common::write_raw(&config, "");
     let mut command = Command::new(bin());

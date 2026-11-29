@@ -105,7 +105,7 @@ test("the page imports every module it uses", () => {
     new URL("../../assets/settings/app.js", import.meta.url),
     "utf8",
   );
-  for (const module of ["format", "draft", "presets", "fields", "diff"]) {
+  for (const module of ["format", "draft", "presets", "fields", "diff", "deeplink"]) {
     assert.ok(
       source.includes(`from "./page/${module}.mjs"`),
       `app.js does not import ./page/${module}.mjs`,
@@ -471,7 +471,13 @@ test("a page URL picks the tab a menu row named", () => {
   // A plugin's row opens that plugin on the detail tab it named.
   assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview&tab=output"),
     { plugin: "overview", tab: "output" });
-  assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview"), { plugin: "overview", tab: "diagnostics" });
+  // A row that names no detail tab lands on the plugin's output, which is the
+  // view that says what it just did.
+  assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview"), { plugin: "overview", tab: "output" });
+  // `diagnostics` is the documented name for that view.
+  assert.deepEqual(deeplink.deepLinkFrom("?plugin=overview&tab=diagnostics"),
+    { plugin: "overview", tab: "output" });
+  assert.ok(deeplink.DETAIL_TABS.includes(deeplink.deepLinkFrom("?plugin=overview").tab));
   // Nothing named, or a tab that does not exist, leaves the default page.
   assert.equal(deeplink.deepLinkFrom(""), null);
   assert.equal(deeplink.deepLinkFrom("?ticket=abc"), null);

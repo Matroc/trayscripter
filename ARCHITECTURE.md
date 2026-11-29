@@ -178,7 +178,10 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `platform/macos.rs` | URL opening, OS version, terminal default. |
 | `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
 | `build.rs` | Build-time Phosphor CSS to name/codepoint table. |
-| `scripts/bundle-macos.sh` | Writes `Trayscripter.app` around a built binary; used by the Nix package, the release workflow and the manual guide. |
+| `scripts/bundle-macos.sh` | Writes `Trayscripter.app` around a built binary, with the version it is told; used by the Nix package, the release workflow and the manual guide. |
+| `nix/release.nix` | Released-artifact hashes per version and system; empty until a release is published. |
+| `nix/binary.nix` | Installs a published artifact: unpack, patch the Linux interpreter and runpaths, expose the binary or the bundle. |
+| `scripts/release-hashes.sh` | Writes `nix/release.nix` for one published version. |
 | `testdata/plugins/` | Fixtures used by tests and manual verification. |
 | `tests/` | Integration tests. |
 
@@ -501,6 +504,28 @@ A `webview=true` document is a resizable `tao` window titled `{plugin name} — 
 On macOS and Windows a header line with an action sets `show_menu_on_left_click(false)` and `show_menu_on_right_click(true)`; the left click runs the actions and the right click opens the menu. Without an action both clicks open the menu. On Linux the item always opens its menu, so the header action runs when the menu opens (see below).
 
 With `refreshOnOpen` on macOS and Windows host auto-open is disabled; the click runs any header action, starts the plugin with `MenuOpen`, and the rebuilt menu is shown from the handler of that run — `RunDone` for a one-shot plugin, the first `StreamFrame` for a streamable one. A run superseded by the click (for example the stream it restarts) does not consume the pending presentation; only the run the click started presents it, and a stream that dies before its first frame drops it. On Linux the host opens the menu and reports that through `menu_about_to_show`, so the same handler runs there — header action, `MenuOpen` run, then the rebuilt menu is published for the host to draw.
+
+### Permission model
+
+The model is exceptions-only: everything that is not the documented default asks once, and the answer can be remembered.
+
+- Fixed default: `internal` origins (menu rows) are allowed; `cli` and `handler` origins
+  **ask** for every command kind — run, run-with-variables, enable, disable, refresh-all,
+  notify, install, ephemeral.
+- Remembered exceptions are `{ plugin, kind, decision }` with `plugin: Option<String>` for
+  the verbs that name no plugin (`refreshallplugins`, `notify`, a `toggleplugin` without a
+  name). Listed in the settings page with **Revoke**, replacing the current `URL variables`
+  list, whose entries migrate to `RunWithVariables` allowances.
+- **`addplugin` always asks** and is never rememberable, from any origin.
+  **`setephemeralplugin`** asks only for external origins: a menu row may create an
+  ephemeral plugin without a prompt.
+- The notification `href` may use any absolute scheme; the prompt shows the scheme when it is
+  not `http(s)`.
+- `url_access` stays as the outer ceiling and the registration gate; the decision function
+  consults it first.
+- The prompt names the intent — "Run `overview` now", "Enable `x`", "Post a notification,
+  linking to `file://…`", "Install plugin `p` from https://…" — with **Allow once**,
+  **Always allow** (this plugin/kind), **Always deny**, **Cancel**.
 
 ## 13. Planned features (unscheduled)
 

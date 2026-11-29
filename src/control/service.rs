@@ -286,6 +286,15 @@ impl App {
                     .and_then(|server| server.take_page_hint());
                 let plugin = plugin.or_else(|| hint.as_ref().map(|(plugin, _)| plugin.clone()));
                 let tab = tab.or_else(|| hint.as_ref().map(|(_, tab)| tab.clone()));
+                // `diagnostics` is what a menu row and the URL documentation
+                // call a plugin's diagnostics view; the page names it `output`.
+                let tab = tab.map(|tab| {
+                    if tab == "diagnostics" {
+                        "output".to_string()
+                    } else {
+                        tab
+                    }
+                });
                 match self
                     .control
                     .as_ref()
@@ -629,6 +638,8 @@ impl App {
                 let Some(target) = target else {
                     return no_session();
                 };
+                self.presentation
+                    .set_desktop(crate::app::App::desktop_rect(target));
                 self.presentation.present_menu_at_icon(
                     &self.host,
                     self.control.as_ref(),
