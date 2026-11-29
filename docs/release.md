@@ -40,6 +40,11 @@ everything else reads it: the flake's derivation, the macOS bundle's
    it. Commit the result. `packages.<system>.default` then resolves to the
    published binary, and `packages.<system>.source` still builds from source.
 
+   The tag itself does not carry these hashes — they cannot exist before the
+   artifacts do — so an install that names the tag compiles from source. That is
+   why the README installs the branch: the commit that records the hashes is what
+   turns `default` into the published binary.
+
 ## The dry run
 
 A `workflow_dispatch` builds all six targets and creates a **draft** release, so

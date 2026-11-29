@@ -65,10 +65,27 @@
       };
     in {
       packages = forAll (pkgs:
-        let pkg = package pkgs;
+        let
+          pkg = package pkgs;
+          # A published artifact is what a user installs: it needs no compiler
+          # and no dependency tree. A version with no entry here builds from
+          # source, so every version resolves to something.
+          release = import ./nix/release.nix;
+          system = pkgs.stdenv.hostPlatform.system;
+          entry = release.${version}.${system} or null;
+          fromRelease = pkgs.callPackage ./nix/binary.nix {
+            inherit version;
+            src =
+              if entry == null then
+                throw "trayscripter ${version}: no released ${system} artifact in nix/release.nix; run scripts/release-hashes.sh ${version} after the release is published, or use packages.source"
+              else
+                pkgs.fetchurl { inherit (entry) url hash; };
+          };
         in {
-          default = pkg;
-          trayscripter = pkg;
+          source = pkg;
+          binary = fromRelease;
+          default = if entry == null then pkg else fromRelease;
+          trayscripter = if entry == null then pkg else fromRelease;
         });
 
       homeManagerModules.default = { ... }: {

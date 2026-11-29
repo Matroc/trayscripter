@@ -261,25 +261,51 @@ The Windows check needs the target's standard library and nothing else, because
 stops with `E0463 … target may not be installed`, and even with it a Linux host
 has no SDK or `xcrun`, so the `cc` the build would use rejects
 `-arch`/`-mmacosx-version-min` for a target that links. A macOS build is checked
-on macOS (the release workflow's `macos-14` runner).
+on macOS (the release workflow's `macos-15` and `macos-15-intel` runners).
+
+## Documentation images
+
+`docs/images/` is generated, not drawn by hand: `scripts/doc-images.sh` renders
+each menu fixture with `--render-menu` (a self-contained document, symbols
+inlined as mask images) and `--render-tray`, then rasterises the document with
+headless Chromium at twice the panel size, so the screenshots stay sharp on a
+HiDPI screen.
+
+```sh
+cargo build --release
+scripts/doc-images.sh
+```
+
+It reads `testdata/manual/{styled.5s.sh,overview.1m.sh,images.1m.sh}` and writes
+`menu-styled.png`, `menu-overview.png`, `menu-images.png` and `tray-icon.png`.
+Set `TRAYS=` to use a binary other than `target/release/trayscripter`; Chromium
+must be on `PATH`. A fixture whose rows change size needs its window size
+adjusted in the script — the panel is content-sized, so a smaller window clips
+the widest row.
 
 ## Packaging
 
 Three routes, one per distribution shape.
 
-**Release archives.** `.github/workflows/release.yml` runs on a `v*` tag. Its
-`build` job has three matrix entries — `linux-x86_64` (`ubuntu-24.04`,
-`x86_64-unknown-linux-gnu`), `macos-aarch64` (`macos-14`,
-`aarch64-apple-darwin`) and `windows-x86_64` (`windows-2022`,
-`x86_64-pc-windows-msvc`). Each entry runs `cargo fmt --check`, `cargo clippy
---all-targets -- -D warnings`, `cargo test --target <target>` and `cargo build
---release --target <target>`, then packages `LICENSE`, `NOTICE` and
-`THIRD_PARTY.md` beside the binary — as `Trayscripter.app` on macOS — into
-`trayscripter-<target>.tar.gz`.
+**Release archives.** `.github/workflows/release.yml` runs on a `v*` tag, and on
+a dispatch as a draft. Its `build` job has one entry per released target — the
+six listed in [release.md](release.md), each on a runner of that platform. Every
+entry runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --target <target>` and `cargo build --release --target <target>`,
+packages `LICENSE`, `NOTICE` and `THIRD_PARTY.md` beside the binary — as
+`Trayscripter.app` on macOS — into `trayscripter-<target>.tar.gz`, and then
+smoke-tests the archive it wrote: unpack it, compare `--version` with the tag,
+check the bundle's signature and plist on macOS, and assert the archive's file
+list. The `release` job collects the six archives, writes `SHA256SUMS` and
+publishes them. The full procedure, including how a Nix install picks up the
+published binaries, is in [release.md](release.md).
 
-**The Nix flake.** `flake.nix` exposes `packages.<system>.default` and
-`packages.<system>.trayscripter` for `aarch64-linux`, `x86_64-linux`,
-`aarch64-darwin` and `x86_64-darwin`:
+**The Nix flake.** `flake.nix` exposes `packages.<system>.default`,
+`packages.<system>.trayscripter`, `packages.<system>.source` and
+`packages.<system>.binary` for `aarch64-linux`, `x86_64-linux`,
+`aarch64-darwin` and `x86_64-darwin`. `default` is the published binary when
+`nix/release.nix` has one for that version and system, and the source build
+otherwise; `source` always builds from source:
 
 ```sh
 nix build .#default

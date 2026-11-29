@@ -44,15 +44,25 @@ prints.
 
 ## Install
 
-### Linux
+**Requires** GTK 3 and WebKitGTK 4.1 at run time (`webkit2gtk-4.1` on Arch,
+`libwebkit2gtk-4.1-0` on Debian and Ubuntu).
 
-1. Download `trayscripter-x86_64-unknown-linux-gnu.tar.gz` from the releases
-   page.
-2. Unpack it: `tar xf trayscripter-x86_64-unknown-linux-gnu.tar.gz`.
-3. Run `./trayscripter`. The tray item appears in your panel.
-4. In the tray menu open `Settings`, set `run_at_startup`, and save.
+1. Download the archive for your machine from the releases page:
+   `trayscripter-x86_64-unknown-linux-gnu.tar.gz` for Intel and AMD,
+   `trayscripter-aarch64-unknown-linux-gnu.tar.gz` for ARM.
+2. Check it against the release's `SHA256SUMS`:
+   `sha256sum -c --ignore-missing SHA256SUMS`.
+3. Unpack it: `tar xf trayscripter-<target>.tar.gz`.
+4. Run `./trayscripter`. The tray item appears in your panel.
+5. In the tray menu open `Settings`, set `run_at_startup`, and save.
 
-With Nix, the flake installs it as a package with a home-manager module:
+With Nix, the release installs without compiling anything:
+
+```sh
+nix profile install github:matroc/trayscripter
+```
+
+A home-manager configuration works the same way:
 
 ```nix
 {
@@ -63,11 +73,24 @@ With Nix, the flake installs it as a package with a home-manager module:
 }
 ```
 
+`nix/release.nix` in the revision you name decides what is installed: the
+published binary for a version and system it lists, and a build from source for
+one it does not. The hashes are recorded right after a release, so the branch (or
+a commit from it) installs the binary, while a tag from before that commit builds
+from source — which needs the Rust toolchain and the GTK/WebKit development
+packages. `packages.<system>.source` and `packages.<system>.binary` name the two
+builds explicitly.
+
 ### macOS
 
-1. Download `trayscripter-aarch64-apple-darwin.tar.gz` from the releases page
-   and unpack it: `tar xf trayscripter-aarch64-apple-darwin.tar.gz`.
-2. Move `Trayscripter.app` to `Applications`.
+**Requires** macOS 12 or newer, on Apple silicon or Intel.
+
+1. Download the archive for your Mac from the releases page
+   (`trayscripter-aarch64-apple-darwin.tar.gz` for Apple silicon,
+   `trayscripter-x86_64-apple-darwin.tar.gz` for Intel) and check it against
+   `SHA256SUMS`: `sha256sum -c --ignore-missing SHA256SUMS`.
+2. Unpack it: `tar xf trayscripter-<target>.tar.gz`, then move
+   `Trayscripter.app` to `Applications`.
 3. Open it. If macOS refuses an unsigned copy, allow it under `System Settings`
    → `Privacy & Security` → `Open Anyway`.
 4. In the tray menu open `Settings`, set `run_at_startup`, and save.
@@ -77,9 +100,15 @@ running bundle, and a copy started from anywhere else is a different app.
 
 ### Windows
 
-1. Download `trayscripter-x86_64-pc-windows-msvc.tar.gz` from the releases page.
-2. Unpack it: `tar xf trayscripter-x86_64-pc-windows-msvc.tar.gz` (Windows 10
-   and later ship `tar`).
+**Requires** Windows 10 or newer.
+
+1. Download the archive for your machine from the releases page:
+   `trayscripter-x86_64-pc-windows-msvc.tar.gz` for Intel and AMD,
+   `trayscripter-aarch64-pc-windows-msvc.tar.gz` for ARM.
+2. Check it: `Get-FileHash trayscripter-<target>.tar.gz -Algorithm SHA256` and
+   compare the hash with the release's `SHA256SUMS`.
+3. Unpack it: `tar xf trayscripter-<target>.tar.gz` (Windows 10 and later ship
+   `tar`).
 3. Run `trayscripter.exe`; it appears in the notification area.
 4. In the tray menu open `Settings`, set `run_at_startup`, and save.
 
@@ -121,6 +150,7 @@ Rows, parameters, metadata tags and everything else a plugin can write are in
 | [Building](docs/building.md) | Requirements, build and test commands, the macOS bundle, cross-checks and packaging |
 | [Architecture](ARCHITECTURE.md) | How the program is put together, for a developer changing it |
 | [Manual acceptance](docs/manual-acceptance.md) | The visual checkpoints, with demo plugins that exercise each surface |
+| [Release](docs/release.md) | How a tag becomes six published binaries, how to verify one, and how to withdraw a bad release |
 | [Compatibility report](docs/plugin-compatibility.md) | The dated survey of the upstream plugin corpus and its numbers |
 
 ## Getting help
