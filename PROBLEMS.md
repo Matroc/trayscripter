@@ -437,6 +437,32 @@ Legend: `open`, `fixed`, `needs confirmation`.
   import fails `nix build` (`error: unused import: std::collections::HashMap`).
 - Location: `flake.nix:24-35`. Status: fixed.
 
+### M40 — Advisories that cannot be fixed within the current majors
+
+- Mechanism: `cargo audit` reports six advisories that no patch release closes, because
+  the fix is a dependency-major bump this tree cannot take yet.
+- Findings and their unblock conditions:
+  - `glib 0.18.5` (RUSTSEC-2024-0429, unsound `glib::VariantStrIter`) and
+    `proc-macro-error 1.0.4` (unmaintained, reached through `glib-macros`/`gtk3-macros`):
+    both need the gtk-rs 0.19 train. `tao 0.38` requires gtk 0.19, but `wry 0.57.3` still
+    requires `gtk ^0.18`, so the resolver refuses the pair: `gtk-sys` may only be linked
+    once. Unblocked by a wry release on gtk 0.19, then `tao 0.38` + `gtk 0.19` + `glib 0.20`.
+  - `zbus_names`/`zvariant`/`zvariant_derive` 5.x (unmaintained): need `zbus 6` on both
+    sides. `ksni 0.3.7` (latest) still requires `zbus ^5`, so bumping only this crate would
+    leave a second 5.x stack in the binary. Unblocked by a ksni release on zbus 6.
+  - `ttf-parser 0.25.1` (unmaintained): reached through `fontdue 0.9.5`, the latest release.
+    Nothing to do but track `fontdue`.
+- Resolved as far as this repository can act: the fix is upstream. The gate is now in
+  place — `rustsec/audit-check` in CI, and `cargo audit` in `scripts/verify.sh` and, when the
+  tool is installed, `scripts/verify.ps1` — so a new advisory is reported on every run, and
+  these six stay visible in the job output. On Windows the local step is optional: `cargo
+  install cargo-audit` builds `aws-lc-sys`, whose assembly step fails on Windows ARM64, and
+  the prebuilt release binary is the documented route (`docs/building.md`); the audit reads
+  only `Cargo.lock`, so CI's Linux job checks the same thing. Reopen when a wry or ksni release lands, or if an advisory
+  gains a fixed version within the majors in use.
+- Location: `Cargo.toml`, `.github/workflows/ci.yml`, `scripts/verify.sh`. Status: resolved
+  (by upstream), guarded.
+
 ### M38 — `app.rs` was one 3 700-line file
 
 - Mechanism: the event loop, every `trayscripter://` verb, the install and

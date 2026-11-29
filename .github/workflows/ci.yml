@@ -13,6 +13,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    # The action publishes its result as a check run, which needs `checks: write`
+    # on top of the workflow's read-only default.
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      # A vulnerability fails the run; an unmaintained or unsound crate is
+      # reported in the job summary and does not. `Cargo.lock` is the input, so
+      # a gate here sees exactly what a release builds.
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   check:
     strategy:
       fail-fast: false

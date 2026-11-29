@@ -46,6 +46,23 @@ if (-not $bash) {
 # so Windows only runs them when Node happens to be installed.
 $node = Find-Tool "node" @("$env:ProgramFiles\nodejs\node.exe")
 
+# The audit gate is its own CI job and reads only `Cargo.lock`, so a result here
+# is the same as CI's: a vulnerability fails, an unmaintained or unsound crate is
+# reported only.
+#
+# The step is optional here, unlike on Linux and macOS: `cargo install
+# cargo-audit` builds aws-lc-sys, whose assembly step does not work on Windows
+# ARM64 (lib.exe fails while archiving the ARM object files). The prebuilt
+# x86_64 binary from the cargo-audit release runs on either architecture under
+# emulation, and CI's Linux job is the gate, so a machine without the tool is
+# told what to install instead of failing the run.
+if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+    Invoke-Step "cargo audit"       { cargo audit }
+} else {
+    Write-Host "== cargo audit skipped (cargo-audit not installed)"
+    Write-Host "   prebuilt: https://github.com/rustsec/cargo-audit/releases  (x86_64-pc-windows-msvc zip, runs on ARM64 under emulation)"
+    Write-Host "   or:       cargo install cargo-audit --locked   (needs a working aws-lc-sys build)"
+}
 Invoke-Step "cargo fmt --check"     { cargo fmt --check }
 Invoke-Step "cargo clippy"          { cargo clippy --all-targets -- -D warnings }
 Invoke-Step "cargo test"            { cargo test }

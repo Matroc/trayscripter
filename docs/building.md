@@ -9,16 +9,19 @@ instead, read [the user guide](user-guide.md).
 
 | Item | Requirement | Where it comes from |
 |---|---|---|
-| Rust | 1.95 or newer | `rust-version = "1.95"` in `Cargo.toml` |
+| Rust | 1.99.1 | `rust-version = "1.99"` in `Cargo.toml`; CI, the release workflow and the Nix package build with 1.99.1 |
 | Linux | GTK 3 development headers, `pkg-config`, WebKitGTK 4.1 | `tao`, `gtk` and `wry` build scripts; build inputs in `flake.nix` |
 | macOS | Xcode command-line tools (`clang`, `codesign`) | `cc` build dependency, `ring`, `scripts/bundle-macos.sh` |
 | Windows | MSVC build tools (Visual Studio's C++ workload) | `cc` build dependency; no clang needed |
 | Any target but Windows | `clang` | `ring` assembles its ARM64 code with `clang`; the `rustls` download client pulls it in (`Cargo.toml`) |
 
-The toolchain is pinned in every command below as `+1.99.1`, the toolchain
-[the development environment](development-environment.md) installs and tests
-with. On a machine whose default toolchain is 1.95 or newer, drop the
-`+1.99.1`. The release workflow builds on `stable` (`.github/workflows/release.yml`).
+The toolchain is pinned in every command below as `+1.99.1`, the version
+[the development environment](development-environment.md) installs, CI builds
+with (`.github/workflows/ci.yml`) and the release workflow builds with
+(`.github/workflows/release.yml`). The Nix package takes its Rust from the
+flake's nixpkgs, which is 1.99.1 at this pin. `rust-version` in `Cargo.toml` names
+the same version, so a build with anything older is refused instead of failing
+somewhere inside a dependency.
 
 ### Linux
 
@@ -202,13 +205,33 @@ What they run, in order:
 
 | Platform | Steps |
 |---|---|
-| Linux | `fmt --check`, `clippy --all-targets -D warnings`, page tests, `test`, `--no-default-features` check and test, `cargo build --release` |
-| Windows | `fmt --check`, `clippy --all-targets -D warnings`, `test`, `cargo build --release`, and the page tests when Node is installed |
-| macOS | `fmt --check`, `clippy --all-targets -D warnings`, `nix build path:.#default`, and the page tests when Node is installed |
+| Linux | `cargo audit`, `fmt --check`, `clippy --all-targets -D warnings`, page tests, `test`, `--no-default-features` check and test, `cargo build --release` |
+| Windows | `cargo audit` when installed, `fmt --check`, `clippy --all-targets -D warnings`, `test`, `cargo build --release`, and the page tests when Node is installed |
+| macOS | `cargo audit`, `fmt --check`, `clippy --all-targets -D warnings`, `nix build path:.#default`, and the page tests when Node is installed |
 
 Node is required on Linux and optional elsewhere: the page tests are
 platform-independent JavaScript, and CI runs them in its single `page` job on
 Ubuntu. A platform without Node says so instead of failing.
+
+`cargo audit` is required on Linux and macOS, because the CI `audit` job gates on
+it: a vulnerability in `Cargo.lock` fails the run, an unmaintained or unsound
+crate is reported only. Install it once with `cargo install cargo-audit --locked`.
+It reads the advisory database over the network.
+
+Windows runs `cargo audit` when the tool is installed and skips the step with a
+note when it is not, because `cargo install cargo-audit` builds `aws-lc-sys`,
+whose assembly step fails on Windows ARM64 (`lib.exe` errors while archiving the
+ARM object files). The prebuilt x86_64 binary works on either architecture:
+
+```powershell
+$zip = "$env:TEMP\cargo-audit.zip"
+Invoke-WebRequest "https://github.com/rustsec/cargo-audit/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip" -OutFile $zip
+Expand-Archive $zip -DestinationPath "$env:TEMP\cargo-audit" -Force
+Copy-Item "$env:TEMP\cargo-audit\cargo-audit-x86_64-pc-windows-msvc-v0.23.0\cargo-audit.exe" "$env:USERPROFILE\.cargo\bin\"
+```
+
+The audit reads only `Cargo.lock`, so CI's Linux job checks the same thing every
+push; the Windows step is a local convenience.
 
 What each leaves behind: `target/release/trayscripter` on Linux,
 `target\release\trayscripter.exe` on Windows, and

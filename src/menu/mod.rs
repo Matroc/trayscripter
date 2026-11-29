@@ -947,7 +947,11 @@ fn local_offset() -> time::UtcOffset {
 }
 
 fn format_stamp(moment: time::OffsetDateTime) -> String {
-    let Ok(format) = time::format_description::parse("[hour]:[minute]:[second]") else {
+    // Version 2 is the format-description syntax the rest of this program
+    // writes (`time::format_description!`); the borrowed parse keeps the
+    // items on the stack.
+    let Ok(format) = time::format_description::parse_borrowed::<2>("[hour]:[minute]:[second]")
+    else {
         return "unknown".to_string();
     };
     match moment.format(&format) {

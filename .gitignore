@@ -3,5 +3,5 @@
 *.log
 .DS_Store
 /dist
-/result
-/target-*
+/result*
+/target*

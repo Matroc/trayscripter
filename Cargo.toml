@@ -2,7 +2,7 @@
 name = "trayscripter"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.99"
 license = "MIT"
 description = "SwiftBar/xbar/BitBar-compatible system tray app"
 repository = "https://github.com/trayscripter/trayscripter"
@@ -21,31 +21,31 @@ fontdue = "=0.9.5"
 fontdb = "=0.24.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
 base64 = "=0.23.1"
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.145"
-toml_edit = { version = "=0.25.17", features = ["serde"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml_edit = { version = "=0.25.20", features = ["serde"] }
 # Parsing a plugin source, so a loopback host is decided by the URL's host and
 # not by a string prefix: `http://127.0.0.1@evil.com/` is not loopback.
-url = "=2.5.8"
+url = "=2.5.9"
 anstyle-parse = "=1.0.0"
 emojis = "=0.9.1"
 # Reading a packaged plugin: `addplugin?src=…zip` installs a directory, so the
 # ZIP reader needs deflate and nothing else (no encryption, no compression
 # codecs the archive format does not require).
-zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 dirs = "=7.0.0"
 log = { version = "=0.4.35", features = ["std"] }
-anyhow = "=1.0.100"
-time = { version = "=0.3.44", features = ["formatting", "local-offset"] }
+anyhow = "=1.0.105"
+time = { version = "=0.3.55", features = ["formatting", "local-offset"] }
 getrandom = "=0.4.3"
-global-hotkey = "=0.9.0"
-wry = { version = "=0.57.1", default-features = false, features = ["os-webview"], optional = true }
+global-hotkey = "=0.10.0"
+wry = { version = "=0.57.3", default-features = false, features = ["os-webview"], optional = true }
 # Native file and directory pickers for the configuration page, which cannot
 # reach the filesystem itself.
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false }
-rfd = { version = "=0.17.2", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "=0.18.0", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
@@ -64,7 +64,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 futures-util = "=0.3.34"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time"] }
 ksni = { version = "=0.3.7", features = ["blocking"] }
-rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 gtk = { version = "=0.18.2", optional = true }
 
 # `src/notify_macos.m` is compiled only on macOS, into the same binary, so the
@@ -76,10 +76,10 @@ gtk = { version = "=0.18.2", optional = true }
 # `native-tls`, because `ring` needs clang to assemble its ARM64 code and a
 # Windows test machine should need no C toolchain beyond MSVC.
 [target.'cfg(not(windows))'.dependencies]
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-ureq = { version = "=3.5.1", default-features = false, features = ["native-tls"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["native-tls"] }
 # Registry reads and the desktop blit the platform seams use.
 windows-sys = { version = "=0.61.2", default-features = false, features = [
     "Win32_Foundation",
@@ -88,7 +88,7 @@ windows-sys = { version = "=0.61.2", default-features = false, features = [
 ] }
 
 [build-dependencies]
-cc = "=1.11.0"
+cc = "=1.11.3"
 
 [profile.release]
 lto = "thin"

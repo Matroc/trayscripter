@@ -1,9 +1,9 @@
 #!/bin/sh
 # Everything this platform's CI job runs, plus a fresh release binary.
 #
-#   bash scripts/verify.sh linux     # check, no-webview, page jobs, release build
-#   bash scripts/verify.sh macos     # check and page jobs, then the flake build
-#                                    # (which compiles, tests and signs the bundle)
+#   bash scripts/verify.sh linux     # audit, check, no-webview, page jobs, release build
+#   bash scripts/verify.sh macos     # audit and check jobs, page tests, then the flake
+#                                    # build (which compiles, tests and signs the bundle)
 #
 # Each platform is verified on its own: a `cfg` arm another platform never
 # builds can fail alone, and only a run there proves it.
@@ -19,6 +19,16 @@ step() {
     echo "== $*"
     "$@"
 }
+
+# The audit gate is its own CI job and reads only `Cargo.lock`, so it runs on
+# every platform here. A vulnerability fails; an unmaintained or unsound crate is
+# reported and does not. It fetches the advisory database, so it needs network.
+if ! cargo audit --version >/dev/null 2>&1; then
+    echo "cargo-audit is not installed, and CI gates on it:" >&2
+    echo "  cargo install cargo-audit --locked" >&2
+    exit 1
+fi
+step cargo audit
 
 step cargo fmt --check
 step cargo clippy --all-targets -- -D warnings
