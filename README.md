@@ -56,7 +56,7 @@ With Nix, the flake installs it as a package with a home-manager module:
 
 ```nix
 {
-  inputs.trayscripter.url = "github:trayscripter/trayscripter";
+  inputs.trayscripter.url = "github:matroc/trayscripter";
   # then, in a home-manager configuration:
   imports = [ inputs.trayscripter.homeManagerModules.default ];
   programs.trayscripter.enable = true;

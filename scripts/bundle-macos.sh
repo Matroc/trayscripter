@@ -6,15 +6,23 @@
 # even when the binary was built with cargo. The release workflow and the Nix
 # package both call this script, so there is one bundle to keep correct.
 #
-#   scripts/bundle-macos.sh target/release/trayscripter dist
+#   scripts/bundle-macos.sh target/release/trayscripter dist 0.1.0
 #
 # prints the path of the bundle it wrote.
 set -eu
 
-binary=${1:?usage: bundle-macos.sh <binary> <output-dir>}
-out=${2:?usage: bundle-macos.sh <binary> <output-dir>}
+binary=${1:?usage: bundle-macos.sh <binary> <out-dir> <version>}
+out=${2:?usage: bundle-macos.sh <binary> <out-dir> <version>}
+version=${3:?usage: bundle-macos.sh <binary> <out-dir> <version>}
 if [ ! -f "$binary" ]; then
   echo "bundle-macos.sh: no binary at $binary" >&2
+  exit 1
+fi
+# The plist's version is the tag's; the binary's is the crate's. They must be
+# the same, or the bundle lies about what it contains.
+built=$("$binary" --version)
+if [ "$built" != "trayscripter $version" ]; then
+  printf '%s\n' "bundle-macos.sh: the binary reports '$built', expected 'trayscripter $version'" >&2
   exit 1
 fi
 
@@ -26,7 +34,7 @@ chmod 0755 "$app/Contents/MacOS/trayscripter"
 # The bundle's icon is what Finder and macOS notifications show.
 cp "$(dirname "$0")/../assets/Trayscripter.icns" "$app/Contents/Resources/Trayscripter.icns"
 
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -35,6 +43,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Trayscripter</string>
   <key>CFBundleDisplayName</key><string>Trayscripter</string>
   <key>CFBundleExecutable</key><string>trayscripter</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>Trayscripter</string>
   <key>CFBundleURLTypes</key>

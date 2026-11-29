@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn snapshots_round_trip_with_plugin_logs() {
         let snapshot = Snapshot {
-            version: "0.1.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             config_path: PathBuf::from("/c/config.toml"),
             config: Config::default(),
             plugin_dir_override: vec![PathBuf::from("/p")],

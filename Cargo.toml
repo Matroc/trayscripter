@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.99"
 license = "MIT"
 description = "SwiftBar/xbar/BitBar-compatible system tray app"
-repository = "https://github.com/trayscripter/trayscripter"
+repository = "https://github.com/matroc/trayscripter"
 
 [[bin]]
 name = "trayscripter"
@@ -24,6 +24,9 @@ base64 = "=0.23.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 toml_edit = { version = "=0.25.20", features = ["serde"] }
+# An unknown key in the configuration is reported by name and ignored, so a
+# hand-edited file that carries a stale or misspelled key still loads.
+serde_ignored = "=0.1.14"
 # Parsing a plugin source, so a loopback host is decided by the URL's host and
 # not by a string prefix: `http://127.0.0.1@evil.com/` is not loopback.
 url = "=2.5.9"

@@ -7,9 +7,12 @@
     let
       systems = [ "aarch64-linux" "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # One version source: `Cargo.toml`. The flake, the bundle's plist and the
+      # binary's `--version` all read the crate version.
+      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
       package = pkgs: pkgs.rustPlatform.buildRustPackage {
         pname = "trayscripter";
-        version = "0.1.0";
+        inherit version;
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
           filter = path: _type:
@@ -49,7 +52,7 @@
         # `Trayscripter.app`. The same script the release workflow uses writes
         # it, so there is one bundle definition.
         postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-          bash ./scripts/bundle-macos.sh "$out/bin/trayscripter" "$out/Applications"
+          bash ./scripts/bundle-macos.sh "$out/bin/trayscripter" "$out/Applications" "${version}"
         '';
         # `fixupPhase` rewrites the binary (strip, install_name_tool), which
         # invalidates a signature made in `postInstall`; sign the assembled
