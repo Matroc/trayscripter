@@ -56,7 +56,7 @@ pub fn run(req: &RunRequest, child_slot: &Arc<Mutex<Option<ChildHandle>>>) -> Ru
         return cancelled_result();
     }
 
-    let prepared = match prepared_command(req, Stdio::null()) {
+    let prepared = match prepared_command(req) {
         Ok(prepared) => prepared,
         Err(e) => {
             return RunResult {
@@ -148,15 +148,12 @@ fn clipped(bytes: Vec<u8>, truncated: bool) -> String {
 /// Build the child command of a run: executable, working directory, stdin
 /// plumbing, environment and process group. Shared by one-shot runs and
 /// streamable plugins.
-pub(crate) fn prepared_command(
-    req: &RunRequest,
-    stdin: Stdio,
-) -> Result<crate::exec::Prepared, String> {
+pub(crate) fn prepared_command(req: &RunRequest) -> Result<crate::exec::Prepared, String> {
     let mut prepared = build_command(req).map_err(|e| e.to_string())?;
     let command = &mut prepared.command;
 
-    let data = data_dir_with(req.plugin, req.data_root.as_deref());
-    let cache = cache_dir_with(req.plugin, req.cache_root.as_deref());
+    let data = crate::plugin::paths::data_dir(&req.plugin.id, req.data_root.as_deref());
+    let cache = crate::plugin::paths::cache_dir(&req.plugin.id, req.cache_root.as_deref());
     if let Err(e) = crate::fsutil::create_private_dir(&data) {
         crate::logging::plugin_log(
             &req.plugin.id,
@@ -174,7 +171,6 @@ pub(crate) fn prepared_command(
 
     command
         .current_dir(req.plugin.working_dir())
-        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -257,24 +253,6 @@ pub(crate) fn clear_slot(slot: &Arc<Mutex<Option<ChildHandle>>>, seq: u64, pid: 
     }
 }
 
-fn data_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
-    root.map(Path::to_path_buf)
-        .or_else(crate::platform::data_root)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("trayscripter")
-        .join("plugin-data")
-        .join(plugin.id.fnv8())
-}
-
-fn cache_dir_with(plugin: &Plugin, root: Option<&Path>) -> PathBuf {
-    root.map(Path::to_path_buf)
-        .or_else(dirs::cache_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("trayscripter")
-        .join("plugin-cache")
-        .join(plugin.id.fnv8())
-}
-
 pub fn build_env(plugin: &Plugin, reason: RefreshReason, theme: Theme) -> BTreeMap<String, String> {
     build_env_with_paths(plugin, reason, theme, None, None)
 }
@@ -299,13 +277,13 @@ fn build_env_with_paths(
     );
     env.insert(
         "SWIFTBAR_PLUGIN_CACHE_PATH".into(),
-        cache_dir_with(plugin, cache_root)
+        crate::plugin::paths::cache_dir(&plugin.id, cache_root)
             .to_string_lossy()
             .into_owned(),
     );
     env.insert(
         "SWIFTBAR_PLUGIN_DATA_PATH".into(),
-        data_dir_with(plugin, data_root)
+        crate::plugin::paths::data_dir(&plugin.id, data_root)
             .to_string_lossy()
             .into_owned(),
     );

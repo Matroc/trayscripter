@@ -93,6 +93,7 @@ pub fn valid_package_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '\0'])
         && !name.contains("..")
+        && !crate::url::is_reserved_device_name(name)
         && name.chars().all(|character| {
             character.is_ascii_alphanumeric()
                 || matches!(character, '.' | '_' | '(' | ')' | '+' | '-' | ' ')

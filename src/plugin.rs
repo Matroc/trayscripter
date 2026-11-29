@@ -730,13 +730,37 @@ pub fn apply_edit(
     if target.exists() {
         return Err(PluginError::Exists(target.clone()));
     }
-    std::fs::rename(path, &target).map_err(|e| {
-        PluginError::Rename(format!(
+    // The variables file is derived from the name, so it has to move with it:
+    // leaving it behind silently loses the values the reader saved.
+    let old_vars = crate::metadata::variables_path(path, None);
+    let new_vars = crate::metadata::variables_path(&target, None);
+    let moved_vars = if old_vars.is_file() && old_vars != new_vars {
+        if new_vars.exists() {
+            return Err(PluginError::Exists(new_vars));
+        }
+        std::fs::rename(&old_vars, &new_vars).map_err(|e| {
+            PluginError::Rename(format!(
+                "cannot rename {} to {}: {e}",
+                old_vars.display(),
+                new_vars.display()
+            ))
+        })?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = std::fs::rename(path, &target) {
+        // Put the variables file back: the entry did not move, so neither may
+        // its sidecar.
+        if moved_vars {
+            let _ = std::fs::rename(&new_vars, &old_vars);
+        }
+        return Err(PluginError::Rename(format!(
             "cannot rename {} to {}: {e}",
             path.display(),
             target.display()
-        ))
-    })?;
+        )));
+    }
     Ok(target)
 }
 
@@ -1172,5 +1196,47 @@ mod tests {
     #[test]
     fn fnv_hash_is_stable() {
         assert_eq!(fnv1a64(b"abc"), 0xe71fa2190541574b);
+    }
+}
+
+/// The name a plugin is known by, and the interval its file name encodes: an
+/// environment mapping is keyed on the first, the schedule on the second, and
+/// both are read from a file name a user can edit.
+#[cfg(test)]
+mod name_tests {
+    use super::name_parts;
+    use std::path::Path;
+
+    #[test]
+    fn the_interval_is_the_last_component_that_is_one() {
+        assert_eq!(
+            name_parts(Path::new("/p/weather.1m.sh")),
+            ("weather".to_string(), "1m".to_string())
+        );
+        // No extension: the interval is the last component.
+        assert_eq!(
+            name_parts(Path::new("/p/error.1m")),
+            ("error".to_string(), "1m".to_string())
+        );
+        // Dots inside the name belong to the name.
+        assert_eq!(
+            name_parts(Path::new("/p/my.weather.5m.sh")),
+            ("my.weather".to_string(), "5m".to_string())
+        );
+        // Several intervals: the shortest wins, and none stays in the name.
+        assert_eq!(
+            name_parts(Path::new("/p/x.1m.5s.sh")),
+            ("x".to_string(), "5s".to_string())
+        );
+        // A disabled plugin is the plugin it would be when enabled.
+        assert_eq!(
+            name_parts(Path::new("/p/weather.1m.sh.disabled")),
+            ("weather".to_string(), "1m".to_string())
+        );
+        // No interval at all.
+        assert_eq!(
+            name_parts(Path::new("/p/plain.sh")),
+            ("plain".to_string(), String::new())
+        );
     }
 }

@@ -84,18 +84,12 @@ pub fn monitor_uri(screen: &Screen, monitor: Rect, max_width: u32) -> Option<Str
     } else {
         cropped
     };
-    let mut bytes = Vec::new();
-    image::DynamicImage::ImageRgba8(cropped)
-        .write_to(
-            &mut std::io::Cursor::new(&mut bytes),
-            image::ImageFormat::Png,
-        )
-        .ok()?;
-    use base64::Engine;
-    Some(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    // The page encoding is content-keyed and bounded, like every other picture
+    // the page draws: a backdrop re-taken for each menu is the same bytes when
+    // the screen has not changed.
+    let uri =
+        crate::icons::cache::PictureCache::shared().get_uri(&crate::icons::Image::Raster(cropped));
+    (!uri.is_empty()).then_some(uri)
 }
 
 /// The request path the portal will answer on, from the token we chose.
@@ -135,7 +129,7 @@ fn random_token() -> String {
     if getrandom::fill(&mut bytes).is_err() {
         return format!("{}", std::process::id());
     }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::hex::hex(&bytes)
 }
 
 #[cfg(all(target_os = "linux", feature = "webview"))]
@@ -478,7 +472,6 @@ impl Cache {
 #[cfg(target_os = "linux")]
 pub mod shortcuts {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use zbus::match_rule::MatchRule;
@@ -493,6 +486,13 @@ pub mod shortcuts {
         pub description: String,
     }
 
+    /// The bind in flight and the newest set waiting behind it.
+    #[derive(Default)]
+    struct Queue {
+        pending: bool,
+        queued: Option<Vec<Wanted>>,
+    }
+
     /// The session this application holds its shortcuts under.
     ///
     /// A session binds once; a different set of shortcuts means a new session,
@@ -503,9 +503,14 @@ pub mod shortcuts {
         /// that nobody closes keeps its bindings alive and would deliver the
         /// same key twice.
         session: Arc<Mutex<Option<String>>>,
-        /// What the last bind asked for, so an unchanged set is not rebound.
+        /// What the compositor actually bound: committed only after a bind
+        /// succeeds, so a failed bind is retried by the next `sync`.
         requested: Arc<Mutex<BTreeSet<String>>>,
-        pending: Arc<AtomicBool>,
+        /// The bind in flight, and the newest set asked for beside it. Guarding
+        /// both answers "is the task about to exit?" in one place: a set that
+        /// arrives while the task is finishing is queued under the same lock
+        /// that clears the flag, so it cannot be dropped.
+        queue: Arc<Mutex<Queue>>,
         /// Where an activation goes: an event loop, in practice.
         notify: Arc<dyn Fn(&str) + Send + Sync>,
     }
@@ -515,57 +520,87 @@ pub mod shortcuts {
             Self {
                 session: Arc::new(Mutex::new(None)),
                 requested: Arc::new(Mutex::new(BTreeSet::new())),
-                pending: Arc::new(AtomicBool::new(false)),
+                queue: Arc::new(Mutex::new(Queue::default())),
                 notify: Arc::new(notify),
             }
         }
 
         /// Ask for `wanted`, off the caller's thread: the compositor may show a
         /// binding dialog, and this runs on the tray's event loop.
+        ///
+        /// A set that arrives while another bind is in flight replaces the
+        /// queued one; the task binds it when the first finishes, so a shortcut
+        /// edited during the dialog is not lost for the session.
         pub fn sync(&self, wanted: &[Wanted]) {
             let chords: BTreeSet<String> = wanted.iter().map(|w| w.chord.clone()).collect();
-            if self.pending.load(Ordering::SeqCst) {
+            let mut queue = match self.queue.lock() {
+                Ok(queue) => queue,
+                Err(_) => return,
+            };
+            if queue.pending {
+                queue.queued = Some(wanted.to_vec());
                 return;
             }
             // An unchanged set stays as it is: rebinding would ask again.
             if self.requested.lock().map(|c| *c == chords).unwrap_or(false) {
                 return;
             }
-            self.pending.store(true, Ordering::SeqCst);
-            if let Ok(mut requested) = self.requested.lock() {
-                *requested = chords;
-            }
+            queue.pending = true;
+            drop(queue);
             let wanted: Vec<Wanted> = wanted.to_vec();
             let notify = Arc::clone(&self.notify);
             let session = Arc::clone(&self.session);
-            let pending = Arc::clone(&self.pending);
+            let queue = Arc::clone(&self.queue);
+            let requested = Arc::clone(&self.requested);
             super::runtime().spawn(async move {
-                // A session binds once, so a different set means a new session —
-                // and the old one has to go, or its bindings stay live.
-                let previous = session.lock().ok().and_then(|mut slot| slot.take());
-                if let Some(previous) = previous {
-                    close_session(&previous).await;
-                }
-                match bind(&wanted, notify).await {
-                    Ok(handle) => {
-                        if let Ok(mut slot) = session.lock() {
-                            *slot = Some(handle);
-                        }
-                        // The chords are a request: the compositor decides, and
-                        // the person can rebind or refuse any of them.
-                        log::info!(
-                            "asked the portal for {} global shortcut(s): {}",
-                            wanted.len(),
-                            wanted
-                                .iter()
-                                .map(|wanted| wanted.chord.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
+                let mut batch = wanted;
+                loop {
+                    // A session binds once, so a different set means a new
+                    // session — and the old one has to go, or its bindings stay
+                    // live.
+                    let previous = session.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(previous) = previous {
+                        close_session(&previous).await;
                     }
-                    Err(e) => log::warn!("cannot register global shortcuts: {e}"),
+                    match bind(&batch, Arc::clone(&notify)).await {
+                        Ok(handle) => {
+                            if let Ok(mut slot) = session.lock() {
+                                *slot = Some(handle);
+                            }
+                            // Committed only now: a failed bind leaves the old
+                            // set in place, so the next `sync` tries again.
+                            if let Ok(mut bound) = requested.lock() {
+                                *bound = batch.iter().map(|w| w.chord.clone()).collect();
+                            }
+                            // The chords are a request: the compositor decides,
+                            // and the person can rebind or refuse any of them.
+                            log::info!(
+                                "asked the portal for {} global shortcut(s): {}",
+                                batch.len(),
+                                batch
+                                    .iter()
+                                    .map(|wanted| wanted.chord.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                        Err(e) => log::warn!("cannot register global shortcuts: {e}"),
+                    }
+                    let next = match queue.lock() {
+                        Ok(mut queue) => {
+                            let next = queue.queued.take();
+                            if next.is_none() {
+                                queue.pending = false;
+                            }
+                            next
+                        }
+                        Err(_) => None,
+                    };
+                    match next {
+                        Some(next) => batch = next,
+                        None => break,
+                    }
                 }
-                pending.store(false, Ordering::SeqCst);
             });
         }
     }

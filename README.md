@@ -14,8 +14,9 @@ prints.
   macOS it keeps its text, and on Windows and Linux the item is one glyph with
   the text at the top of the menu.
 - **Timers live in the file name.** `weather.5m.sh` refreshes every five
-  minutes, `disk.1h` every hour, and `<swiftbar.schedule>` adds cron expressions
-  when an interval is not enough.
+  minutes and `<swiftbar.schedule>` adds cron expressions when an interval is
+  not enough. A name with no extension is a plugin only when the file is
+  executable or starts with `#!`.
 - **A menu built from what the script prints.** Separators, submenus,
   checkmarks, disabled rows, pictures and symbols, markdown and ANSI colour —
   drawn either by the platform's own menu or by a rich popup that draws all of
@@ -49,7 +50,7 @@ prints.
    page.
 2. Unpack it: `tar xf trayscripter-x86_64-unknown-linux-gnu.tar.gz`.
 3. Run `./trayscripter`. The tray item appears in your panel.
-4. In the tray menu open `Settings` → `Settings`, set `run_at_startup`, and save.
+4. In the tray menu open `Settings`, set `run_at_startup`, and save.
 
 With Nix, the flake installs it as a package with a home-manager module:
 
@@ -69,7 +70,7 @@ With Nix, the flake installs it as a package with a home-manager module:
 2. Move `Trayscripter.app` to `Applications`.
 3. Open it. If macOS refuses an unsigned copy, allow it under `System Settings`
    → `Privacy & Security` → `Open Anyway`.
-4. In the tray menu open `Settings` → `Settings`, set `run_at_startup`, and save.
+4. In the tray menu open `Settings`, set `run_at_startup`, and save.
 
 Start the copy in `Applications`: macOS sends a `trayscripter://` link to the
 running bundle, and a copy started from anywhere else is a different app.
@@ -80,7 +81,7 @@ running bundle, and a copy started from anywhere else is a different app.
 2. Unpack it: `tar xf trayscripter-x86_64-pc-windows-msvc.tar.gz` (Windows 10
    and later ship `tar`).
 3. Run `trayscripter.exe`; it appears in the notification area.
-4. In the tray menu open `Settings` → `Settings`, set `run_at_startup`, and save.
+4. In the tray menu open `Settings`, set `run_at_startup`, and save.
 
 Building from source, the Nix flake, cross-checks and packaging are in
 [docs/building.md](docs/building.md).

@@ -42,7 +42,7 @@ pub fn row(line: &MenuLine, context: &ResolveContext) -> RowView {
     if params.get("droptypes").is_some() {
         // A `droptypes` row parameter is a metadata tag's name: a row cannot
         // take a drop, and a plugin must hear that once, not once per rebuild.
-        warn_once(format!("droptypes-row:{}", context.plugin), || {
+        crate::logging::warn_once(format!("droptypes-row:{}", context.plugin), || {
             crate::logging::plugin_log(
                 context.plugin,
                 log::Level::Warn,
@@ -132,19 +132,6 @@ fn symbol_paint(params: &crate::model::Params) -> SymbolPaint {
                 _ => None,
             }
         }),
-    }
-}
-
-/// Warnings that must appear once rather than once per rebuild: a menu is
-/// rebuilt on every refresh, and a plugin must not flood its log.
-fn warn_once(key: String, warning: impl FnOnce()) {
-    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let Ok(mut warned) = WARNED.lock() else {
-        return;
-    };
-    if warned.insert(key) {
-        warning();
     }
 }
 
@@ -290,12 +277,9 @@ fn accelerator(params: &Params) -> Option<AcceleratorView> {
     if key.is_empty() {
         return None;
     }
-    let understood = pieces.iter().all(|modifier| {
-        matches!(
-            modifier.trim().to_ascii_lowercase().as_str(),
-            "cmd" | "command" | "super" | "meta" | "ctrl" | "control" | "alt" | "option" | "shift"
-        )
-    });
+    let understood = pieces
+        .iter()
+        .all(|modifier| crate::hotkey::modifier(modifier).is_some());
     Some(AcceleratorView {
         display: raw.to_string(),
         chord: if understood { page_chord(raw) } else { None },
@@ -317,18 +301,12 @@ fn page_chord(key: &str) -> Option<String> {
     let key = pieces.pop()?;
     let mut modifiers = Vec::new();
     for piece in pieces {
-        let modifier = match piece.to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" => "cmd",
-            "ctrl" | "control" => "ctrl",
-            "alt" | "option" => "alt",
-            "shift" => "shift",
-            _ => return None,
-        };
+        let modifier = crate::hotkey::modifier(piece)?;
         if !modifiers.contains(&modifier) {
             modifiers.push(modifier);
         }
     }
-    let mut parts: Vec<String> = ["shift", "ctrl", "alt", "cmd"]
+    let mut parts: Vec<String> = crate::hotkey::MODIFIERS
         .into_iter()
         .filter(|name| modifiers.contains(name))
         .map(str::to_string)

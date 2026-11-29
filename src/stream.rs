@@ -6,7 +6,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{ChildStdin, Stdio};
+use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -83,7 +83,7 @@ fn run_stream(
         cache_root: req.cache_root.clone(),
         url_env: req.url_env.clone(),
     };
-    let prepared = match runner::prepared_command(&request, Stdio::piped()) {
+    let prepared = match runner::prepared_command(&request) {
         Ok(prepared) => prepared,
         Err(e) => {
             crate::logging::plugin_log(
@@ -104,22 +104,25 @@ fn run_stream(
     // A streamable plugin reads frames on stdin; the body is a file, so the
     // pipe is its own.
     spec.stdin_pipe = true;
-    let mut child = match crate::process::spawn(spec).map(crate::process::Running::into_child) {
-        Ok(child) => child,
-        Err(e) => {
-            crate::logging::plugin_log(
-                &plugin_id,
-                log::Level::Warn,
-                format_args!("cannot start stream: {e}"),
-            );
-            sink(StreamEvent::Ended {
-                status: None,
-                stderr: format!("cannot start plugin: {e}"),
-                cancelled: false,
-            });
-            return;
-        }
-    };
+    // The launcher was just written; a `fork` in another thread can still hold
+    // its write descriptor, and the kernel answers that exec with `ETXTBSY`.
+    let mut child =
+        match crate::exec::spawn_launcher(&mut spec).map(crate::process::Running::into_child) {
+            Ok(child) => child,
+            Err(e) => {
+                crate::logging::plugin_log(
+                    &plugin_id,
+                    log::Level::Warn,
+                    format_args!("cannot start stream: {e}"),
+                );
+                sink(StreamEvent::Ended {
+                    status: None,
+                    stderr: format!("cannot start plugin: {e}"),
+                    cancelled: false,
+                });
+                return;
+            }
+        };
 
     let pid = child.id();
     runner::store_slot(&child_slot, request.seq, pid);

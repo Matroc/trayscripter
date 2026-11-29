@@ -12,8 +12,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use tao::event_loop::EventLoopProxy;
-
 use crate::app::UserEvent;
 use crate::config::Config;
 use crate::control::{self, ControlResponse, ControlServer};
@@ -142,9 +140,12 @@ pub struct Presentation {
     theme: Theme,
     scale: f32,
     monitor_scale: f64,
-    proxy: EventLoopProxy<UserEvent>,
+    sink: crate::events::Shared,
     tray_events: tray::Sink,
     activate: tray::Activate,
+    /// Where tray items come from: the platform's toolkit in the program, a
+    /// recorder in a test.
+    item_host: Box<dyn ItemHost>,
 }
 
 impl Presentation {
@@ -154,12 +155,39 @@ impl Presentation {
         theme: Theme,
         scale: f32,
         monitor_scale: f64,
-        proxy: EventLoopProxy<UserEvent>,
+        sink: crate::events::Shared,
         tray_events: tray::Sink,
         activate: tray::Activate,
         desktop: crate::portal::Rect,
     ) -> Self {
-        let hotkey_proxy = proxy.clone();
+        Self::with_items(
+            config,
+            theme,
+            scale,
+            monitor_scale,
+            sink,
+            tray_events,
+            activate,
+            desktop,
+            Box::new(items::items()),
+        )
+    }
+
+    /// A presentation whose items come from `host`, which is what lets a test
+    /// see what would have been drawn without a toolkit or a session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_items(
+        config: &Config,
+        theme: Theme,
+        scale: f32,
+        monitor_scale: f64,
+        sink: crate::events::Shared,
+        tray_events: tray::Sink,
+        activate: tray::Activate,
+        desktop: crate::portal::Rect,
+        item_host: Box<dyn ItemHost>,
+    ) -> Self {
+        let hotkey_proxy = sink.clone();
         Self {
             trays: Vec::new(),
             app_tray: None,
@@ -190,9 +218,10 @@ impl Presentation {
             theme,
             scale,
             monitor_scale,
-            proxy,
+            sink,
             tray_events,
             activate,
+            item_host,
         }
     }
 
@@ -535,13 +564,11 @@ impl Presentation {
     }
 
     fn any_plugin_tray_visible(&self, host: &PluginHost) -> bool {
-        host.plugins().iter().enumerate().any(|(index, state)| {
-            state.enabled
-                && self
-                    .trays
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|tray| tray.visible())
+        host.plugins().iter().enumerate().any(|(index, _state)| {
+            self.trays
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|tray| tray.visible())
         })
     }
 
@@ -553,7 +580,14 @@ impl Presentation {
         for state in host.plugins() {
             state.plugin.id.hash(&mut hasher);
             state.plugin.name().hash(&mut hasher);
-            state.enabled.hash(&mut hasher);
+            // The app menu shows every plugin's state, so one plugin's failure
+            // changes the menu the others do not touch.
+            state.error().is_some().hash(&mut hasher);
+            state
+                .output
+                .as_ref()
+                .is_none_or(|output| output.diagnostics.is_empty())
+                .hash(&mut hasher);
         }
         for plugin in host.disabled() {
             plugin.name.hash(&mut hasher);
@@ -575,7 +609,7 @@ impl Presentation {
             let Some(menu) = self.build_app_menu(host, control_available) else {
                 return;
             };
-            self.app_tray = items::items().create_app(
+            self.app_tray = self.item_host.create_app(
                 self.theme,
                 self.scale,
                 menu,
@@ -729,7 +763,7 @@ impl Presentation {
             }
             self.apply_click_policy(host, index, tray.as_ref());
         } else {
-            let tray = items::items().create(
+            let tray = self.item_host.create(
                 items::ItemRequest {
                     state: &host.plugins()[index],
                     theme: self.theme,
@@ -866,7 +900,6 @@ impl Presentation {
         }
     }
 
-    /// The monitor an anchor sits on, in physical pixels.
     /// The monitor an anchor is on, and its scale factor.
     ///
     /// `host_device_pixels` says which frame the anchor is in: the macOS and
@@ -972,8 +1005,11 @@ impl Presentation {
         model: &menu::MenuModel,
         anchor: crate::webview::Anchor,
     ) {
-        // Reached only off Linux: the popup's host reports device pixels.
-        let (monitor, factor) = self.monitor_for(target, anchor, true);
+        // The macOS/Windows tray reports device pixels; a Linux StatusNotifier
+        // host reports logical ones, including for the in-process X11 popup this
+        // page is drawn in there.
+        let device_pixels = !cfg!(all(feature = "webview", target_os = "linux"));
+        let (monitor, factor) = self.monitor_for(target, anchor, device_pixels);
         let hide_empty_column = self.config.hide_empty_icon_column;
         if self.menu_popups.contains_key(&index) {
             // A menu process follows its plugin's output itself, so there is
@@ -982,7 +1018,8 @@ impl Presentation {
                 let rows =
                     menu::html::body(&model.nodes, self.theme, self.scale, hide_empty_column);
                 let dark = self.theme.is_dark();
-                let page_anchor = crate::app::page_anchor(anchor, monitor, factor, true, false);
+                let page_anchor =
+                    crate::app::page_anchor(anchor, monitor, factor, device_pixels, false);
                 if let Err(e) = popup.set_rows(&rows, dark) {
                     log::warn!("cannot update the rich menu: {e}");
                 }
@@ -1015,7 +1052,7 @@ impl Presentation {
         let page_anchor = crate::app::page_anchor(anchor, monitor, factor, true, false);
         // Decided before the window exists: the grab cannot show the menu, and
         // the page, the window mode and the picture behind the panels agree.
-        let plan = crate::webview::plan_backdrop(self.backdrop(), monitor);
+        let plan = crate::webview::plan_backdrop(self.backdrop(), monitor, factor);
         // Only an X11 window loses what it did not just repaint.
         let damage = crate::webview::x11_damage_needed();
         log::debug!(
@@ -1046,7 +1083,7 @@ impl Presentation {
             plan,
             devtools: self.config.webview_devtools,
         };
-        match crate::webview::show_popup(target, self.proxy.clone(), spec) {
+        match crate::webview::show_popup(target, self.sink.clone(), spec) {
             Ok(popup) => {
                 self.menu_popups
                     .insert(index, RichMenu::Here(Box::new(popup)));
@@ -1138,7 +1175,7 @@ impl Presentation {
         match control::MenuProcess::start(
             &path,
             surface == "x11",
-            self.proxy.clone(),
+            self.sink.clone(),
             plugin.id.clone(),
         ) {
             Ok(process) => {
@@ -1243,7 +1280,7 @@ impl Presentation {
         self.documents.remove(plugin_id.as_str());
         match crate::webview::create_document(
             target,
-            self.proxy.clone(),
+            self.sink.clone(),
             &plugin,
             request.clone(),
             self.config.webview_devtools,
@@ -1343,6 +1380,14 @@ impl Presentation {
         index: usize,
     ) {
         self.rebuild_menu(host, control_available, index);
+        // The `trayscripter` submenu of every other menu names this plugin's new
+        // state. The rebuild is signature-guarded, so a menu whose content did
+        // not change costs a hash and nothing else.
+        for other in 0..host.plugins().len() {
+            if other != index {
+                self.rebuild_menu(host, control_available, other);
+            }
+        }
         self.update_tray(host, index);
         self.update_app_tray(host, control_available);
         if let Some(anchor) = self.pending_menu_open.remove(&index) {
@@ -1437,7 +1482,7 @@ impl Presentation {
         // A plugin whose environment cannot run anything shows no tray item,
         // whatever it last drew: its menu still explains itself, through the
         // app's own item.
-        if !host.plugins()[index].enabled || host.plugins()[index].is_blocked() {
+        if host.plugins()[index].is_blocked() {
             if let Some(Some(tray)) = self.trays.get_mut(index) {
                 tray.set_visible(false);
             }
@@ -1494,15 +1539,16 @@ impl Presentation {
     /// Hide the menu. Its submenus live in the same page, so they go with it.
     pub fn close_menu(&mut self, index: usize) {
         log::debug!("closing menu {index}");
-        // The next menu paints what the screen looks like without one.
-        if self.wants_screen_picture() {
-            self.backdrop_cache.refresh(self.desktop);
-        }
         if let Some(menu) = self.menu_popups.get_mut(&index) {
             menu.hide();
             if !menu.reusable() {
                 self.menu_popups.remove(&index);
             }
+        }
+        // The next menu paints what the screen looks like without one: the grab
+        // happens after this menu is gone, or the closing menu is in the picture.
+        if self.wants_screen_picture() {
+            self.backdrop_cache.refresh(self.desktop);
         }
         if let Some(spec) = self.menu_specs.remove(&index) {
             let _ = std::fs::remove_file(spec);
@@ -1511,11 +1557,12 @@ impl Presentation {
 
     /// End every menu, including the processes that draw them.
     pub fn close_all_menus(&mut self) {
-        if self.wants_screen_picture() {
-            self.backdrop_cache.refresh(self.desktop);
-        }
         for (_, mut menu) in std::mem::take(&mut self.menu_popups) {
             menu.hide();
+        }
+        // After every menu is gone, so the grab cannot contain one of them.
+        if self.wants_screen_picture() {
+            self.backdrop_cache.refresh(self.desktop);
         }
         for (_, spec) in std::mem::take(&mut self.menu_specs) {
             let _ = std::fs::remove_file(spec);
@@ -1702,5 +1749,174 @@ impl Presentation {
             )
             .map_err(|e| format!("cannot encode preview: {e}"))?;
         Ok((bytes, width, height))
+    }
+}
+
+/// What the presentation tells its items, without a session: the item backend is
+/// a recorder, so these tests read the decisions instead of pixels.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::present::item::fake::FakeHost;
+    use crate::runner::RunResult;
+    use crate::scheduler::RefreshReason;
+    use std::sync::Arc;
+
+    /// A sink that drops what it is given; a test reads the items, not the loop.
+    struct SilentSink;
+
+    impl crate::events::Sink for SilentSink {
+        fn send_event(&self, _event: UserEvent) -> bool {
+            true
+        }
+    }
+
+    /// A plugin directory with one file per `(name, body)`.
+    fn plugin_host(dir: &std::path::Path, files: &[(&str, &str)]) -> PluginHost {
+        std::fs::create_dir_all(dir).expect("a plugin directory");
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).expect("a plugin file");
+        }
+        let config = crate::config::Config {
+            plugin_dirs: vec![dir.to_path_buf()],
+            ..crate::config::Config::default()
+        };
+        PluginHost::new(&config, Theme::Light, Arc::new(|_| {}))
+    }
+
+    fn presentation(dir: &std::path::Path, fake: &FakeHost) -> Presentation {
+        let config = crate::config::Config {
+            plugin_dirs: vec![dir.to_path_buf()],
+            ..crate::config::Config::default()
+        };
+        Presentation::with_items(
+            &config,
+            Theme::Light,
+            2.0,
+            2.0,
+            Arc::new(SilentSink),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            (0.0, 0.0, 1920.0, 1080.0),
+            Box::new(fake.clone()),
+        )
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trayscripter-present-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// One item per plugin, each drawn from that plugin's own header.
+    #[test]
+    fn every_plugin_gets_an_item_with_its_own_text() {
+        let dir = temp_dir("items");
+        let host = plugin_host(
+            &dir,
+            &[
+                ("first.1m.sh", "#!/bin/sh\necho\n"),
+                ("second.1m.sh", "#!/bin/sh\necho\n"),
+            ],
+        );
+        let mut host = host;
+        let id = host.plugins()[0].plugin.id.clone();
+        let seq = host.plugins()[0].run_seq;
+        host.apply_result(
+            &id,
+            RunResult {
+                status: Some(0),
+                timed_out: false,
+                stdout: "first title\n---\nrow | bash=echo\n".to_string(),
+                stderr: String::new(),
+                stdout_truncated: false,
+            },
+            RefreshReason::Manual,
+            seq,
+            std::time::Instant::now(),
+        );
+        let fake = FakeHost::default();
+        let mut presentation = presentation(&dir, &fake);
+        presentation.build_trays(&host, false);
+        for index in 0..host.plugins().len() {
+            presentation.update_tray(&host, index);
+        }
+        let log = fake.log.lock().expect("the recorder");
+        assert_eq!(log.items.len(), 2, "one item per plugin");
+        assert_eq!(
+            log.items[0].lock().unwrap().text.as_deref(),
+            Some("first title")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plugin that has never run has nothing to draw, so its item is hidden:
+    /// the failure is reported where it can be acted on, not as an error glyph.
+    #[test]
+    fn a_plugin_with_no_output_has_no_visible_item() {
+        let dir = temp_dir("invisible");
+        let host = plugin_host(&dir, &[("quiet.1m.sh", "#!/bin/sh\n")]);
+        let fake = FakeHost::default();
+        let mut presentation = presentation(&dir, &fake);
+        presentation.build_trays(&host, false);
+        presentation.update_tray(&host, 0);
+        let log = fake.log.lock().expect("the recorder");
+        let item = log.items[0].lock().unwrap();
+        assert!(!item.visible, "no output means no item");
+        assert_eq!(item.text, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app item appears only when no plugin item is on screen, unless the
+    /// configuration always asks for it.
+    #[test]
+    fn the_app_item_follows_the_plugin_items() {
+        let dir = temp_dir("app-item");
+        let host = plugin_host(&dir, &[("quiet.1m.sh", "#!/bin/sh\n")]);
+        let fake = FakeHost::default();
+        let mut presentation = presentation(&dir, &fake);
+        presentation.build_trays(&host, false);
+        let app = fake.log.lock().expect("the recorder").app.clone();
+        let app = app.expect("the app item is created when no plugin item shows");
+        assert!(app.lock().unwrap().visible, "the app item stands in");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A menu is installed when its signature changes, and not on every poll.
+    #[test]
+    fn an_unchanged_menu_is_not_reinstalled() {
+        let dir = temp_dir("menu-signature");
+        let mut host = plugin_host(&dir, &[("one.1m.sh", "#!/bin/sh\n")]);
+        let id = host.plugins()[0].plugin.id.clone();
+        let seq = host.plugins()[0].run_seq;
+        host.apply_result(
+            &id,
+            RunResult {
+                status: Some(0),
+                timed_out: false,
+                stdout: "title\n---\nrow | bash=echo\n".to_string(),
+                stderr: String::new(),
+                stdout_truncated: false,
+            },
+            RefreshReason::Manual,
+            seq,
+            std::time::Instant::now(),
+        );
+        let fake = FakeHost::default();
+        let mut presentation = presentation(&dir, &fake);
+        presentation.build_trays(&host, false);
+        let item = fake.log.lock().expect("the recorder").items[0].clone();
+        let installed = item.lock().unwrap().installed;
+        presentation.rebuild_menu(&host, false, 0);
+        presentation.rebuild_menu(&host, false, 0);
+        assert_eq!(
+            item.lock().unwrap().installed,
+            installed,
+            "an unchanged menu costs no replacement"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

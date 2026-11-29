@@ -60,7 +60,7 @@ embeds SVG; the native menu and the tray item draw no picture for it
 (`muda` on macOS and Windows, StatusNotifier on Linux); `tray item` is the menu
 bar or panel icon the first line of output becomes. The tray item draws a
 `templateimage=`/`image=`/`sfimage=` picture and the `:symbol:` glyph
-(`src/tray/render.rs` `render_line`, `src/tray/mod.rs` `icon_for`); an SVG
+(`src/tray/render.rs` `render_line`, `src/present/item/trayicon.rs` `icon_for`); an SVG
 picture is skipped there, because that slot is a small bitmap.
 
 | feature | rich | macOS native | Windows native | Linux native | tray item |
@@ -78,7 +78,6 @@ picture is skipped there, because that slot is a small bitmap.
 | `fold` (forces rich) | yes | no | no | no | no |
 | `alwaysvisible` | no | no | no | no | no |
 | `symbolize=false` (keeps `:name:` literal) | yes | yes | yes | no | yes |
-| `scale=` (a row picture's size) | yes | no | no | no | no |
 | `dropdown=false` (row hidden from the menu) | yes | yes | yes | yes | yes |
 | `trim` | yes | yes | yes | yes | yes |
 | `sfconfig` palette, `sfvalue` | yes | partial³ | partial⁴ | no | no |

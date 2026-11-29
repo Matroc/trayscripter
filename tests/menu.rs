@@ -29,7 +29,7 @@ fn plugin(name: &str) -> Plugin {
 }
 
 fn state(output: &str) -> PluginState {
-    let mut state = PluginState::new(plugin("p"), true);
+    let mut state = PluginState::new(plugin("p"));
     state.output = Some(trayscripter::parse::parse_output(output));
     state
 }
@@ -896,6 +896,35 @@ fn the_overview_demo_is_plain_so_auto_stays_native() {
 /// A malformed value the renderer would drop must not pick the renderer. The
 /// `error.1m.sh` demo's unterminated quote leaves a junk `color`, and the menu
 /// used to open rich with nothing styled while the page reported native.
+/// Every plugin menu carries the `trayscripter` submenu, whose icons name each
+/// plugin's state. A failure elsewhere therefore changes this menu, and the
+/// signature has to say so or the badge stays stale until restart.
+#[test]
+fn a_failing_neighbour_changes_a_menu_signature() {
+    // The signature with the neighbour healthy, then with it failing.
+    let signature = |failing: bool| {
+        let first = state("H\n---\nRow | bash=true terminal=false");
+        let mut second = PluginState::new(plugin("second"));
+        second.output = Some(trayscripter::parse::parse_output("Other\n---\nRow\n"));
+        if failing {
+            second.apply_result(
+                trayscripter::runner::RunResult {
+                    stdout: String::new(),
+                    stderr: "boom\n".to_string(),
+                    status: Some(1),
+                    timed_out: false,
+                    stdout_truncated: false,
+                },
+                trayscripter::scheduler::RefreshReason::Manual,
+                std::time::Instant::now(),
+            );
+            assert!(second.error().is_some(), "the neighbour failed");
+        }
+        menu::plugin_menu_signature(0, &[first, second], &[], false, Theme::Light)
+    };
+    assert_ne!(signature(false), signature(true));
+}
+
 #[test]
 fn a_junk_style_value_does_not_choose_the_rich_renderer() {
     let broken = state("H\n---\nRow | color=\"red bash=true terminal=false");

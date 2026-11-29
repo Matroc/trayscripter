@@ -29,7 +29,7 @@ fn result(stdout: &str) -> RunResult {
 #[test]
 fn success_parses_output_and_sets_next_due() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
     state.begun(1);
     assert!(state.is_running());
     state.apply_result(result("H\n---\nItem"), RefreshReason::Manual, now);
@@ -41,7 +41,7 @@ fn success_parses_output_and_sets_next_due() {
 
 #[test]
 fn empty_stdout_hides_output() {
-    let mut state = PluginState::new(plugin(None), true);
+    let mut state = PluginState::new(plugin(None));
     state.apply_result(result("  \n"), RefreshReason::Manual, Instant::now());
     assert!(state.output.is_none());
     assert!(state.error().is_none());
@@ -50,7 +50,7 @@ fn empty_stdout_hides_output() {
 
 #[test]
 fn nonzero_exit_is_an_error_with_detail() {
-    let mut state = PluginState::new(plugin(None), true);
+    let mut state = PluginState::new(plugin(None));
     let mut run = result("");
     run.status = Some(2);
     run.stderr = "bad".into();
@@ -62,7 +62,7 @@ fn nonzero_exit_is_an_error_with_detail() {
 
 #[test]
 fn timeout_is_an_error() {
-    let mut state = PluginState::new(plugin(None), true);
+    let mut state = PluginState::new(plugin(None));
     let mut run = result("");
     run.timed_out = true;
     state.apply_result(run, RefreshReason::Schedule, Instant::now());
@@ -75,7 +75,7 @@ fn timeout_is_an_error() {
 fn a_failing_plugin_backs_off_and_a_success_resets_it() {
     let now = Instant::now();
     let interval = Duration::from_secs(60);
-    let mut state = PluginState::new(plugin(Some(interval)), true);
+    let mut state = PluginState::new(plugin(Some(interval)));
     let failure = || {
         let mut run = result("");
         run.status = Some(1);
@@ -111,7 +111,7 @@ fn a_failing_plugin_backs_off_and_a_success_resets_it() {
 fn the_backoff_is_capped_by_the_interval() {
     let now = Instant::now();
     let interval = Duration::from_secs(7);
-    let mut state = PluginState::new(plugin(Some(interval)), true);
+    let mut state = PluginState::new(plugin(Some(interval)));
     for _ in 0..8 {
         let mut run = result("");
         run.status = Some(2);
@@ -123,7 +123,7 @@ fn the_backoff_is_capped_by_the_interval() {
 #[test]
 fn cycle_rotates_only_when_multiple_headers() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(None), true);
+    let mut state = PluginState::new(plugin(None));
     state.apply_result(result("A\nB\n---\nC"), RefreshReason::Manual, now);
     assert_eq!(state.current_header().unwrap().title, "A");
     state.advance_cycle();
@@ -131,7 +131,7 @@ fn cycle_rotates_only_when_multiple_headers() {
     state.advance_cycle();
     assert_eq!(state.current_header().unwrap().title, "A");
 
-    let mut single = PluginState::new(plugin(None), true);
+    let mut single = PluginState::new(plugin(None));
     single.apply_result(result("A"), RefreshReason::Manual, now);
     single.advance_cycle();
     assert_eq!(single.current_header().unwrap().title, "A");
@@ -140,9 +140,9 @@ fn cycle_rotates_only_when_multiple_headers() {
 #[test]
 fn due_plugins_and_next_deadline() {
     let now = Instant::now();
-    let mut first = PluginState::new(plugin(Some(Duration::from_secs(1))), true);
+    let mut first = PluginState::new(plugin(Some(Duration::from_secs(1))));
     first.next_due = Some(now - Duration::from_secs(1));
-    let mut second = PluginState::new(plugin(Some(Duration::from_secs(30))), true);
+    let mut second = PluginState::new(plugin(Some(Duration::from_secs(30))));
     second.next_due = Some(now + Duration::from_secs(5));
     let states = vec![first, second];
     assert_eq!(scheduler::due_plugins(&states, now), vec![0]);
@@ -156,12 +156,14 @@ fn due_plugins_and_next_deadline() {
     );
 }
 
+/// A disabled plugin is not in the state list at all: discovery lists only
+/// enabled files, so there is no flag that could disagree with the directory.
 #[test]
-fn disabled_plugins_are_never_due() {
+fn only_listed_plugins_are_scheduled() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(None), false);
+    let mut state = PluginState::new(plugin(None));
     state.next_due = Some(now - Duration::from_secs(1));
-    assert!(scheduler::due_plugins(&[state], now).is_empty());
+    assert_eq!(scheduler::due_plugins(&[state], now).len(), 1);
 }
 
 #[test]
@@ -189,10 +191,10 @@ fn scheduled_plugin(schedule: &str, interval: Option<Duration>) -> Plugin {
 #[test]
 fn a_cron_schedule_wins_over_the_filename_interval() {
     let now = Instant::now();
-    let mut state = PluginState::new(
-        scheduled_plugin("*/1 * * * *", Some(Duration::from_secs(3600))),
-        true,
-    );
+    let mut state = PluginState::new(scheduled_plugin(
+        "*/1 * * * *",
+        Some(Duration::from_secs(3600)),
+    ));
     state.apply_result(result("H"), RefreshReason::Manual, now);
     let due = state
         .next_due
@@ -208,10 +210,10 @@ fn a_cron_schedule_wins_over_the_filename_interval() {
 #[test]
 fn an_impossible_schedule_falls_back_to_the_interval() {
     let now = Instant::now();
-    let mut state = PluginState::new(
-        scheduled_plugin("0 0 30 2 *", Some(Duration::from_secs(3600))),
-        true,
-    );
+    let mut state = PluginState::new(scheduled_plugin(
+        "0 0 30 2 *",
+        Some(Duration::from_secs(3600)),
+    ));
     state.apply_result(result("H"), RefreshReason::Manual, now);
     assert_eq!(
         state.next_due,
@@ -223,14 +225,14 @@ fn an_impossible_schedule_falls_back_to_the_interval() {
 #[test]
 fn no_schedule_keeps_the_interval_result() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(Some(Duration::from_secs(90))), true);
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(90))));
     state.apply_result(result("H"), RefreshReason::Manual, now);
     assert_eq!(state.next_due, Some(now + Duration::from_secs(90)));
 }
 
 #[test]
 fn invalid_schedule_entries_are_reported_and_ignored() {
-    let state = PluginState::new(scheduled_plugin("*/15 * * * * | nope", None), true);
+    let state = PluginState::new(scheduled_plugin("*/15 * * * * | nope", None));
     assert_eq!(state.schedule.len(), 1);
     assert_eq!(
         state.schedule_errors,
@@ -241,7 +243,7 @@ fn invalid_schedule_entries_are_reported_and_ignored() {
 #[test]
 fn a_frame_updates_output_without_scheduling_a_restart() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
     state.begun(1);
     state.lifecycle = trayscripter::scheduler::Lifecycle::Failed {
         seq: 1,
@@ -262,7 +264,7 @@ fn a_frame_updates_output_without_scheduling_a_restart() {
 #[test]
 fn a_failed_stream_keeps_the_last_frame_and_is_not_restarted() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
     state.begun(1);
     state.next_due = Some(now + Duration::from_secs(30));
     state.apply_frame("frame", false, now, RefreshReason::Manual);
@@ -278,7 +280,7 @@ fn a_failed_stream_keeps_the_last_frame_and_is_not_restarted() {
 #[test]
 fn a_cancelled_stream_is_not_an_error() {
     let now = Instant::now();
-    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))), true);
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
     state.begun(1);
     state.apply_frame("frame", false, now, RefreshReason::Manual);
     state.apply_stream_end(None, String::new(), true, now);
@@ -291,7 +293,7 @@ fn a_cancelled_stream_is_not_an_error() {
 #[test]
 fn set_plugin_reparses_the_schedule_and_drops_process_state() {
     let now = Instant::now();
-    let mut state = PluginState::new(scheduled_plugin("*/15 * * * *", None), true);
+    let mut state = PluginState::new(scheduled_plugin("*/15 * * * *", None));
     assert_eq!(state.schedule.len(), 1);
     state.next_due = Some(now);
     state

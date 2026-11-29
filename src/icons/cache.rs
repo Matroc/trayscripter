@@ -19,6 +19,11 @@ const MAX_ENTRIES: usize = 64;
 /// Bytes of decoded picture kept at once: a large SVG or a 96 px icon fills
 /// this quickly, and a rebuild decodes the rest again.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Page encodings kept at once. They are much larger than the decoded pictures
+/// and each one belongs to exactly one image, so a plugin that draws a fresh
+/// image on every refresh would otherwise keep a base64 string per refresh for
+/// the process's lifetime.
+const MAX_URIS: usize = 128;
 
 /// The process-wide cache every renderer shares: two windows drawing the same
 /// menu should not decode the same picture twice.
@@ -87,7 +92,15 @@ impl PictureCache {
             return String::new();
         };
         if let Ok(mut inner) = self.inner.lock() {
-            inner.uris.insert(key, uri.clone());
+            if inner.uris.insert(key.clone(), uri.clone()).is_none() {
+                inner.uri_order.push_back(key);
+            }
+            while inner.uri_order.len() > MAX_URIS {
+                let Some(oldest) = inner.uri_order.pop_front() else {
+                    break;
+                };
+                inner.uris.remove(&oldest);
+            }
         }
         uri
     }
@@ -148,6 +161,8 @@ struct Inner {
     order: VecDeque<LoadKey>,
     bytes: usize,
     uris: HashMap<UriKey, String>,
+    /// Oldest first, the same policy as `order` for decoded pictures.
+    uri_order: VecDeque<UriKey>,
 }
 
 struct Held {
@@ -384,6 +399,28 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.starts_with("data:image/png;base64,"));
         assert_eq!(cache.inner.lock().unwrap().uris.len(), 1);
+    }
+
+    /// A plugin that draws a new image every refresh must not keep every
+    /// encoding: the map is bounded, and the newest encoding survives.
+    #[test]
+    fn the_uri_map_is_bounded() {
+        let cache = PictureCache::new();
+        let mut last = None;
+        for index in 0..(MAX_URIS as u32 + 16) {
+            let mut rgba = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]));
+            rgba.put_pixel(0, 0, image::Rgba([index as u8, 1, 2, 255]));
+            let uri = cache.get_uri(&Image::Raster(rgba));
+            assert!(uri.starts_with("data:image/png;base64,"));
+            last = Some(uri);
+        }
+        let inner = cache.inner.lock().expect("the cache");
+        assert_eq!(inner.uris.len(), MAX_URIS, "the map is bounded");
+        let last = last.expect("an encoding");
+        assert!(
+            inner.uris.values().any(|uri| *uri == last),
+            "the newest encoding is kept"
+        );
     }
 
     /// The cache is bounded: a menu with more pictures than it holds drops the

@@ -69,14 +69,20 @@ Only the first 256 KiB of a file are read for metadata (`src/plugin.rs`), which 
 | `<var>` | A variable the plugin reads, with its default. |
 | `<schedule>` | Cron expressions that decide when the plugin runs. |
 | `<type>` | `streamable` keeps the plugin running and reads frames. |
-| `<refresh>` | `false` stops the interval from re-running the plugin. |
 | `<environment>` | The environment the plugin runs in, as an entry name. |
-| `<hidemenu>` | `true` keeps the plugin out of its menu. |
 | `<hideruninterminal>` | Hides the run-in-terminal row. |
 | `<hideabout>` | Hides the About row. |
 | `<hidelastupdated>` | Hides the last-updated row. |
 | `<hidedisableplugin>` | Hides the disable row. |
 | `<hideswiftbar>` | Hides the trayscripter row. |
+| `<droptypes>` | The item types a plugin accepts as drops; this tray exposes no drop target. |
+| `<runinbash>` | Runs the plugin through bash instead of the interpreter its shebang names. |
+| `<refreshonopen>` | Runs the plugin each time its menu opens. |
+| `<refreshdelay>` | Seconds to keep a menu readable before a refresh that is already due. |
+| `<collapseonclose>` | Folds a submenu again when the menu closes. |
+| `<persistentwebview>` | Keeps a `webview=true` window open when the menu closes. |
+| `<usetrailingstreamseparator>` | Treats `--` at the end of a stream frame as a separator. |
+| `<alwaysvisible>` | Keeps the item visible while the plugin has no header line. |
 <!-- /generated:tags -->
 
 ### `title`
@@ -378,9 +384,8 @@ Every key below is a `key=value` item after the `|` on an output line. The first
 | `webvieww` | pixels | every renderer | That window's width, in points. |
 | `webviewh` | pixels | every renderer | That window's height, in points. |
 | `zoom` | number | every renderer | The zoom a `webview=` window and the rich page use. |
-| `md` | text | every renderer | Markdown emphasis in the text (`md=true` is the default). |
+| `md` | text | every renderer | Markdown emphasis in the text; off unless `md=true` is written. |
 | `symbolize` | true/false | every renderer | Whether `:name:` tokens become symbols. |
-| `scale` | pixels | every renderer | The scale of a row's picture. |
 | `fold` | true/false | every renderer | Draws the submenu folded into its parent's column. |
 | `alwaysvisible` | true/false | every renderer | Keeps the row visible where a menu would hide it (Linux). |
 | `droptypes` | text | every renderer | The types this row accepts as a drop target. |
@@ -965,7 +970,7 @@ A row's click runs its actions in one fixed order, whatever order the parameters
 Details that decide behaviour:
 
 - **`bash` versus `shell`.** Both name one shell command; `bash` wins when both are present (`src/menu/action.rs`). Neither is a script file; use one command line, or have the command call a script.
-- **Terminal.** `terminal=true` is the default, so a plain `bash=echo hi` opens a terminal window. `terminal=false` runs the command without one (`src/menu/action.rs`, `src/action.rs`).
+- **Terminal.** `terminal=true` is the default, so a plain `bash=echo hi` opens a terminal window. `terminal=false` runs the command without one (`src/menu/action.rs`).
 - **Environment.** A `bash=` action inherits the plugin's environment and variable values, then runs through the configured environment layer: the plugin's working directory, its environment, then the command (`src/menu/action.rs`, `ARCHITECTURE.md`, *Actions*). Whether an action uses the plugin's environment or its own is `action_uses_environment` on the environment entry; the recipes are in [the environments guide](environments.md).
 - **Arguments.** `param1…paramN` are appended as separate arguments, sorted numerically, `param0` excluded (`src/model.rs`).
 - **Header lines.** A header line's parameters are clickable too: the tray item runs them when it has an action (`src/menu/mod.rs`, `src/app.rs`).
@@ -1023,6 +1028,11 @@ Platform behaviour, with the failures stated where they occur:
 - A duplicate `shortcut=` replaces the earlier binding and logs the replacement (`src/menu/mod.rs`). A duplicate `key=` is not an error.
 
 ## URL commands
+
+A command from a link asks before it runs: the prompt names what it wants to do,
+and its answer can be remembered for that plugin and kind (see
+[URL permissions](user-guide.md#url-permissions) in the user guide). A menu
+row's own `href` runs without asking, and `addplugin` always asks.
 
 A `trayscripter://` URL is a verb in the authority position and a query string: `trayscripter://verb?key=value&key=value` (`src/url.rs`). A trailing slash after the verb is accepted because shells and desktops add one (`src/url.rs`). Query keys are lower-cased and percent-decoded; when a key repeats, the last value wins (`src/url.rs`). An unknown verb is an error (`src/url.rs`).
 

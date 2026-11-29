@@ -554,17 +554,13 @@ pub(crate) mod menu_process {
                     } else {
                         "trayscripter-light"
                     };
+                    // The page's own live-update function keeps the open
+                    // submenus, the focused row and the panel placement; a
+                    // second copy of that work here lost the submenus.
                     match webview.evaluate_script(&format!(
-                        "const wasFocused=document.activeElement&&document.activeElement.closest?\
-                             document.activeElement.closest('.row'):null;\
-                             const keepId=wasFocused?(wasFocused.dataset.id||wasFocused.dataset.panel||''):'';\
-                             document.getElementById('menu').innerHTML = {quoted};\
-                             document.body.className = '{class}';\
-                             if(keepId){{const back=document.querySelector('[data-id=\"'+keepId+'\"]')\
-                             ||document.querySelector('[data-panel=\"'+keepId+'\"]');\
-                             if(back){{back.tabIndex=0;back.focus({{preventScroll:true}});}}}}\
-                             if (typeof placeRoot === 'function') placeRoot();\
-                             if (typeof trayscripterDamage === 'function') trayscripterDamage();"
+                        "window.trayscripterSetRows({quoted});\
+                         document.body.className = '{class}';\
+                         if (typeof trayscripterDamage === 'function') trayscripterDamage();"
                     )) {
                         Ok(()) => {
                             // The rows are on screen; the next poll may skip

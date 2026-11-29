@@ -125,11 +125,9 @@ pub const PARAMS: &[Param] = &[
     Param { name: "zoom", kind: Kind::Number, presenters: presenters::ALL,
         doc: "The zoom a `webview=` window and the rich page use." },
     Param { name: "md", kind: Kind::Text, presenters: presenters::ALL,
-        doc: "Markdown emphasis in the text (`md=true` is the default)." },
+        doc: "Markdown emphasis in the text; off unless `md=true` is written." },
     Param { name: "symbolize", kind: Kind::Bool, presenters: presenters::ALL,
         doc: "Whether `:name:` tokens become symbols." },
-    Param { name: "scale", kind: Kind::Size, presenters: presenters::ALL,
-        doc: "The scale of a row's picture." },
     Param { name: "fold", kind: Kind::Bool, presenters: presenters::ALL,
         doc: "Draws the submenu folded into its parent's column." },
     Param { name: "alwaysvisible", kind: Kind::Bool, presenters: presenters::ALL,
@@ -189,16 +187,8 @@ pub const TAGS: &[Tag] = &[
         doc: "`streamable` keeps the plugin running and reads frames.",
     },
     Tag {
-        name: "refresh",
-        doc: "`false` stops the interval from re-running the plugin.",
-    },
-    Tag {
         name: "environment",
         doc: "The environment the plugin runs in, as an entry name.",
-    },
-    Tag {
-        name: "hidemenu",
-        doc: "`true` keeps the plugin out of its menu.",
     },
     Tag {
         name: "hideruninterminal",
@@ -219,6 +209,38 @@ pub const TAGS: &[Tag] = &[
     Tag {
         name: "hideswiftbar",
         doc: "Hides the trayscripter row.",
+    },
+    Tag {
+        name: "droptypes",
+        doc: "The item types a plugin accepts as drops; this tray exposes no drop target.",
+    },
+    Tag {
+        name: "runinbash",
+        doc: "Runs the plugin through bash instead of the interpreter its shebang names.",
+    },
+    Tag {
+        name: "refreshonopen",
+        doc: "Runs the plugin each time its menu opens.",
+    },
+    Tag {
+        name: "refreshdelay",
+        doc: "Seconds to keep a menu readable before a refresh that is already due.",
+    },
+    Tag {
+        name: "collapseonclose",
+        doc: "Folds a submenu again when the menu closes.",
+    },
+    Tag {
+        name: "persistentwebview",
+        doc: "Keeps a `webview=true` window open when the menu closes.",
+    },
+    Tag {
+        name: "usetrailingstreamseparator",
+        doc: "Treats `--` at the end of a stream frame as a separator.",
+    },
+    Tag {
+        name: "alwaysvisible",
+        doc: "Keeps the item visible while the plugin has no header line.",
     },
 ];
 

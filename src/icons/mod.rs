@@ -3,7 +3,7 @@
 pub mod cache;
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use base64::Engine;
 use fontdue::{Font, FontSettings};
@@ -316,7 +316,41 @@ pub fn resolved_image(resolved: Resolved, px: f32, color: [u8; 3]) -> Option<Rgb
     symbol_image_resolved(resolved.icon, resolved.filled, px, color)
 }
 
+/// Rasters kept for glyphs already drawn.
+const MAX_SYMBOLS: usize = 256;
+
+/// The raster of one glyph: the same shape at the same size and colour draws
+/// the same pixels, and a menu rebuilds on every run completion and every poll.
+type SymbolKey = (String, bool, u32, [u8; 3]);
+
+struct Symbols {
+    rasters: std::collections::HashMap<SymbolKey, RgbaImage>,
+    order: std::collections::VecDeque<SymbolKey>,
+    /// How often each key was served from the cache. A test reads one key's
+    /// count to prove a second draw did not rasterise again; the cache is
+    /// process-wide and tests run in parallel, so only a per-key count can
+    /// attribute a hit to the caller.
+    #[cfg(test)]
+    hits: std::collections::HashMap<SymbolKey, usize>,
+}
+
+static SYMBOLS: LazyLock<Mutex<Symbols>> = LazyLock::new(|| {
+    Mutex::new(Symbols {
+        rasters: std::collections::HashMap::new(),
+        order: std::collections::VecDeque::new(),
+        #[cfg(test)]
+        hits: std::collections::HashMap::new(),
+    })
+});
+
 fn symbol_image_resolved(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> Option<RgbaImage> {
+    let key = (icon.to_string(), filled, px.to_bits(), color);
+    if let Ok(mut symbols) = SYMBOLS.lock() {
+        if let Some(raster) = symbols.rasters.get(&key).cloned() {
+            record_hit(&mut symbols, &key);
+            return Some(raster);
+        }
+    }
     let resolved = lookup(icon, filled)?;
     let font = phosphor_font(filled);
     let (metrics, bitmap) = font.rasterize(resolved.ch, px);
@@ -339,7 +373,53 @@ fn symbol_image_resolved(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> O
             );
         }
     }
+    if let Ok(mut symbols) = SYMBOLS.lock() {
+        if symbols.rasters.insert(key.clone(), image.clone()).is_none() {
+            symbols.order.push_back(key);
+        }
+        while symbols.order.len() > MAX_SYMBOLS {
+            let Some(oldest) = symbols.order.pop_front() else {
+                break;
+            };
+            symbols.rasters.remove(&oldest);
+        }
+    }
     Some(image)
+}
+
+/// How many glyph rasters are held, for a test that a rebuild reuses them.
+#[cfg(test)]
+fn symbol_cache_len() -> usize {
+    SYMBOLS
+        .lock()
+        .map(|symbols| symbols.rasters.len())
+        .unwrap_or(0)
+}
+
+/// Count one cache hit, in a test build.
+#[cfg(not(test))]
+#[inline]
+fn record_hit(_symbols: &mut Symbols, _key: &SymbolKey) {}
+
+#[cfg(test)]
+#[inline]
+fn record_hit(symbols: &mut Symbols, key: &SymbolKey) {
+    *symbols.hits.entry(key.clone()).or_default() += 1;
+}
+
+/// How often this exact glyph, size and colour was served from the cache.
+#[cfg(test)]
+fn symbol_hits(icon: &str, filled: bool, px: f32, color: [u8; 3]) -> usize {
+    SYMBOLS
+        .lock()
+        .ok()
+        .and_then(|symbols| {
+            symbols
+                .hits
+                .get(&(icon.to_string(), filled, px.to_bits(), color))
+                .copied()
+        })
+        .unwrap_or(0)
 }
 
 /// Why a picture could not be loaded or drawn.
@@ -655,6 +735,18 @@ fn decode_data_uri(value: &str) -> Result<Vec<u8>, ImageError> {
 mod tests {
     use super::*;
 
+    /// The glyph cache is process-wide and the suite runs in parallel. The
+    /// bounded test fills it to its limit and evicts while it does, which would
+    /// pull the key the reuse test is proving out from under it, so the two hold
+    /// this against each other.
+    static GLYPH_CACHE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cache_tests() -> std::sync::MutexGuard<'static, ()> {
+        GLYPH_CACHE_TESTS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     #[test]
     fn aliases_and_fill_variants_resolve() {
         assert_eq!(
@@ -666,6 +758,35 @@ mod tests {
         assert!(resolve("warning.fill").unwrap().filled);
         assert_eq!(resolve("arrow-circle-up").unwrap().icon, "arrow-circle-up");
         assert!(resolve("definitely-not-an-icon").is_none());
+    }
+
+    /// A menu rebuild draws the same glyphs again; the raster is made once.
+    ///
+    /// The cache is process-wide and the suite runs in parallel, so the proof is
+    /// this key's own hit count — `bell` drawn filled at 19.5, which no other
+    /// test uses — rather than the cache length, which other tests change at any
+    /// moment.
+    #[test]
+    fn a_glyph_is_rasterised_once() {
+        let _cache = cache_tests();
+        let hits = || symbol_hits("bell", true, 19.5, [255, 255, 255]);
+        let before = hits();
+        let first = symbol_image_white("bell", true, 19.5).expect("the glyph draws");
+        assert_eq!(hits(), before, "the first draw is a miss");
+        let second = symbol_image_white("bell", true, 19.5).expect("the glyph draws again");
+        assert_eq!(first.as_raw(), second.as_raw());
+        assert_eq!(hits(), before + 1, "the second draw came from the cache");
+    }
+
+    /// Distinct sizes are distinct rasters, and the cache stays bounded.
+    #[test]
+    fn the_glyph_cache_is_bounded() {
+        let _cache = cache_tests();
+        for step in 0..(MAX_SYMBOLS + 8) {
+            let px = 8.0 + step as f32 * 0.5;
+            assert!(symbol_image_white("bell", false, px).is_some(), "{px}");
+        }
+        assert!(symbol_cache_len() <= MAX_SYMBOLS, "{}", symbol_cache_len());
     }
 
     #[test]

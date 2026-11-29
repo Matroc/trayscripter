@@ -326,6 +326,42 @@ fn notify_defaults_clamps_and_filters() {
     }
 }
 
+/// A link that cannot spell its value is refused with the escape named, rather
+/// than run with a value the author never wrote.
+/// A name Windows reserves for a device is refused everywhere: the same plugin
+/// is installed on every platform, so a Linux-only "works here" is a defect.
+#[test]
+fn windows_device_names_are_refused() {
+    for name in [
+        "CON", "con.sh", "PRN", "AUX", "NUL", "COM1", "LPT9", " com1 ",
+    ] {
+        assert!(url::is_reserved_device_name(name), "{name:?}");
+    }
+    for name in ["console", "COM0", "COM10", "LPT", "weather.1m.sh"] {
+        assert!(!url::is_reserved_device_name(name), "{name:?}");
+    }
+    assert!(
+        url::parse("trayscripter://enableplugin?name=CON")
+            .map_err(|e| e.to_string())
+            .is_ok(),
+        "the verb parses; the naming rule lives in the installer"
+    );
+}
+
+#[test]
+fn a_malformed_escape_is_a_parse_error() {
+    // The offset is within the value, which is what the reader can see.
+    let error = url::parse("trayscripter://enableplugin?name=my%2plugin")
+        .expect_err("a short escape")
+        .to_string();
+    assert!(error.contains("%XX"), "{error}");
+    assert!(error.contains("byte 2 of \"my%2plugin\""), "{error}");
+    let error = url::parse("trayscripter://refreshplugin?name=%zz")
+        .expect_err("a non-hex escape")
+        .to_string();
+    assert!(error.contains("byte 0"), "{error}");
+}
+
 #[test]
 fn query_values_are_percent_decoded_and_last_key_wins() {
     assert_eq!(

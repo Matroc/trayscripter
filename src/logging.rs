@@ -365,6 +365,23 @@ fn plugin_recent_from(logs: &VecDeque<LogEntry>, plugin_id: &str, limit: usize) 
 
 /// Log a message scoped to one plugin. The `log` facade stays the entry point;
 /// the `plugin:<id>` target marks the record for per-plugin filtering.
+/// Run `warning` the first time this key is seen, and never again.
+///
+/// Shared by everything that reports a per-plugin problem from a rebuild path:
+/// a menu is rebuilt on every refresh, and a plugin must not flood its log for
+/// a fact that cannot change. One registry, so two call sites cannot use two
+/// namespaces for one policy.
+pub fn warn_once(key: impl Into<String>, warning: impl FnOnce()) {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut warned) = WARNED.lock() else {
+        return;
+    };
+    if warned.insert(key.into()) {
+        warning();
+    }
+}
+
 pub fn plugin_log(plugin_id: impl AsRef<str>, level: log::Level, message: std::fmt::Arguments<'_>) {
     let plugin_id = plugin_id.as_ref();
     let target = format!("plugin:{plugin_id}");

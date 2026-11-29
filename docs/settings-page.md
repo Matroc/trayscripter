@@ -1,7 +1,7 @@
 # Configuration page: behaviour inventory
 
 What the configuration page does, and the invariants its implementation keeps.
-The page is `src/settings.rs`; every entry here is a behaviour the current page
+The page is `assets/settings/app.js` (the region builders) and `assets/settings/page/*.mjs` (the pure parts); `src/settings.rs` only inlines and serves them; every entry here is a behaviour the current page
 has, and a behaviour that changes is changed here.
 
 ## Layout
@@ -46,8 +46,10 @@ has, and a behaviour that changes is changed here.
 - Variables: one row per declared variable with the input its kind needs
   (text, number with validation, checkbox, select), the description beside it,
   `Save variables` and `Revert`.
+- The list prints `No plugins found.` when the directory holds none.
 - Remove asks first: "This permanently deletes the file or bundle:", the path,
-  `Remove and delete file` and `Cancel`.
+  `Cancel` and `Remove and delete file`, which also forgets the draft's
+  remembered environment for that plugin.
 - A selected disabled plugin shows its name, path, `Enable` and `Remove`.
 
 ## Settings
@@ -60,10 +62,10 @@ has, and a behaviour that changes is changed here.
 - One row per setting under a `Settings` heading — a human-readable name on the
   left, the control in the middle, what it does on the right, with a hairline
   between rows and a tint on hover or keyboard focus. The configuration key is
-  the row's tooltip. A toggle carries its sentence beside the box. The rows are: `timeout_secs`, `auto_chmod`, `log_level`,
-  `always_show_app_tray`, `tray_compact` (macOS only), `menu_renderer`,
-  `menu_backdrop`, `menu_surface`, `hide_empty_icon_column`, `webview_devtools`, and the three scales
-  (`tray_scale`, `menu_scale`, `settings_scale`) under their own heading.
+  the row's tooltip. A toggle carries its sentence beside the box. The rows are: `timeout_secs`, `auto_chmod` (Unix only),
+  `log_level`, `always_show_app_tray`, `run_at_startup`, `url_access`, `tray_compact` (macOS only), `menu_renderer`,
+  `menu_backdrop`, `menu_surface` (Linux only), `menu_shadow`, `hide_empty_icon_column`, `webview_devtools`, and the
+  three scales (`tray_scale`, `menu_scale`, `settings_scale`) under their own heading.
 - A `Presentation` heading holds the presentation pair: the preset row, then
   `presentation_command` and `presentation_script` as text areas. A preset fills
   the two fields and any later hand edit reads back as `Custom`.
@@ -74,6 +76,9 @@ has, and a behaviour that changes is changed here.
   templates are shown only while `bash=` actions do not use the environment.
 - Overrides: one row per pattern (path, `inherit` / `enabled` / `disabled`,
   `Remove`) and `Add override`.
+- `URL permissions`: every remembered URL decision as `Allow`/`Deny <verb> for
+  <plugin>` with `Revoke`; `Nothing is remembered: every external request asks.`
+  when the list is empty.
 - `Save and reload`, `Revert from snapshot`, `Open config folder`, and the
   configuration path.
 - The form is a draft: a poll must never overwrite what is being edited.

@@ -120,14 +120,7 @@ pub fn document(
          <div class=\"panel root\" id=\"menu\" role=\"menu\"{}>{}</div>\
          <script>{}</script></body></html>",
         escape(plugin.name()),
-        if opaque {
-            css(font_px, shadow).replace(
-                "html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;",
-                "html,body{margin:0;padding:0;width:100%;height:100%;background:var(--bg);",
-            )
-        } else {
-            css(font_px, shadow)
-        },
+        css(font_px, shadow, opaque),
         if theme.is_dark() {
             "trayscripter-dark"
         } else {
@@ -554,9 +547,16 @@ fn push_symbol(
 ) {
     // `sfsize` names the box in pixels, so the glyph is rasterised at that size
     // and the mask is sized in the page's own pixels.
+    // Raster and page encoding both come from the process-wide cache: a menu
+    // rebuilds on every run completion and every poll, and re-rasterising and
+    // re-encoding each glyph per build was pure repeated work.
     let Some(uri) = crate::icons::symbol_image_white(name, filled, paint.px.unwrap_or(default_px))
         .as_ref()
-        .and_then(png_data_uri)
+        .map(|image| {
+            crate::icons::cache::PictureCache::shared()
+                .get_uri(&crate::icons::Image::Raster(image.clone()))
+        })
+        .filter(|uri| !uri.is_empty())
     else {
         return;
     };
@@ -666,7 +666,11 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn css(font_px: f32, shadow: bool) -> String {
+fn css(font_px: f32, shadow: bool, opaque: bool) -> String {
+    // An opaque menu paints the theme's background on the page itself, so the
+    // whole window is one surface; every other menu is a transparent page with
+    // the panel as its only opaque part.
+    let page_background = if opaque { "var(--bg)" } else { "transparent" };
     let shadow = if shadow {
         "box-shadow:0 1.08em 2.9em rgba(0,0,0,.5);"
     } else {
@@ -681,7 +685,7 @@ fn css(font_px: f32, shadow: bool) -> String {
          --edge:rgba(255,255,255,.18)}}\
          body.trayscripter-light{{--fg:#000;--bg:#f5f5f5;--muted:rgba(0,0,0,.6);\
          --edge:rgba(0,0,0,.18)}}\
-         html,body{{margin:0;padding:0;width:100%;height:100%;background:transparent;\
+         html,body{{margin:0;padding:0;width:100%;height:100%;background:{page_background};\
          overflow:hidden;user-select:none}}\
          body{{font:{font_px}px/1.4 system-ui;color:var(--fg)}}\
          /* The surface and its shadow live on a `.shade` behind the panel, not
@@ -1604,7 +1608,7 @@ mod tests {
     /// the pointer is.
     #[test]
     fn one_input_method_lights_one_row() {
-        let style = css(13.0, true);
+        let style = css(13.0, true, false);
         assert!(style.contains("body.kbd .row:focus"), "{style}");
         assert!(style.contains("body:not(.kbd) .row:hover"), "{style}");
         assert!(

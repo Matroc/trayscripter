@@ -1,7 +1,7 @@
 //! Light/dark detection and theme text colours.
 
 use std::sync::{mpsc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Theme {
@@ -32,24 +32,47 @@ impl Theme {
 /// the real answer is adopted when it arrives, and the next poll rebuilds.
 const DETECT_WAIT: Duration = Duration::from_millis(250);
 
-/// The desktop's preference, asked once and remembered.
+/// How long a known answer is trusted before the desktop is asked again.
+///
+/// The tray polls every five seconds, so this is the poll period: a shorter one
+/// would ask more often than anyone looks, a longer one would hide a change for
+/// that much longer. Callers keep seeing the previous answer while the new
+/// question is in flight, so a slow portal never makes a menu flicker.
+const ANSWER_TTL: Duration = Duration::from_secs(5);
+
+/// The desktop's preference, asked again whenever the answer has aged out.
 #[derive(Default)]
 struct Detector {
     /// The question in flight, and whether a caller has already waited for it.
     attempt: Option<mpsc::Receiver<Theme>>,
     waited: bool,
-    answer: Option<Theme>,
+    /// The last answer and when it was adopted.
+    answer: Option<(Theme, Instant)>,
 }
 
 impl Detector {
     /// The theme, waiting at most `wait` for an answer nobody has waited for
-    /// yet.
-    fn current(&mut self, wait: Duration, start: impl FnOnce() -> mpsc::Receiver<Theme>) -> Theme {
-        if let Some(theme) = self.answer {
-            return theme;
-        }
-        if self.attempt.is_none() {
-            self.attempt = Some(start());
+    /// yet, and asking again once the known answer is older than `ttl`.
+    fn current(
+        &mut self,
+        ttl: Duration,
+        wait: Duration,
+        start: impl FnOnce() -> mpsc::Receiver<Theme>,
+    ) -> Theme {
+        let stale = self
+            .answer
+            .is_some_and(|(_, adopted)| adopted.elapsed() >= ttl);
+        match self.answer {
+            Some((theme, _)) if !stale => return theme,
+            // Nothing is known and nothing is being asked.
+            None if self.attempt.is_none() => self.attempt = Some(start()),
+            Some(_) if self.attempt.is_none() => {
+                // The answer aged out: ask again, and keep showing the old one
+                // until the desktop answers.
+                self.attempt = Some(start());
+                self.waited = false;
+            }
+            _ => {}
         }
         let Some(receiver) = self.attempt.as_ref() else {
             return Theme::Light;
@@ -65,11 +88,12 @@ impl Detector {
         self.waited = true;
         match received {
             Some(theme) => {
-                self.answer = Some(theme);
+                self.answer = Some((theme, Instant::now()));
                 self.attempt = None;
                 theme
             }
-            None => Theme::Light,
+            // Nothing new yet: the previous answer is the best one there is.
+            None => self.answer.map_or(Theme::Light, |(theme, _)| theme),
         }
     }
 }
@@ -78,7 +102,7 @@ static DETECTOR: LazyLock<Mutex<Detector>> = LazyLock::new(|| Mutex::new(Detecto
 
 pub fn current() -> Theme {
     let mut detector = DETECTOR.lock().unwrap_or_else(|poison| poison.into_inner());
-    detector.current(DETECT_WAIT, || {
+    detector.current(ANSWER_TTL, DETECT_WAIT, || {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(detect());
@@ -208,14 +232,18 @@ mod tests {
         let mut detector = Detector::default();
         let started = std::time::Instant::now();
         assert_eq!(
-            detector.current(Duration::from_millis(50), move || receiver),
+            detector.current(
+                Duration::from_secs(60),
+                Duration::from_millis(50),
+                move || receiver
+            ),
             Theme::Light
         );
         assert!(started.elapsed() >= Duration::from_millis(50));
         // No sender is left, so every later call answers immediately.
         let started = std::time::Instant::now();
         assert_eq!(
-            detector.current(Duration::from_millis(50), || {
+            detector.current(Duration::from_secs(60), Duration::from_millis(50), || {
                 unreachable!("a question is already in flight")
             }),
             Theme::Light
@@ -230,13 +258,17 @@ mod tests {
         let (sender, receiver) = channel();
         let mut detector = Detector::default();
         assert_eq!(
-            detector.current(Duration::from_millis(5), move || receiver),
+            detector.current(
+                Duration::from_secs(60),
+                Duration::from_millis(5),
+                move || receiver
+            ),
             Theme::Light
         );
         sender.send(Theme::Dark).unwrap();
         let started = std::time::Instant::now();
         assert_eq!(
-            detector.current(Duration::from_millis(5), || {
+            detector.current(Duration::from_secs(60), Duration::from_millis(5), || {
                 unreachable!("a question is already in flight")
             }),
             Theme::Dark
@@ -244,10 +276,42 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(10));
         // And the answer is remembered.
         assert_eq!(
-            detector.current(Duration::from_millis(0), || {
+            detector.current(Duration::from_secs(60), Duration::from_millis(0), || {
                 unreachable!("the answer is known")
             }),
             Theme::Dark
+        );
+    }
+
+    /// A known answer is trusted for the poll period, then asked again. The old
+    /// one keeps being answered while the new question is in flight, and the new
+    /// one replaces it when it lands.
+    #[test]
+    fn a_cached_answer_expires_after_its_lifetime() {
+        let mut detector = Detector::default();
+        assert_eq!(
+            detector.current(Duration::from_secs(60), Duration::from_millis(1), || {
+                let (sender, receiver) = channel();
+                sender.send(Theme::Dark).unwrap();
+                receiver
+            }),
+            Theme::Dark
+        );
+        // Inside the lifetime the answer is reused without asking at all.
+        assert_eq!(
+            detector.current(Duration::from_secs(60), Duration::ZERO, || {
+                unreachable!("the answer is still trusted")
+            }),
+            Theme::Dark
+        );
+        // Past it the desktop is asked again, and the new answer wins.
+        assert_eq!(
+            detector.current(Duration::ZERO, Duration::from_millis(1), || {
+                let (sender, receiver) = channel();
+                sender.send(Theme::Light).unwrap();
+                receiver
+            }),
+            Theme::Light
         );
     }
 
@@ -256,7 +320,7 @@ mod tests {
     fn a_prompt_answer_is_used_at_once() {
         let mut detector = Detector::default();
         assert_eq!(
-            detector.current(Duration::from_secs(1), || {
+            detector.current(Duration::from_secs(60), Duration::from_secs(1), || {
                 let (sender, receiver) = channel();
                 sender.send(Theme::Dark).unwrap();
                 receiver

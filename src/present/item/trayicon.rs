@@ -337,8 +337,11 @@ pub(crate) fn create_app(
     }
 }
 
-/// Translate a platform click into the event the app handles.
-pub(crate) fn convert(event: tray_icon::TrayIconEvent) -> Event {
+/// Translate a platform event into the event the app handles, when it is one.
+///
+/// Hover, enter and leave carry no action: reporting them as a `MenuOpened`
+/// the app then discards costs one event-loop message per mouse move.
+pub(crate) fn convert(event: tray_icon::TrayIconEvent) -> Option<Event> {
     let tray_icon::TrayIconEvent::Click {
         id,
         button,
@@ -348,11 +351,9 @@ pub(crate) fn convert(event: tray_icon::TrayIconEvent) -> Event {
         ..
     } = event
     else {
-        // Enter, move and leave carry no action; report them as a click the app
-        // ignores rather than inventing one.
-        return Event::MenuOpened { id: String::new() };
+        return None;
     };
-    Event::Click(ClickEvent {
+    Some(Event::Click(ClickEvent {
         id: id.0,
         button: match button {
             tray_icon::MouseButton::Left => Button::Left,
@@ -371,7 +372,7 @@ pub(crate) fn convert(event: tray_icon::TrayIconEvent) -> Event {
             width: f64::from(rect.size.width),
             height: f64::from(rect.size.height),
         }),
-    })
+    }))
 }
 
 /// The title a menu-bar item shows; only macOS has one.

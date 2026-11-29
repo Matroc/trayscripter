@@ -53,18 +53,14 @@ impl PluginPaths {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default(),
         );
-        let name = display
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_string();
+        // The same derivation `name_parts` uses: the several-dot name is the
+        // rule SwiftBar applies, and a second split here made `my.weather.1m.sh`
+        // "my" in every label and "my.weather" in its environment key.
+        let name = name_part.clone();
         Self {
             vars: metadata::variables_path(&entry, bundle),
-            data: data_dir(id),
-            cache: cache_dir(id),
+            data: data_dir(id, None),
+            cache: cache_dir(id, None),
             entry,
             display,
             root,
@@ -89,17 +85,22 @@ impl PluginPaths {
 }
 
 /// Where a plugin's data lives.
-fn data_dir(id: &PluginId) -> PathBuf {
-    crate::platform::data_root()
+/// Where a plugin's own data lives, under `root` when a caller overrides the
+/// platform's location.
+pub fn data_dir(id: &PluginId, root: Option<&Path>) -> PathBuf {
+    root.map(Path::to_path_buf)
+        .or_else(crate::platform::data_root)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-data")
         .join(id.fnv8())
 }
 
-/// Where a plugin's cache lives.
-fn cache_dir(id: &PluginId) -> PathBuf {
-    dirs::cache_dir()
+/// Where a plugin's cache lives, under `root` when a caller overrides the
+/// platform's location.
+pub fn cache_dir(id: &PluginId, root: Option<&Path>) -> PathBuf {
+    root.map(Path::to_path_buf)
+        .or_else(dirs::cache_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("plugin-cache")

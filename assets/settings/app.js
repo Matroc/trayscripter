@@ -484,7 +484,7 @@ function confirmDisabled() {
    the app logged, so the status line and the log agree. */
 async function resolveConfirmation(accept) {
   const id = state.confirmId || (state.confirmSummary && state.confirmSummary.id) || 0;
-  const box = document.getElementById("confirm-always");
+  const box = document.getElementById("confirm-remember");
   let body;
   try {
     body = await send({
@@ -492,7 +492,7 @@ async function resolveConfirmation(accept) {
       id,
       accept,
       name: state.confirmName ? state.confirmName.value : null,
-      always_allow: Boolean(box && box.checked)
+      remember: accept && box && box.value ? box.value : null
     });
   } catch (e) {
     state.confirmError = e.message;
@@ -556,10 +556,13 @@ function confirmationView() {
     return wrap;
   }
   const head = el("div", "detail-head");
-  head.append(el("h2", null, summary.kind === "variables"
-    ? "Run " + (summary.name || summary.plugin) + " with variables?"
-    : summary.kind === "ephemeral" ? "Run an ephemeral plugin?" : "Install a plugin?"));
-  head.append(el("div", "path", summary.source || "the code came with the link"));
+  const install = summary.kind === "install" || summary.kind === "ephemeral";
+  head.append(el("h2", null, summary.intent
+    || (summary.kind === "variables"
+      ? "Run " + (summary.name || summary.plugin) + " with variables?"
+      : summary.kind === "ephemeral" ? "Run an ephemeral plugin?" : "Install a plugin?")));
+  if (summary.source) head.append(el("div", "path", summary.source));
+  else if (!install) head.append(el("div", "path", "asked for by a link, not by one of your menu rows"));
   wrap.append(head);
   for (const warning of summary.warnings || []) wrap.append(el("div", "err", warning));
 
@@ -656,20 +659,29 @@ function confirmationView() {
     }
   }
 
-  if (summary.kind === "variables") {
+  if (summary.rememberable) {
     const row = el("div", "row");
-    const label = el("label", "toggle");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.id = "confirm-always";
-    label.append(box, el("span", null, "Always allow variables for this plugin"));
+    const label = el("label", null, "Remember this answer");
+    const choice = document.createElement("select");
+    choice.id = "confirm-remember";
+    for (const [value, text] of [["", "Ask me every time"], ["allow", "Always allow"],
+      ["deny", "Always deny"]]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      choice.append(option);
+    }
+    label.append(choice);
     row.append(label);
     wrap.append(row);
   }
 
   const actions = el("div", "detail-actions");
   actions.append(button("Cancel", () => resolveConfirmation(false)));
-  const go = button(summary.kind === "variables" ? "Run" : "Install", () => resolveConfirmation(true));
+  const allow = summary.kind === "install" || summary.kind === "ephemeral"
+    ? (summary.kind === "ephemeral" ? "Run" : "Install")
+    : "Allow";
+  const go = button(allow, () => resolveConfirmation(true));
   go.id = "confirm-go";
   go.disabled = confirmDisabled();
   actions.append(go);
@@ -1997,22 +2009,29 @@ function settingsView() {
   }));
   wrap.append(overrideActions);
 
-  wrap.append(el("h3", null, "URL variables"));
-  wrap.append(el("div", "hint", "These plugins may be refreshed with variables from a link without asking again."));
-  form.refresh_env_allowed = form.refresh_env_allowed || [];
-  if (!form.refresh_env_allowed.length) {
-    wrap.append(el("div", "hint", "No plugin is allowed."));
+  wrap.append(el("h3", null, "URL permissions"));
+  wrap.append(el("div", "hint",
+    "A link from a browser, a shortcut or another application asks before it runs anything. "
+    + "These answers are what you chose not to be asked again. A menu row's own link never asks. "
+    + "Revoking a row makes the next request ask again."));
+  const rules = form.url_rules || [];
+  if (!rules.length) {
+    wrap.append(el("div", "hint", "Nothing is remembered: every external request asks."));
   }
-  for (const allowed of form.refresh_env_allowed.slice()) {
+  const describe = (rule) => {
+    const target = rule.plugin ? rule.plugin : "any plugin";
+    const verb = (rule.kind || "").replace(/_/g, " ");
+    return (rule.decision === "deny" ? "Deny " : "Allow ") + verb + " for " + target;
+  };
+  rules.forEach((rule, index) => {
     const row = el("div", "row");
-    row.append(el("span", "label", allowed));
+    row.append(el("span", "label", describe(rule)));
     row.append(button("Revoke", () => {
-      const at = form.refresh_env_allowed.indexOf(allowed);
-      if (at >= 0) form.refresh_env_allowed.splice(at, 1);
+      form.url_rules.splice(index, 1);
       render(true);
     }));
     wrap.append(row);
-  }
+  });
 
   applySection(wrap);
   return wrap;

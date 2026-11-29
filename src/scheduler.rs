@@ -91,7 +91,6 @@ pub struct PluginState {
     /// Expressions that failed to parse, each as `"<expr>: <error>"`.
     pub schedule_errors: Vec<String>,
     pub header_index: usize,
-    pub enabled: bool,
     pub last_updated: Option<Instant>,
     pub run_seq: u64,
     /// Consecutive failed runs, reset by a success. It decides the backoff.
@@ -104,7 +103,7 @@ pub struct PluginState {
 }
 
 impl PluginState {
-    pub fn new(plugin: Plugin, enabled: bool) -> Self {
+    pub fn new(plugin: Plugin) -> Self {
         let (schedule, schedule_errors) = parse_schedule(&plugin);
         Self {
             plugin,
@@ -117,7 +116,6 @@ impl PluginState {
             schedule,
             schedule_errors,
             header_index: 0,
-            enabled,
             last_updated: None,
             run_seq: 0,
             failures: 0,
@@ -140,8 +138,7 @@ impl PluginState {
     }
 
     fn now_due(&self, now: Instant) -> bool {
-        self.enabled
-            && !self.is_running()
+        !self.is_running()
             && !self.is_queued()
             && !self.is_blocked()
             && self.next_due.is_some_and(|due| due <= now)
@@ -501,7 +498,6 @@ pub fn delay_for_menu(
 pub fn next_deadline(states: &[PluginState], now: Instant) -> Instant {
     states
         .iter()
-        .filter(|state| state.enabled)
         .filter_map(|state| state.next_due)
         .filter(|due| *due >= now)
         .min()

@@ -6,6 +6,10 @@
 use crate::url::Notification;
 
 /// Join the two text fields the way each notifier wants one body.
+///
+/// The macOS notifier takes the two fields separately (the app posts it in
+/// process), so no caller there needs this.
+#[cfg(any(target_os = "linux", windows))]
 fn body_text(notification: &Notification) -> String {
     match (
         notification.subtitle.is_empty(),
@@ -103,7 +107,7 @@ async fn exchange(notification: &Notification) -> Result<(), String> {
     .await
     .unwrap_or(false);
     if clicked {
-        if let Err(e) = crate::platform::open_url(href) {
+        if let Err(e) = crate::platform::opener().open_url(href) {
             log::warn!("cannot open {href}: {e}");
         }
     }
@@ -121,7 +125,10 @@ pub fn prepare() {
 pub fn send(notification: &Notification) -> Result<(), String> {
     use std::sync::Once;
     static REFUSED: Once = Once::new();
-    let body = body_text(notification);
+    // The macOS notifier has a subtitle field of its own: the D-Bus body is
+    // one string, so it folds the subtitle in, and doing that here too would
+    // show it twice.
+    let body = notification.body.clone();
     match un::post(
         &notification.title,
         &body,
@@ -236,9 +243,10 @@ fn script_host(notification: &Notification) -> Result<(), String> {
         });
     }
     let quote = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    // The script host has a subtitle field as well: the body must not repeat it.
     let mut script = format!(
         "display notification \"{}\" with title \"{}\"",
-        quote(&body_text(notification)),
+        quote(&notification.body),
         quote(&notification.title)
     );
     if !notification.subtitle.is_empty() {

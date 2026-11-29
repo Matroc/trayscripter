@@ -158,7 +158,7 @@ pub fn parse(url: &str) -> Result<Command, UrlError> {
     if verb.is_empty() || verb.contains('/') {
         return Err(malformed());
     }
-    let params = query_params(query);
+    let params = query_params(query).map_err(|e| UrlError::Parse(format!("{url}: {e}")))?;
     match verb.to_ascii_lowercase().as_str() {
         "refreshallplugins" => Ok(Command::RefreshAllPlugins),
         "refreshplugin" => refresh_plugin(&params),
@@ -412,10 +412,10 @@ impl Params {
     }
 }
 
-fn query_params(query: &str) -> Params {
+fn query_params(query: &str) -> Result<Params, String> {
     let mut map = BTreeMap::new();
     if query.is_empty() {
-        return Params { map };
+        return Ok(Params { map });
     }
     for item in query.split('&') {
         if item.is_empty() {
@@ -425,12 +425,13 @@ fn query_params(query: &str) -> Params {
             Some((key, value)) => (key, value),
             None => (item, ""),
         };
-        map.insert(
-            crate::webview::percent_decode(key).to_lowercase(),
-            crate::webview::percent_decode(value),
-        );
+        // A value the link cannot spell is a parse error, named: the reader
+        // gets the escape that is wrong, not a plugin name it never meant.
+        let key = crate::webview::percent_decode(key)?;
+        let value = crate::webview::percent_decode(value)?;
+        map.insert(key.to_lowercase(), value);
     }
-    Params { map }
+    Ok(Params { map })
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -445,9 +446,29 @@ fn is_http_url(value: &str) -> bool {
 pub(crate) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
+        && !is_reserved_device_name(name)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether Windows reserves `name` for a device, with or without an extension.
+///
+/// `CON.sh` cannot exist on Windows no matter what follows the dot, and this
+/// program installs the same plugin on every platform: a name refused here is
+/// refused before anything is written, on every system, so a URL that works on
+/// Linux does not produce a plugin that cannot be installed on Windows.
+pub fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    // `COM1`..`COM9` and `LPT1`..`LPT9`, but not `COM0`.
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
 }
 
 /// The file name a plugin URL implies: its last path segment, when that is a

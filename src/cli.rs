@@ -268,7 +268,7 @@ pub fn run(args: &Args, config: &Config) -> Result<()> {
                 }
             )
         })?;
-        let mut state = crate::scheduler::PluginState::new(plugin.clone(), true);
+        let mut state = crate::scheduler::PluginState::new(plugin.clone());
         state.output = Some(output);
         let theme = theme::current();
         let model = crate::menu::model(

@@ -312,7 +312,18 @@ fn writing_a_config_round_trips_the_templates() {
     assert!(reloaded.tray_compact);
     assert!(reloaded.run_at_startup);
     assert_eq!(reloaded.url_access, "cli");
-    assert_eq!(reloaded.refresh_env_allowed, vec!["overview".to_string()]);
+    // The single-kind allowance list is a thing of the past: it becomes a
+    // remembered rule of the kind it meant, and the old key is not written.
+    assert!(reloaded.refresh_env_allowed.is_empty());
+    assert!(!text.contains("refresh_env_allowed"), "{text}");
+    assert_eq!(
+        reloaded.url_rules,
+        vec![trayscripter::permission::Rule::new(
+            trayscripter::permission::RequestKind::RunWithVariables,
+            Some("overview"),
+            trayscripter::permission::Decision::Allow,
+        )]
+    );
     assert_eq!(reloaded.overrides.len(), 1);
     assert_eq!(reloaded.overrides[0].enabled, Some(false));
     #[cfg(unix)]

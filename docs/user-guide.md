@@ -195,6 +195,45 @@ The OS handler is registered while the level is `all` and unregistered at every 
 
 A hand-edited value this build does not know is repaired to `off`, so a typo never widens access (`src/config.rs`, `normalize`). A link that does nothing while the level is right is the browser's problem; see [Troubleshooting](#troubleshooting).
 
+### URL permissions
+
+`url_access` says which origins may reach a command at all. Inside it, every
+command a *link* asks for — a browser, a shortcut, another application — asks
+first, in a prompt that names what it wants to do: run a plugin, run it with
+variables, enable or disable one, refresh every plugin, or post a notification
+(and, for a notification, the scheme of the address it links to).
+
+The prompt answers "this once", or remembers the answer for that plugin and
+that kind of request: **Always allow** and **Always deny** are the two
+remembered answers, and **Revoke** under `Settings` → `URL permissions` removes
+one so the next request asks again. Answers are kept in `url_rules` in the
+configuration file, one entry per plugin and kind; the last matching entry wins
+(`src/permission.rs`).
+
+Two things never ask and are never remembered:
+
+- a menu row's own `href` — that is code the plugin already installs (`internal`
+  in the table above);
+- an `addplugin` request from any origin. The prompt shows the source, the files
+  and the warnings every time, because it installs a plugin that does not exist
+  yet, so a remembered answer would be about a different file later.
+
+`setephemeralplugin` is the exception among the installing verbs: a menu row may
+create an ephemeral plugin without a prompt, because the plugin itself is the
+caller; a link from outside asks.
+
+A remembered **deny** is also how a request is refused from then on: the command
+does not run and `--url` answers with the refusal sentence.
+
+When no configuration window can open, the prompt is served to a browser
+instead. That link carries a one-use **transfer** ticket: the page trades it for
+a scoped token on its first request, the ticket is removed there and then, and
+nothing else accepts it. The ticket lives 60 seconds. The remaining exposure is
+the moment between the browser being started and its first request — a local
+user reading the command line in that window could redeem the ticket first — and
+it is the reason the prompt is offered in the app's own window wherever one can
+open.
+
 ### presentation_command
 
 The shell line that opens a window for a `terminal=true` action. It must name `{script}`, the body file written for that window; `{cwd}` is optional. An `osascript` line runs `presentation_script` as AppleScript instead of shell text (`src/config.rs`, `presentation_command`). The default is the platform's: `osascript {script}` on macOS with the Terminal.app body, the first installed terminal on Linux, and Windows Terminal or `cmd /c start` on Windows (`src/platform/`).

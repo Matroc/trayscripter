@@ -230,7 +230,7 @@ mod tests {
             std::path::Path::new("/tmp"),
             None,
         );
-        let mut state = PluginState::new(plugin, true);
+        let mut state = PluginState::new(plugin);
         state.output = Some(parse_output(output));
         state
     }

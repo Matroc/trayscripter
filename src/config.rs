@@ -66,8 +66,14 @@ pub struct Config {
     /// Open the webview developer tools in embedded webviews.
     pub webview_devtools: bool,
     /// Plugin names allowed to run `refreshplugin` variables from a URL without
-    /// asking again. Compared case-insensitively.
+    /// asking again. Read once, then migrated into `url_rules`, so a file
+    /// written by this version never carries it again.
+    #[serde(default, skip_serializing)]
     pub refresh_env_allowed: Vec<String>,
+    /// Remembered answers for `trayscripter://` commands, one per plugin and
+    /// request kind: the last matching rule wins.
+    #[serde(default)]
+    pub url_rules: Vec<crate::permission::Rule>,
     pub overrides: Vec<Override>,
     /// The errors a load found and could not repair. Not part of the file.
     #[serde(skip)]
@@ -474,6 +480,7 @@ impl Default for Config {
             hide_empty_icon_column: false,
             webview_devtools: false,
             refresh_env_allowed: Vec::new(),
+            url_rules: Vec::new(),
             overrides: Vec::new(),
             problems: Vec::new(),
         }
@@ -635,7 +642,13 @@ impl Config {
         }
         // The pretty form: tables as `[table]` sections and an array of tables
         // as `[[table]]` entries, which is what a reader edits by hand.
-        let fresh = toml_edit::ser::to_string_pretty(self)
+        // A write canonicalises first: a value that exists only in an older
+        // shape — the single-kind URL allowance — must reach the file as the
+        // rule it means, not be dropped because the writer no longer has that
+        // field.
+        let mut canonical = self.clone();
+        let _ = canonical.repair();
+        let fresh = toml_edit::ser::to_string_pretty(&canonical)
             .map_err(|e| ConfigError::Encode(e.to_string()))?
             .parse::<toml_edit::DocumentMut>()
             .map_err(|e| ConfigError::Encode(e.to_string()))?;
@@ -836,39 +849,30 @@ impl Config {
             });
             self.timeout_secs = 86_400;
         }
-        self.menu_shadow = self.menu_shadow.trim().to_ascii_lowercase();
-        if !valid_menu_shadow(&self.menu_shadow) {
-            repairs.push(Problem {
-                key: "menu_shadow".to_string(),
-                message: format!(
-                    "must be auto, on or off, got {:?}; using auto",
-                    self.menu_shadow
-                ),
-            });
-            self.menu_shadow = "auto".to_string();
-        }
-        self.menu_backdrop = self.menu_backdrop.trim().to_ascii_lowercase();
-        if !valid_menu_backdrop(&self.menu_backdrop) {
-            repairs.push(Problem {
-                key: "menu_backdrop".to_string(),
-                message: format!(
-                    "must be auto, screenshot or transparent, got {:?}; using auto",
-                    self.menu_backdrop
-                ),
-            });
-            self.menu_backdrop = "auto".to_string();
-        }
-        self.menu_surface = self.menu_surface.trim().to_ascii_lowercase();
-        if !valid_menu_surface(&self.menu_surface) {
-            repairs.push(Problem {
-                key: "menu_surface".to_string(),
-                message: format!(
-                    "must be auto, layer-shell, fullscreen or x11, got {:?}; using auto",
-                    self.menu_surface
-                ),
-            });
-            self.menu_surface = "auto".to_string();
-        }
+        Self::repair_choice(
+            &mut self.menu_shadow,
+            "menu_shadow",
+            "auto, on or off",
+            "auto",
+            valid_menu_shadow,
+            &mut repairs,
+        );
+        Self::repair_choice(
+            &mut self.menu_backdrop,
+            "menu_backdrop",
+            "auto, screenshot or transparent",
+            "auto",
+            valid_menu_backdrop,
+            &mut repairs,
+        );
+        Self::repair_choice(
+            &mut self.menu_surface,
+            "menu_surface",
+            "auto, layer-shell, fullscreen or x11",
+            "auto",
+            valid_menu_surface,
+            &mut repairs,
+        );
         // The surfaces a rich menu can be drawn on are Linux concepts: layer
         // shell, fullscreen and X11 are what a compositor or an X server offer.
         // Elsewhere the menu is a window of its own and the choice means nothing.
@@ -881,17 +885,14 @@ impl Config {
                 ),
             });
         }
-        self.menu_renderer = self.menu_renderer.trim().to_ascii_lowercase();
-        if !valid_menu_renderer(&self.menu_renderer) {
-            repairs.push(Problem {
-                key: "menu_renderer".to_string(),
-                message: format!(
-                    "must be auto, native or rich, got {:?}; using auto",
-                    self.menu_renderer
-                ),
-            });
-            self.menu_renderer = "auto".to_string();
-        }
+        Self::repair_choice(
+            &mut self.menu_renderer,
+            "menu_renderer",
+            "auto, native or rich",
+            "auto",
+            valid_menu_renderer,
+            &mut repairs,
+        );
         for over in &self.overrides {
             if let Err(e) = crate::glob::Glob::new(&over.path) {
                 repairs.push(Problem {
@@ -900,20 +901,98 @@ impl Config {
                 });
             }
         }
-        let access = self.url_access.trim().to_ascii_lowercase();
-        if valid_url_access(&access) {
-            self.url_access = access;
-        } else {
-            repairs.push(Problem {
-                key: "url_access".to_string(),
-                message: format!(
-                    "{:?} is not all, cli, internal or off; using off",
-                    self.url_access
-                ),
-            });
-            self.url_access = "off".to_string();
+        // Remembered URL decisions. A name from the older single-kind list
+        // becomes a rule for the kind it always meant, once; the list is not
+        // written again.
+        let allowed = std::mem::take(&mut self.refresh_env_allowed);
+        for name in allowed {
+            let Some(name) = crate::permission::Rule::clean_plugin(Some(&name)) else {
+                continue;
+            };
+            let rule = crate::permission::Rule::new(
+                crate::permission::RequestKind::RunWithVariables,
+                Some(&name),
+                crate::permission::Decision::Allow,
+            );
+            if !self.url_rules.contains(&rule) {
+                self.url_rules.push(rule);
+            }
         }
+        let mut rules = Vec::with_capacity(self.url_rules.len().min(256));
+        for rule in std::mem::take(&mut self.url_rules) {
+            let kind = rule.kind.trim().to_ascii_lowercase();
+            let decision = rule.decision.trim().to_ascii_lowercase();
+            let plugin = match rule.plugin.as_deref() {
+                None => None,
+                Some(name) => match crate::permission::Rule::clean_plugin(Some(name)) {
+                    Some(name) => Some(name),
+                    None => {
+                        repairs.push(Problem {
+                            key: "url_rules".to_string(),
+                            message: format!("a rule names an unusable plugin {name:?}; ignored"),
+                        });
+                        continue;
+                    }
+                },
+            };
+            if crate::permission::RequestKind::parse(&kind).is_none() {
+                repairs.push(Problem {
+                    key: "url_rules".to_string(),
+                    message: format!("{kind:?} is not a request kind; rule ignored"),
+                });
+                continue;
+            }
+            if crate::permission::Decision::parse(&decision).is_none() {
+                repairs.push(Problem {
+                    key: "url_rules".to_string(),
+                    message: format!("{decision:?} is not allow or deny; rule ignored"),
+                });
+                continue;
+            }
+            if rules.len() == 256 {
+                repairs.push(Problem {
+                    key: "url_rules".to_string(),
+                    message: "more than 256 remembered answers; the rest are ignored".to_string(),
+                });
+                break;
+            }
+            rules.push(crate::permission::Rule {
+                kind,
+                plugin,
+                decision,
+            });
+        }
+        self.url_rules = rules;
+        Self::repair_choice(
+            &mut self.url_access,
+            "url_access",
+            "all, cli, internal or off",
+            "off",
+            valid_url_access,
+            &mut repairs,
+        );
         repairs
+    }
+
+    /// Normalise one enumerated setting: trim, lowercase, and replace a value
+    /// outside `accepted` with `default`, reporting what was replaced.
+    #[allow(clippy::too_many_arguments)]
+    fn repair_choice(
+        field: &mut String,
+        key: &str,
+        accepted: &str,
+        default: &str,
+        valid: impl Fn(&str) -> bool,
+        repairs: &mut Vec<Problem>,
+    ) {
+        *field = field.trim().to_ascii_lowercase();
+        if !valid(field) {
+            repairs.push(Problem {
+                key: key.to_string(),
+                message: format!("must be {accepted}, got {:?}; using {default}", field),
+            });
+            *field = default.to_string();
+        }
     }
 
     /// The problems a repair cannot fix: a template with an unknown
@@ -1109,6 +1188,71 @@ mod tests {
         assert_eq!(expand_path(Path::new("~/x")), home.join("x"));
         assert_eq!(expand_path(Path::new("$HOME/x")), home.join("x"));
         assert_eq!(expand_path(Path::new("/tmp/x")), PathBuf::from("/tmp/x"));
+    }
+
+    /// The single-kind list the page used to edit becomes rules for the kind it
+    /// always meant — once, and without being written back.
+    #[test]
+    fn the_old_variable_allowance_migrates_into_rules() {
+        let mut c = Config {
+            refresh_env_allowed: vec!["Overview".to_string(), String::new()],
+            ..Config::default()
+        };
+        c.normalize();
+        assert!(c.refresh_env_allowed.is_empty());
+        assert_eq!(
+            c.url_rules,
+            vec![crate::permission::Rule::new(
+                crate::permission::RequestKind::RunWithVariables,
+                Some("Overview"),
+                crate::permission::Decision::Allow,
+            )]
+        );
+        // Saved once, the old key is not written again.
+        let written = toml_edit::ser::to_string_pretty(&c).expect("serialise");
+        assert!(!written.contains("refresh_env_allowed"), "{written}");
+        assert!(
+            written.contains("kind = \"run_with_variables\""),
+            "{written}"
+        );
+        // Running the repair twice does not duplicate the rule.
+        c.normalize();
+        assert_eq!(c.url_rules.len(), 1);
+    }
+
+    /// A hand-edited rule that cannot be used is dropped with a repair, not a
+    /// startup failure.
+    #[test]
+    fn an_unusable_rule_is_dropped_with_a_repair() {
+        let mut c = Config {
+            url_rules: vec![
+                crate::permission::Rule {
+                    kind: "teleport".to_string(),
+                    plugin: None,
+                    decision: "allow".to_string(),
+                },
+                crate::permission::Rule {
+                    kind: "run".to_string(),
+                    plugin: Some("bad\u{7}name".to_string()),
+                    decision: "allow".to_string(),
+                },
+                crate::permission::Rule {
+                    kind: " Run ".to_string(),
+                    plugin: Some(" overview ".to_string()),
+                    decision: " DENY ".to_string(),
+                },
+            ],
+            ..Config::default()
+        };
+        c.normalize();
+        assert_eq!(
+            c.url_rules,
+            vec![crate::permission::Rule {
+                kind: "run".to_string(),
+                plugin: Some("overview".to_string()),
+                decision: "deny".to_string(),
+            }]
+        );
     }
 
     #[test]

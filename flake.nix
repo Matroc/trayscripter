@@ -14,16 +14,24 @@
           src = ./.;
           filter = path: _type:
             let base = builtins.baseNameOf (toString path);
-            in base != "target" && base != ".git" && base != "result";
+            in base != "target" && base != ".git" && base != "result"
+               && !(pkgs.lib.hasPrefix "target-" base);
         };
         cargoLock.lockFile = ./Cargo.lock;
         # `dbus` is a test dependency: the notification tests start a private
         # session bus, and the build sandbox has no session of its own.
-        nativeBuildInputs = [ pkgs.pkg-config ]
+        nativeBuildInputs = [ pkgs.pkg-config pkgs.clippy pkgs.rustfmt ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.wrapGAppsHook3
             pkgs.dbus
           ];
+        # The check phase is `cargo test`; lint before it, so a warning fails the
+        # Nix build exactly as it fails CI. Without this the only gate was a
+        # separate manual command nobody is forced to run.
+        preCheck = ''
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+        '';
         buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.gtk3
           pkgs.webkitgtk_4_1

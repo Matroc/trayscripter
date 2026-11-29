@@ -373,9 +373,6 @@ fn stale_launchers_are_pruned() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The body is always written, because the command names it with `{script}`:
-/// a body directory that cannot be created is reported, and a command that
-/// starts the body by its path gets that path in its argv.
 /// A command that runs something other than the body must prepare without a
 /// writable directory: a sandboxed build (`HOME=/homeless-shelter`) and a user
 /// whose cache directory is read-only both have none. A command that names the
@@ -430,6 +427,9 @@ fn an_environment_that_does_not_name_the_launcher_needs_no_directory() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The body is always written, because the command names it with `{script}`:
+/// a body directory that cannot be created is reported, and a command that
+/// starts the body by its path gets that path in its argv.
 #[test]
 fn prepare_writes_the_body_and_names_it_in_the_command() {
     let root = common::temp_dir("exec-body-file");

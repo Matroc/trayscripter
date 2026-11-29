@@ -107,7 +107,7 @@ pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut
         match action {
             Action::OpenUrl(url) => {
                 ran_external = true;
-                if let Err(e) = crate::platform::open_url(url) {
+                if let Err(e) = crate::platform::opener().open_url(url) {
                     log::warn!("cannot open {url}: {e}");
                 }
             }
@@ -121,7 +121,7 @@ pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut
                     // No event loop to run it in (a library caller): the OS
                     // opener reaches a registered handler if there is one.
                     None => {
-                        if let Err(e) = crate::platform::open_url(url) {
+                        if let Err(e) = crate::platform::opener().open_url(url) {
                             log::warn!("cannot open {url}: {e}");
                         }
                     }
@@ -139,7 +139,7 @@ pub(crate) fn execute(actions: &[Action], context: &ActionContext, refresh: &mut
                                 "webview support is not compiled in; opening in the browser"
                             ),
                         );
-                        if let Err(e) = crate::platform::open_url(&request.url) {
+                        if let Err(e) = crate::platform::opener().open_url(&request.url) {
                             log::warn!("cannot open {}: {e}", request.url);
                         }
                     }
@@ -212,9 +212,7 @@ fn send_stdin(value: &str, context: &ActionContext) {
     let result = handle.write_all(&bytes).and_then(|()| handle.flush());
     match result {
         Ok(()) => {
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(handle);
-            }
+            restore(slot, handle);
             crate::logging::plugin_log(
                 &context.plugin.id,
                 log::Level::Debug,
@@ -229,6 +227,20 @@ fn send_stdin(value: &str, context: &ActionContext) {
             log::Level::Warn,
             format_args!("stdin action failed: {e}"),
         ),
+    }
+}
+
+/// Put a written-to pipe back, unless a newer stream owns the slot.
+///
+/// A stream restart between `take` and here installs the new child's pipe. The
+/// old pipe must then lose: writing the new child's stdin into the slot would
+/// hand it the old child's EOF, and keeping the slot empty would make every
+/// later row log "not streaming" until the next run.
+fn restore(slot: &Mutex<Option<std::process::ChildStdin>>, handle: std::process::ChildStdin) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(handle);
+        }
     }
 }
 
@@ -495,6 +507,75 @@ pub fn spawn(
         let mut callback = || refresh();
         execute(&actions, &context, &mut callback);
     });
+}
+
+/// A pipe that a restarted stream has replaced must not be restored.
+#[cfg(all(test, unix))]
+mod stdin_slot_tests {
+    use super::restore;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    fn echoer() -> Child {
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("cat runs")
+    }
+
+    /// The slot keeps the pipe a restart installed, and the write in flight
+    /// does not land on it: `newer`'s owner sees its own line, not the old
+    /// child's, and its stdin is not replaced by an EOF-carrying pipe.
+    #[test]
+    fn a_restart_between_take_and_restore_keeps_the_new_pipe() {
+        let mut older = echoer();
+        let mut newer = echoer();
+        let slot = Mutex::new(older.stdin.take());
+        // The write in flight has taken the old pipe.
+        let taken = slot.lock().expect("slot").take().expect("a pipe");
+        // The stream ends and restarts: the new child owns the slot now.
+        slot.lock()
+            .expect("slot")
+            .replace(newer.stdin.take().expect("newer stdin"));
+
+        restore(&slot, taken);
+
+        let mut handle = slot.lock().expect("slot").take().expect("a pipe");
+        handle.write_all(b"hello\n").expect("the new pipe is open");
+        drop(handle);
+        // Read on a thread so a lost frame fails the test instead of hanging.
+        let stdout = newer.stdout.take().expect("stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(read.map(|_| line));
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the newer child answers")
+            .expect("the pipe is readable");
+        assert_eq!(line, "hello\n");
+        let _ = older.kill();
+        let _ = newer.kill();
+        let _ = older.wait();
+        let _ = newer.wait();
+    }
+
+    /// An empty slot gets its pipe back, so the next row can still write.
+    #[test]
+    fn an_empty_slot_gets_its_pipe_back() {
+        let mut child = echoer();
+        let slot = Mutex::new(None);
+        let handle = child.stdin.take().expect("stdin");
+        restore(&slot, handle);
+        assert!(slot.lock().expect("slot").is_some(), "the pipe is restored");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[cfg(test)]

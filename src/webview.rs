@@ -111,32 +111,50 @@ pub fn parse_ipc(message: &str) -> Option<IpcMessage> {
 const MESSAGE_SCHEME: &str = "trayscripter://message/";
 
 /// The JSON message carried by a `MESSAGE_SCHEME` URL.
+///
+/// A malformed escape means the navigation is not ours to honour: it is logged
+/// and dropped rather than decoded into something the page did not write.
 #[cfg(feature = "webview")]
 pub(crate) fn message_from_url(url: &str) -> Option<String> {
     let rest = url.strip_prefix(MESSAGE_SCHEME)?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    Some(percent_decode(rest))
+    match percent_decode(rest) {
+        Ok(message) => Some(message),
+        Err(e) => {
+            log::debug!("ignored a malformed page message: {e}");
+            None
+        }
+    }
 }
 
-/// Decode `%XX` escapes; anything malformed stays literal.
-pub fn percent_decode(input: &str) -> String {
+/// Decode `%XX` escapes, or name the first one that is not an escape.
+///
+/// Strict on purpose: the callers are a URL parser and a request parser, and a
+/// value carrying `%` followed by anything but two hex digits is not a value
+/// either of them can act on. Decoding it literally made `plugin=%2` name a
+/// plugin called `%2` instead of failing where the reader could see why.
+pub fn percent_decode(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-            {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] != b'%' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
         }
-        out.push(bytes[index]);
-        index += 1;
+        let (Some(high), Some(low)) = (
+            bytes.get(index + 1).copied().and_then(hex_value),
+            bytes.get(index + 2).copied().and_then(hex_value),
+        ) else {
+            return Err(format!(
+                "invalid %-escape at byte {index} of {input:?}: expected %XX with two hex digits"
+            ));
+        };
+        out.push(high * 16 + low);
+        index += 3;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| format!("the escapes in {input:?} do not decode to UTF-8"))
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -362,7 +380,8 @@ thread_local! {
 #[cfg(feature = "webview")]
 pub(crate) mod window {
     use tao::dpi::{LogicalSize, PhysicalPosition};
-    use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+    use tao::event_loop::EventLoopWindowTarget;
+
     use tao::window::{Window, WindowBuilder};
 
     use super::{
@@ -556,7 +575,7 @@ pub(crate) mod window {
     /// Create a document window and its webview.
     pub fn create_document(
         target: &EventLoopWindowTarget<UserEvent>,
-        proxy: EventLoopProxy<UserEvent>,
+        sink: crate::events::Shared,
         plugin: &Plugin,
         request: DocumentRequest,
         devtools: bool,
@@ -576,7 +595,7 @@ pub(crate) mod window {
         )?;
         let document_id = plugin.id.clone();
         let loaded = Box::new(move || {
-            let _ = proxy.send_event(UserEvent::WebviewZoom {
+            let _ = sink.send_event(UserEvent::WebviewZoom {
                 plugin: document_id.clone(),
             });
         });
@@ -608,7 +627,7 @@ pub(crate) mod window {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_popup(
         target: &EventLoopWindowTarget<UserEvent>,
-        proxy: EventLoopProxy<UserEvent>,
+        sink: crate::events::Shared,
         spec: PopupSpec<'_>,
     ) -> Result<MenuPopup, String> {
         #[cfg(target_os = "linux")]
@@ -624,7 +643,7 @@ pub(crate) mod window {
         let backdrop = spec.plan.backdrop;
         let window = build_window(target, spec.plugin.name(), size, true, transparent)?;
         let id = spec.plugin.id.clone();
-        let messages = proxy.clone();
+        let messages = sink.clone();
         let handler: Box<dyn Fn(String) + Send> = Box::new(move |message| {
             let _ = messages.send_event(UserEvent::WebviewIpc {
                 plugin: id.clone(),
@@ -717,7 +736,6 @@ pub(crate) mod window {
     /// Windows is grabbed with `BitBlt` and macOS with the `screencapture` the
     /// system ships, so no dependency and no extra tool is needed.
     fn grab_monitor(monitor: (f64, f64, f64, f64), factor: f64) -> Option<String> {
-        use base64::Engine;
         let Some(image) = capture_monitor(monitor, factor) else {
             // A failed grab is visible as a flat or live backdrop, but the
             // reason is not: say what the user can do about it.
@@ -764,17 +782,9 @@ pub(crate) mod window {
         } else {
             image
         };
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(image)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .ok()?;
-        Some(format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        ))
+        let uri = crate::icons::cache::PictureCache::shared()
+            .get_uri(&crate::icons::Image::Raster(image));
+        (!uri.is_empty()).then_some(uri)
     }
 
     /// One monitor's pixels.
@@ -1276,7 +1286,7 @@ const NOT_COMPILED: &str = "webview support is not compiled in";
 #[cfg(not(feature = "webview"))]
 pub fn create_document(
     _target: &tao::event_loop::EventLoopWindowTarget<crate::app::UserEvent>,
-    _proxy: tao::event_loop::EventLoopProxy<crate::app::UserEvent>,
+    _sink: crate::events::Shared,
     _plugin: &crate::plugin::Plugin,
     _request: DocumentRequest,
     _devtools: bool,
@@ -1315,7 +1325,7 @@ impl SettingsWindow {
 #[cfg(not(feature = "webview"))]
 pub(crate) fn show_popup(
     _target: &tao::event_loop::EventLoopWindowTarget<crate::app::UserEvent>,
-    _proxy: tao::event_loop::EventLoopProxy<crate::app::UserEvent>,
+    _sink: crate::events::Shared,
     _spec: PopupSpec<'_>,
 ) -> Result<MenuPopup, String> {
     Err(NOT_COMPILED.to_string())
@@ -1478,7 +1488,11 @@ pub(crate) fn fresh_backdrop_script(
     None
 }
 
-pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -> BackdropPlan {
+pub(crate) fn plan_backdrop(
+    backdrop: Backdrop,
+    monitor: (f64, f64, f64, f64),
+    factor: f64,
+) -> BackdropPlan {
     #[cfg(feature = "webview")]
     {
         if backdrop == Backdrop::Transparent {
@@ -1488,11 +1502,14 @@ pub(crate) fn plan_backdrop(backdrop: Backdrop, monitor: (f64, f64, f64, f64)) -
                 script: None,
             };
         }
-        plan_with(backdrop, window::backdrop_script(monitor, 1.0))
+        // The rect is in physical pixels and the page lays out in logical ones:
+        // the grab has to know the ratio, or a HiDPI screenshot lands as a
+        // corner of the screen.
+        plan_with(backdrop, window::backdrop_script(monitor, factor))
     }
     #[cfg(not(feature = "webview"))]
     {
-        let _ = monitor;
+        let _ = (monitor, factor);
         BackdropPlan {
             backdrop,
             transparent: backdrop == Backdrop::Transparent,
@@ -1650,6 +1667,36 @@ pub fn rich_menu_in_process() -> bool {
     let in_process = !toolkit_is_wayland();
     log::debug!("rich menu: drawn in this process: {in_process}");
     in_process
+}
+
+/// A decoder that refuses what it cannot decode, and says where.
+#[cfg(test)]
+mod percent_tests {
+    use super::percent_decode;
+
+    #[test]
+    fn valid_escapes_decode() {
+        assert_eq!(percent_decode("a%20b").as_deref(), Ok("a b"));
+        assert_eq!(
+            percent_decode("%7B%22close%22%3Atrue%7D").as_deref(),
+            Ok("{\"close\":true}")
+        );
+        assert_eq!(percent_decode("no-escapes").as_deref(), Ok("no-escapes"));
+        assert_eq!(percent_decode("").as_deref(), Ok(""));
+    }
+
+    /// `%` followed by less than two hex digits is an error naming the byte,
+    /// not a literal `%`: the URL and request parsers rely on the difference.
+    #[test]
+    fn a_malformed_escape_is_refused_with_its_position() {
+        let error = percent_decode("a%2").expect_err("a short escape");
+        assert!(error.contains("byte 1"), "{error}");
+        assert!(error.contains("%XX"), "{error}");
+        let error = percent_decode("a%zz").expect_err("a non-hex escape");
+        assert!(error.contains("byte 1"), "{error}");
+        let error = percent_decode("%").expect_err("a lone percent");
+        assert!(error.contains("byte 0"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -1819,11 +1866,9 @@ mod tests {
         );
         assert_eq!(message_from_url("https://example.com/?a=b"), None);
         assert_eq!(message_from_url("trayscripter://other/x"), None);
-        // An invalid escape stays literal instead of losing the payload.
-        assert_eq!(
-            message_from_url("trayscripter://message/a%2").as_deref(),
-            Some("a%2")
-        );
+        // A malformed escape is refused: the page built this URL, and a
+        // half-decoded message would run something it never wrote.
+        assert_eq!(message_from_url("trayscripter://message/a%2"), None);
     }
 
     #[test]
@@ -1904,7 +1949,7 @@ mod tests {
     #[cfg(feature = "webview")]
     #[test]
     fn a_transparent_backdrop_takes_no_picture() {
-        let plan = plan_backdrop(Backdrop::Transparent, (0.0, 0.0, 1920.0, 1080.0));
+        let plan = plan_backdrop(Backdrop::Transparent, (0.0, 0.0, 1920.0, 1080.0), 2.0);
         assert!(plan.transparent);
         assert!(plan.script.is_none());
         assert_eq!(plan.backdrop, Backdrop::Transparent);

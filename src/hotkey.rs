@@ -20,6 +20,75 @@ pub fn normalize(shortcut: &str) -> String {
     }
 }
 
+/// Canonical order and names of the modifiers a `key=` chord may carry.
+pub const MODIFIERS: [&str; 4] = ["shift", "ctrl", "alt", "cmd"];
+
+/// The canonical name of one written modifier, or `None` when the text is not
+/// a modifier this program binds.
+///
+/// Every presenter reads `key=` through this table: the page chord, the
+/// StatusNotifier accelerator and the global hotkey. A second copy of these
+/// aliases is how `option` once meant Alt to one presenter and nothing to
+/// another.
+pub fn modifier(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "shift" => Some("shift"),
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" | "option" => Some("alt"),
+        "cmd" | "command" | "super" | "meta" => Some("cmd"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod modifier_tests {
+    use super::{accelerator_modifier, modifier, MODIFIERS};
+
+    /// Every spelling the three presenters accepted now resolves to one name.
+    #[test]
+    fn aliases_resolve_to_the_canonical_names() {
+        for (written, canonical) in [
+            ("cmd", "cmd"),
+            ("command", "cmd"),
+            ("super", "cmd"),
+            ("meta", "cmd"),
+            (" Meta ", "cmd"),
+            ("ctrl", "ctrl"),
+            ("control", "ctrl"),
+            ("alt", "alt"),
+            ("option", "alt"),
+            ("shift", "shift"),
+        ] {
+            assert_eq!(modifier(written), Some(canonical), "{written}");
+        }
+        assert_eq!(modifier("hyper"), None);
+        assert_eq!(modifier("k"), None);
+        assert_eq!(modifier(""), None);
+        assert_eq!(MODIFIERS, ["shift", "ctrl", "alt", "cmd"]);
+    }
+
+    /// The host's spelling comes from the same table, so `option` is Alt for
+    /// the accelerator too.
+    #[test]
+    fn the_accelerator_spelling_follows_the_table() {
+        assert_eq!(accelerator_modifier("option"), Some("Alt"));
+        assert_eq!(accelerator_modifier("super"), Some("Super"));
+        assert_eq!(accelerator_modifier("control"), Some("Control"));
+        assert_eq!(accelerator_modifier("hyper"), None);
+    }
+}
+
+/// A canonical modifier in the spelling the StatusNotifier accelerator wants.
+pub fn accelerator_modifier(name: &str) -> Option<&'static str> {
+    match modifier(name)? {
+        "shift" => Some("Shift"),
+        "ctrl" => Some("Control"),
+        "alt" => Some("Alt"),
+        "cmd" => Some("Super"),
+        _ => None,
+    }
+}
+
 /// Rewrite a parsed chord in one fixed spelling, so `ALT+CTRL+T` and
 /// `ctrl+alt+t` are the same key.
 fn canonical(hotkey: &HotKey) -> String {

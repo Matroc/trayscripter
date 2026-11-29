@@ -564,6 +564,10 @@ fn cmd_quote(value: &str) -> String {
     {
         return value.to_string();
     }
+    // `cmd.exe` has no escape for a quote inside a quoted argument: the doubled
+    // form is what a batch file needs, and it is also what a caller cannot rely
+    // on when the line is handed to `cmd /C`. A value that contains one is
+    // refused by the template check rather than mangled here.
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
@@ -1039,21 +1043,26 @@ pub fn environment_line(
     values: &Values,
     quoting: Quoting,
 ) -> Result<String, LaunchError> {
+    // The line is read by the reader the caller names, so each substituted value
+    // is quoted for that reader: a batch body is parsed by `cmd.exe` before bash
+    // ever sees the line, and a value quoted with single quotes carries
+    // `&`/`^`/`%` straight into cmd. AppleScript wraps the whole line, so its
+    // inner quoting is the shell's.
+    let inner = match quoting {
+        Quoting::Cmd => Quoting::Cmd,
+        Quoting::Shell | Quoting::AppleScript | Quoting::Argv => Quoting::Shell,
+    };
     let candidates = split_command(command);
     let line = if candidates.is_empty() {
-        quote(&values.script_file.to_string_lossy(), Quoting::Shell)
+        quote(&values.script_file.to_string_lossy(), inner)
     } else {
         let mut parts = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            parts.push(substitute(
-                candidate,
-                values,
-                Quoting::Shell,
-                Context::Command,
-            )?);
+            parts.push(substitute(candidate, values, inner, Context::Command)?);
         }
         parts.join(" || ")
     };
+    // `||` is the same "or" in both readers: shell and `cmd.exe`.
     Ok(match quoting {
         Quoting::AppleScript => applescript_literal(&line),
         Quoting::Shell | Quoting::Cmd | Quoting::Argv => line,
@@ -1293,5 +1302,108 @@ mod tests {
     /// A flag no run sets: these tests wait for children that must finish.
     fn never() -> std::sync::atomic::AtomicBool {
         std::sync::atomic::AtomicBool::new(false)
+    }
+}
+
+/// What a Windows presentation line does when `cmd.exe` is its reader.
+///
+/// On Windows the batch body is parsed by `cmd.exe` before any interpreter sees
+/// it, so a value quoted for a POSIX shell is not one argument: `<`, `>`, `&`
+/// and `|` split the line and the rest runs as a second command. These tests run
+/// `cmd` itself, which is why they exist only on Windows.
+#[cfg(all(test, windows))]
+mod cmd_line_tests {
+    use super::{environment_line, Quoting, Values};
+    use std::path::{Path, PathBuf};
+
+    fn values<'a>(script_file: &'a Path) -> Values<'a> {
+        Values {
+            plugin: Path::new(r"C:\plugins\weather.1m.sh"),
+            cwd: Path::new(r"C:\plugins"),
+            script_file,
+            script_text: "echo hi\n",
+            args: &[],
+            shebang: "bash",
+            shebang_abs: r"C:\msys64\usr\bin\bash.exe",
+            shebang_raw: "#!/bin/bash",
+            script_body: "echo hi\n",
+            dirs: &[],
+            run: "",
+        }
+    }
+
+    /// `cmd` prints the whole path, so the `&` did not start a second command.
+    #[test]
+    fn a_metacharacter_in_a_path_does_not_split_the_line() {
+        let script = Path::new(r"C:\l\a&b\run 1.cmd");
+        let line = environment_line("cmd /c echo {script}", &values(script), Quoting::Cmd)
+            .expect("a rendered line");
+        assert!(line.contains('"'), "quoted for cmd: {line}");
+        assert!(!line.contains('\''), "not quoted for a POSIX shell: {line}");
+
+        let output = std::process::Command::new("cmd")
+            .args(["/c", &line])
+            .output()
+            .expect("cmd runs on Windows");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("run 1.cmd"),
+            "the whole value reached the command: {stdout}"
+        );
+    }
+
+    /// A `>` in a path redirects output unless the value is quoted: the file
+    /// below would be written by the redirection, not by the program.
+    #[test]
+    fn a_redirect_in_a_path_does_not_create_a_file() {
+        let dir = std::env::temp_dir().join(format!("trayscripter-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        // `>` in the file *name*: unquoted, cmd would write a file elsewhere.
+        let script = dir.join("a>b.cmd");
+        let line = environment_line("cmd /c echo {script}", &values(&script), Quoting::Cmd)
+            .expect("a rendered line");
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", &line])
+            .output()
+            .expect("cmd runs on Windows");
+        let created: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("the directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().is_some_and(|name| name != "a>b.cmd"))
+            .collect();
+        assert!(created.is_empty(), "the redirect wrote {created:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+/// The same template on a POSIX reader keeps one single-quoted word: the
+/// Windows fix must not change what a shell body receives.
+#[cfg(all(test, not(windows)))]
+mod shell_line_tests {
+    use super::{environment_line, Quoting, Values};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_shell_line_is_still_posix_quoted() {
+        let script = Path::new("/l/run 1.sh");
+        let args: Vec<String> = Vec::new();
+        let dirs: Vec<PathBuf> = Vec::new();
+        let values = Values {
+            plugin: Path::new("/p/weather.1m.sh"),
+            cwd: Path::new("/p"),
+            script_file: script,
+            script_text: "",
+            args: &args,
+            shebang: "sh",
+            shebang_abs: "/bin/sh",
+            shebang_raw: "#!/bin/sh",
+            script_body: "",
+            dirs: &dirs,
+            run: "",
+        };
+        let line =
+            environment_line("sh {script}", &values, Quoting::Shell).expect("a rendered line");
+        assert!(line.contains('\''), "one shell word: {line}");
     }
 }

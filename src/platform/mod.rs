@@ -21,7 +21,6 @@ pub use imp::default_presentation_command;
 pub use imp::default_presentation_script;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use imp::display_env;
-pub use imp::open_url;
 pub use imp::os_version;
 
 /// The desktop's own notification service, prepared for posting.
@@ -86,7 +85,7 @@ struct DesktopOpener;
 
 impl seams::Opener for DesktopOpener {
     fn open_url(&self, url: &str) -> Result<(), String> {
-        crate::platform::open_url(url)
+        imp::open_url(url)
     }
 }
 

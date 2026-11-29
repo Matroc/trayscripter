@@ -202,12 +202,6 @@ impl MenuEntry {
     }
 }
 
-/// Items every `trayscripter` menu carries: Refresh all, the configuration
-/// window entry, one submenu per plugin and Quit.
-///
-/// The app tray shows them at the top level; every plugin menu nests them in a
-/// `trayscripter` submenu so the management actions are reachable from any
-/// tray icon.
 /// The glyph and colour of a plugin's state in the management menu: an error
 /// for a run that failed, a warning for output the parser had to correct.
 fn status_picture(state: &PluginState, icon_px: f32) -> Option<Picture> {
@@ -232,6 +226,12 @@ fn status_picture(state: &PluginState, icon_px: f32) -> Option<Picture> {
     })
 }
 
+/// Items every `trayscripter` menu carries: Refresh all, the configuration
+/// window entry, one submenu per plugin and Quit.
+///
+/// The app tray shows them at the top level; every plugin menu nests them in a
+/// `trayscripter` submenu so the management actions are reachable from any
+/// tray icon.
 fn trayscripter_items(
     states: &[PluginState],
     disabled: &[DisabledPlugin],
@@ -403,7 +403,7 @@ pub fn model(
     let mut nodes: Vec<MenuNode> = Vec::new();
 
     if !state.plugin.metadata.droptypes.is_empty() {
-        warn_once(format!("droptypes:{}", state.plugin.id), || {
+        crate::logging::warn_once(format!("droptypes:{}", state.plugin.id), || {
             crate::logging::plugin_log(
                 &state.plugin.id,
                 log::Level::Warn,
@@ -679,13 +679,10 @@ fn shortcut_keys(text: Option<&str>) -> Vec<Vec<String>> {
     };
     let mut chord = Vec::new();
     for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        let lower = part.to_ascii_lowercase();
-        chord.push(match lower.as_str() {
-            "ctrl" | "control" => "Control".to_string(),
-            "alt" | "option" => "Alt".to_string(),
-            "shift" => "Shift".to_string(),
-            "cmd" | "command" | "super" | "meta" => "Super".to_string(),
-            _ => part.to_uppercase(),
+        chord.push(match crate::hotkey::accelerator_modifier(part) {
+            Some(modifier) => modifier.to_string(),
+            // The key itself, in the host's spelling.
+            None => part.to_uppercase(),
         });
     }
     if chord.is_empty() {
@@ -908,6 +905,15 @@ pub fn plugin_menu_signature(
     states.len().hash(&mut hasher);
     for state in states {
         state.plugin.name().hash(&mut hasher);
+        // Every menu carries the `trayscripter` submenu, whose icon names each
+        // plugin's state: a failure or a diagnostic elsewhere changes this menu
+        // too, or every other menu keeps a stale badge.
+        state.error().is_some().hash(&mut hasher);
+        state
+            .output
+            .as_ref()
+            .is_none_or(|output| output.diagnostics.is_empty())
+            .hash(&mut hasher);
     }
     for plugin in disabled {
         plugin.name.hash(&mut hasher);
@@ -947,19 +953,6 @@ fn format_stamp(moment: time::OffsetDateTime) -> String {
     match moment.format(&format) {
         Ok(text) => text,
         Err(_) => "unknown".to_string(),
-    }
-}
-
-/// Warnings that must appear once per plugin rather than once per rebuild: a
-/// menu is rebuilt on every refresh, and a plugin must not flood its log.
-fn warn_once(key: String, warning: impl FnOnce()) {
-    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let Ok(mut warned) = WARNED.lock() else {
-        return;
-    };
-    if warned.insert(key) {
-        warning();
     }
 }
 
@@ -1140,10 +1133,11 @@ mod tests {
 
     #[test]
     fn last_updated_is_an_absolute_stamp() {
-        let mut state = PluginState::new(
-            crate::plugin::fixture_plugin("/tmp/p.1m.sh", std::path::Path::new("/tmp"), None),
-            true,
-        );
+        let mut state = PluginState::new(crate::plugin::fixture_plugin(
+            "/tmp/p.1m.sh",
+            std::path::Path::new("/tmp"),
+            None,
+        ));
         assert_eq!(last_updated_text(&state), "never");
         state.last_run = Some(crate::scheduler::LastRun {
             reason: crate::scheduler::RefreshReason::Manual,

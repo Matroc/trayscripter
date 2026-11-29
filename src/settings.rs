@@ -103,8 +103,8 @@ mod tests {
             "confirm-source",
             "resolve_confirmation",
             "plugin_name",
-            "confirm-always",
-            "refresh_env_allowed",
+            "confirm-remember",
+            "url_rules",
             "state.confirmId",
         ] {
             assert!(JS.contains(needle), "{needle} is missing");

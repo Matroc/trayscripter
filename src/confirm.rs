@@ -17,9 +17,24 @@ pub const PENDING_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationKind {
+    /// `addplugin`: installs code, and never remembers an answer.
     Install,
+    /// `setephemeralplugin`.
     Ephemeral,
+    /// `refreshplugin` carrying variables.
     Variables,
+    /// `refreshplugin` without variables.
+    Run,
+    /// `enableplugin`.
+    Enable,
+    /// `disableplugin`.
+    Disable,
+    /// `toggleplugin`.
+    Toggle,
+    /// `refreshallplugins`.
+    RefreshAll,
+    /// `notify`.
+    Notify,
 }
 
 /// What a file in a package is: text the prompt can show, a picture it can
@@ -58,6 +73,14 @@ pub struct FilePreview {
 pub struct ConfirmationSummary {
     pub id: u64,
     pub kind: ConfirmationKind,
+    /// What the link wants to do, in one sentence: the prompt's headline.
+    #[serde(default)]
+    pub intent: String,
+    /// Whether the reader may answer "always" for this kind. False for an
+    /// install: the name does not exist yet, so a remembered answer would be
+    /// about something else.
+    #[serde(default)]
+    pub rememberable: bool,
     /// The file name that will be created (not for `Variables`).
     pub name: String,
     /// The plugin whose run the variables affect (`Variables` only).

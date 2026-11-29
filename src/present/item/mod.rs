@@ -72,3 +72,132 @@ mod sni;
 
 #[cfg(target_os = "linux")]
 pub(crate) use sni::Items as PlatformItems;
+
+/// A recorder in place of the toolkit: what each item was told, for a test that
+/// drives `Presentation` with no session and no status-notifier host.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fake {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Everything one item was told to do.
+    #[derive(Debug, Default)]
+    pub struct ItemState {
+        pub visible: bool,
+        pub installed: usize,
+        pub withdrawn: usize,
+        pub click_policy: Option<(bool, bool)>,
+        pub updates: usize,
+        /// The row the item would draw: the same `tray::row_for` the real
+        /// backends use, so a test reads the text and picture, not a blank.
+        pub text: Option<String>,
+        pub has_picture: bool,
+    }
+
+    pub type Shared = Arc<Mutex<ItemState>>;
+
+    pub struct FakeItem {
+        state: Shared,
+    }
+
+    impl Item for FakeItem {
+        fn rect(&self) -> Option<crate::tray::Rect> {
+            None
+        }
+
+        fn visible(&self) -> bool {
+            self.state
+                .lock()
+                .map(|state| state.visible)
+                .unwrap_or(false)
+        }
+
+        fn set_visible(&self, visible: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.visible = visible;
+            }
+        }
+
+        fn show_menu(&self) {}
+
+        fn set_menu(&self, menu: Option<menu::BuiltMenu>) {
+            if let Ok(mut state) = self.state.lock() {
+                if menu.is_some() {
+                    state.installed += 1;
+                } else {
+                    state.withdrawn += 1;
+                }
+            }
+        }
+
+        fn set_click_policy(&self, left: bool, right: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.click_policy = Some((left, right));
+            }
+        }
+
+        fn update(&self, state: &PluginState, theme: Theme, scale: f32, compact: bool) {
+            let row = state
+                .current_header()
+                .map(|line| crate::tray::row_for(line, state, theme, scale, compact));
+            if let Ok(mut record) = self.state.lock() {
+                record.updates += 1;
+                record.text = row.as_ref().map(|row| row.text.label.clone());
+                record.has_picture = row.as_ref().is_some_and(|row| row.picture.is_some());
+                // The real backends show an item only while it has something to
+                // draw; the recorder keeps that rule.
+                record.visible = row.is_some();
+            }
+        }
+    }
+
+    /// Every item the presentation created, in creation order.
+    #[derive(Default)]
+    pub struct Log {
+        pub items: Vec<Shared>,
+        pub app: Option<Shared>,
+    }
+
+    /// An `ItemHost` that records instead of drawing.
+    #[derive(Default, Clone)]
+    pub struct FakeHost {
+        pub log: std::sync::Arc<Mutex<Log>>,
+    }
+
+    impl FakeHost {
+        fn record(&self) -> Shared {
+            let state: Shared = Arc::default();
+            if let Ok(mut log) = self.log.lock() {
+                log.items.push(Arc::clone(&state));
+            }
+            state
+        }
+    }
+
+    impl ItemHost for FakeHost {
+        fn create(
+            &mut self,
+            _request: ItemRequest<'_>,
+            _menu: menu::BuiltMenu,
+        ) -> Option<Box<dyn Item>> {
+            Some(Box::new(FakeItem {
+                state: self.record(),
+            }))
+        }
+
+        fn create_app(
+            &mut self,
+            _theme: Theme,
+            _scale: f32,
+            _menu: menu::BuiltMenu,
+            _events: &Sink,
+            _activate: &Activate,
+        ) -> Option<Box<dyn Item>> {
+            let state: Shared = Arc::default();
+            if let Ok(mut log) = self.log.lock() {
+                log.app = Some(Arc::clone(&state));
+            }
+            Some(Box::new(FakeItem { state }))
+        }
+    }
+}

@@ -737,8 +737,32 @@ fn palette_color(index: u16) -> Option<String> {
     }
 }
 
-/// Markdown emphasis inside one text run: `**bold**`, `*italic*` and `` `code` ``.
-/// A marker without a partner is dropped, as the plain-text pipeline does.
+/// Whether a closing `marker` for an emphasis run is ahead.
+///
+/// A closer must follow text (not a space) and, for `_`, must not be inside a
+/// word. Markers without one are kept as text rather than dropped.
+fn has_closer(chars: &[char], from: usize, marker: char, doubled: bool) -> bool {
+    let mut position = from;
+    while position < chars.len() {
+        // A single marker is not closed by half of a doubled one, or the `*`
+        // in `2 * 3 and 2 ** 3` would pair with the second character of `**`.
+        let paired = chars.get(position + 1) == Some(&marker)
+            || (position > 0 && chars[position - 1] == marker);
+        let found = chars[position] == marker
+            && position > 0
+            && !chars[position - 1].is_whitespace()
+            && (doubled || !paired)
+            && (marker != '_' || !chars.get(position + 1).is_some_and(|c| c.is_alphanumeric()));
+        if found && (!doubled || chars.get(position + 1) == Some(&marker)) {
+            return true;
+        }
+        position += 1;
+    }
+    false
+}
+
+/// Markdown emphasis inside one text run: `**bold**`, `*italic*`, `_italic_` and
+/// `` `code` ``. A marker without a closer in the same run is text, not a deletion.
 fn markdown_spans(span: Span) -> Vec<Span> {
     let (text, color, was_code, base_bold, base_italic, base_underline) = match span {
         Span::Text {
@@ -801,17 +825,36 @@ fn markdown_spans(span: Span) -> Vec<Span> {
             index += 1;
             continue;
         }
-        if c == '*' {
-            if chars.get(index + 1) == Some(&'*') {
-                let opening = chars[index + 2..].windows(2).any(|pair| pair == ['*', '*']);
-                flush!();
-                bold = opening && !bold;
+        if c == '*' || c == '_' {
+            if c == '*' && chars.get(index + 1) == Some(&'*') {
+                if bold || has_closer(&chars, index + 2, '*', true) {
+                    flush!();
+                    bold = !bold;
+                } else {
+                    // `2 ** 3`: no partner, so the characters are text.
+                    buffer.push_str("**");
+                }
                 index += 2;
                 continue;
             }
-            let opening = chars[index + 1..].contains(&'*');
-            flush!();
-            italic = opening && !italic;
+            // An underscore inside a word is part of the word: `plugin_name`
+            // must not turn `name` italic.
+            let intraword = c == '_' && index > 0 && chars[index - 1].is_alphanumeric();
+            if italic {
+                // Any marker closes the run; the intraword rule governs only
+                // where one may start, or `_ital_` could never end.
+                flush!();
+                italic = false;
+                index += 1;
+                continue;
+            }
+            if !intraword && has_closer(&chars, index + 1, c, false) {
+                flush!();
+                italic = true;
+                index += 1;
+                continue;
+            }
+            buffer.push(c);
             index += 1;
             continue;
         }
@@ -1034,6 +1077,42 @@ mod tests {
         assert!(spans
             .iter()
             .any(|span| matches!(span, Span::Text { text, italic: true, .. } if text == "italic")));
+    }
+
+    /// A marker with no partner is text, not a deletion: `2 * 3` is a
+    /// multiplication, and the reference promises the marker stays visible.
+    #[test]
+    fn unmatched_markers_stay_in_the_text() {
+        let out = parse_output("2 * 3 and 2 ** 3 | md=true");
+        let title: String = out.header[0]
+            .spans
+            .iter()
+            .map(|span| match span {
+                Span::Text { text, .. } => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(title, "2 * 3 and 2 ** 3");
+    }
+
+    /// `_italic_` is documented, and an underscore inside a word is not a
+    /// marker: `plugin_name` is a name.
+    #[test]
+    fn an_underscore_italicises_only_between_words() {
+        let out = parse_output("_ital_ and plugin_name | md=true");
+        assert!(out.header[0].spans.iter().any(|span| matches!(
+            span,
+            Span::Text { text, italic: true, .. } if text == "ital"
+        )));
+        let title: String = out.header[0]
+            .spans
+            .iter()
+            .map(|span| match span {
+                Span::Text { text, italic, .. } if !italic => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert!(title.contains("plugin_name"), "{title}");
     }
 
     #[test]

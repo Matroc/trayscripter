@@ -83,3 +83,68 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// The permissions these paths are created with, and the symlink refusal that
+/// keeps a predictable file name from becoming a write into someone's file.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("trayscripter-fsutil-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A directory this process creates is private, and one that already exists
+    /// keeps the mode its owner chose (only a warning is logged).
+    #[test]
+    fn a_created_directory_is_private() {
+        let root = temp("dir");
+        create_private_dir(&root).expect("the directory is created");
+        let mode = std::fs::metadata(&root).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700, "only the owner may write or read it");
+        // An existing 755 directory is left alone, not re-chmoded.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&root).expect("an existing directory is accepted");
+        let mode = std::fs::metadata(&root).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the owner's mode is respected");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A private file is written owner-only and replaced whole; a symlink at
+    /// the same name is refused rather than followed.
+    #[test]
+    fn a_private_file_refuses_a_symlink() {
+        let root = temp("file");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("real");
+        write_private(&target, b"one").expect("the first write");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+        let mode = std::fs::metadata(&target).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "only the owner may read it");
+        write_private(&target, b"two").expect("the replacement");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "two",
+            "no tail is left"
+        );
+
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(
+            write_private(&link, b"overwritten").is_err(),
+            "a symlink is refused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep me",
+            "the file the link pointed at is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

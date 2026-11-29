@@ -50,7 +50,7 @@ impl PluginHost {
         let states = plugin::discover(config)
             .into_iter()
             .map(|plugin| {
-                let mut state = PluginState::new(plugin, true);
+                let mut state = PluginState::new(plugin);
                 block_if_broken(&mut state, config);
                 state
             })
@@ -139,7 +139,11 @@ impl PluginHost {
         let Some(state) = self.states.get_mut(index) else {
             return;
         };
-        if !state.enabled {
+        // A plugin whose environment is broken cannot start: the scheduler
+        // already skips it, and a manual refresh must not overwrite the state
+        // that says why.
+        if let Some(environment) = state.blocked() {
+            log::debug!("{} is blocked: {environment}", state.plugin.name());
             return;
         }
         if state.is_running() {
@@ -153,7 +157,7 @@ impl PluginHost {
         state.run_seq = state.run_seq.wrapping_add(1);
         let seq = state.run_seq;
         let id = state.plugin.id.clone();
-        if !self.supervisor.submit(id, seq) {
+        if !self.supervisor.submit(id, seq, reason) {
             // Every slot is busy: the run keeps its sequence and starts when
             // one frees, so its result is still recognised.
             state.queued(seq);
@@ -169,8 +173,11 @@ impl PluginHost {
         let Some(state) = self.states.get_mut(index) else {
             return;
         };
-        if !state.enabled {
-            self.supervisor.finished();
+        let plugin_id = state.plugin.id.clone();
+        if state.blocked().is_some() {
+            // The slot is this run's own; handing it on is the queue's job.
+            self.supervisor.release(&plugin_id, seq);
+            self.start_queued();
             return;
         }
         state.begun(seq);
@@ -265,12 +272,17 @@ impl PluginHost {
         seq: u64,
         now: Instant,
     ) -> Option<usize> {
-        let index = self.current_run(id, seq)?;
-        self.states
-            .get_mut(index)?
-            .apply_result(result, reason, now);
+        // The completion frees its own slot whether or not it is still the run
+        // in flight: a superseded run was cancelled, but it was admitted, and
+        // leaving its slot behind is what used to stop every later run.
+        let index = self.current_run(id, seq);
+        if let Some(index) = index {
+            self.states[index].apply_result(result, reason, now);
+        }
+        self.supervisor
+            .release(&crate::plugin::PluginId::from(id), seq);
         self.start_queued();
-        Some(index)
+        index
     }
 
     /// Hand a freed slot to the next queued run.
@@ -278,14 +290,13 @@ impl PluginHost {
     /// The queued run keeps the sequence it was admitted with, so a result that
     /// arrives for it is applied like any other.
     fn start_queued(&mut self) {
-        while let Some((id, seq)) = self.supervisor.finished() {
+        while let Some((id, seq, reason)) = self.supervisor.take_queued() {
             let Some(index) = self.position(&id) else {
+                // The plugin left between queueing and this slot: the slot is
+                // free again, so try the next one.
+                self.supervisor.release(&id, seq);
                 continue;
             };
-            let reason = self.states[index]
-                .last_run
-                .as_ref()
-                .map_or(RefreshReason::Schedule, |run| run.reason);
             self.launch(index, reason, seq);
             return;
         }
@@ -318,12 +329,14 @@ impl PluginHost {
         cancelled: bool,
         now: Instant,
     ) -> Option<usize> {
-        let index = self.current_run(id, seq)?;
-        self.states
-            .get_mut(index)?
-            .apply_stream_end(status, stderr.to_string(), cancelled, now);
+        let index = self.current_run(id, seq);
+        if let Some(index) = index {
+            self.states[index].apply_stream_end(status, stderr.to_string(), cancelled, now);
+        }
+        self.supervisor
+            .release(&crate::plugin::PluginId::from(id), seq);
         self.start_queued();
-        Some(index)
+        index
     }
 
     /// Apply `refreshDelay`: a refresh that would land sooner than the delay is
@@ -333,12 +346,10 @@ impl PluginHost {
         let Some(state) = self.states.get(index) else {
             return;
         };
-        // A forced refresh on open already resets the timer - but only where
-        // it runs; on Linux `refreshOnOpen` cannot run, so the delay still
-        // applies.
-        if state.plugin.metadata.refresh_on_open
-            && !crate::present::select::capabilities().host_opens_menu
-        {
+        // A forced refresh on open resets the timer on every platform:
+        // `on_menu_opened` starts that run before the menu settles, so a delay
+        // on top of it would postpone the *next* run for nothing.
+        if state.plugin.metadata.refresh_on_open {
             return;
         }
         // A cron occurrence is a fixed point in time and has no interval to cap
@@ -414,7 +425,8 @@ impl PluginHost {
                 }
             }
             state.clear();
-            self.supervisor.forget(&state.plugin.id);
+            // Its run will not report again: free the slot it holds.
+            self.supervisor.release_plugin(&state.plugin.id);
             stopped.push(index);
         }
         stopped
@@ -422,6 +434,9 @@ impl PluginHost {
 
     /// Cancel every run in flight.
     pub fn kill_all(&mut self) {
+        // Every run is cancelled here, so every held slot is free: no
+        // completion will arrive to release them.
+        self.supervisor.release_all();
         for state in &mut self.states {
             state.cancel.store(true, Ordering::SeqCst);
             if let Ok(mut slot) = state.stdin.lock() {
@@ -451,7 +466,7 @@ impl PluginHost {
                 }
             }
             state.clear();
-            self.supervisor.forget(&state.plugin.id);
+            self.supervisor.release_plugin(&state.plugin.id);
             state.run_seq = state.run_seq.wrapping_add(1);
             previous.insert(state.plugin.id.clone(), state);
         }
@@ -462,7 +477,6 @@ impl PluginHost {
             match previous.remove(&plugin.id) {
                 Some(mut state) => {
                     state.set_plugin(plugin);
-                    state.enabled = true;
                     // The environment it runs in may be one that a save just
                     // fixed, or broke: the answer is recomputed, not kept from
                     // the discovery that saw the old configuration.
@@ -470,7 +484,7 @@ impl PluginHost {
                     states.push(state);
                 }
                 None => {
-                    let mut state = PluginState::new(plugin, true);
+                    let mut state = PluginState::new(plugin);
                     block_if_broken(&mut state, &self.config);
                     states.push(state);
                 }

@@ -282,6 +282,31 @@ fn a_package_directory_is_renamed_by_its_name_interval_and_suffix() {
     assert!(target.join("plugin.sh").is_file());
 }
 
+/// The variables file is derived from the entry's name, so a rename has to move
+/// it: leaving it behind loses every value the reader saved, and the plugin it
+/// now belongs to would start from defaults.
+#[test]
+fn a_rename_moves_the_variables_file() {
+    let root = common::temp_dir("lifecycle-rename-vars");
+    let entry = root.join("weather.5m.sh");
+    common::write(&entry, "#!/bin/sh\necho W\n");
+    common::write(
+        &root.join("weather.5m.sh.vars.json"),
+        "{\"CITY\": \"Berlin\"}\n",
+    );
+    let dirs: Vec<std::path::PathBuf> = vec![root.clone()];
+    let target = plugin::apply_edit(&entry, "weather", "15m", true, &dirs).unwrap();
+    assert_eq!(target, root.join("weather.15m.sh"));
+    assert!(
+        !root.join("weather.5m.sh.vars.json").exists(),
+        "the old sidecar went with it"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("weather.15m.sh.vars.json")).unwrap(),
+        "{\"CITY\": \"Berlin\"}\n"
+    );
+}
+
 /// What a plugin directory holds besides plugins is an asset: a picture a row
 /// draws, a document, a lockfile, a helper script. None of them may become a
 /// tray item, which is what a wholesale copy of a demo tree showed.

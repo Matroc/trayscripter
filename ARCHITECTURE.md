@@ -115,6 +115,7 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `metadata.rs` | `<xbar.*>`/`<swiftbar.*>` metadata, variable declarations, vars files. |
 | `plugin.rs` | Discovery, ids, intervals, bundles, ignore rules, add/remove/disable/enable, rename (name, interval and state in one file-name edit), source reading, legacy state migration. |
 | `fsutil.rs` | Private directory/file creation helpers. |
+| `hex.rs` | Lowercase hex for the tokens and tickets that name a request. |
 | `process.rs` | The one way a child starts: process group, pipes, timeout, cancel kill, output caps. |
 | `runner.rs` | What a run is made of: environment, command, timeout policy, output capture. |
 | `stream.rs` | Long-lived child of a streamable plugin, `~~~` framing, stdin slot. |
@@ -145,8 +146,29 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `url.rs` | The `trayscripter://` grammar, the download an `src=` form performs, and the per-platform scheme registration. |
 | `ephemeral.rs` | The directory of scripts `setephemeralplugin` writes, their modes and their expiry. |
 | `notify.rs` | One notification, in the platform's own notifier. On macOS it is posted in-process by `src/notify_macos.m` (compiled into the binary), so the notification carries this app's icon and alert style and its `href` opens on a click; outside an app bundle there is no identity to post from and `osascript` is used instead. |
-| `app.rs` | `UserEvent`, event-loop wiring, `dispatch`, run settling, snapshots, control commands, installs and confirmations, configuration saves. |
-| `control.rs` | Control protocol DTOs, endpoint file, loopback server, UI launcher. |
+| `events.rs` | `UserEvent` and the `Sink` trait behind it: every surface hands work back through a `Shared` sink, so the run loop is one implementation and a test can record the events instead. |
+| `app.rs` | The `App` type: its fields, `new`/`for_test`, accessors, the event-loop handlers (`dispatch`, tray, menu, tick), run settling, and configuration saves. |
+| `app/run.rs` | Starting the tray: the event loop, the control server, the sinks the tray and shortcuts report through, and the platform integrations installed before the first event. |
+| `app/scheme.rs` | The `trayscripter://` pipeline: the access ceiling, the permission decision, the prompt it may need, and every verb. |
+| `app/install.rs` | Installs and confirmations: staged files, the prompt that shows them, the answer, and the writes it performs. |
+| `app/tests.rs` | The app decisions that can be checked without a loop (click policy, name rules, kept mappings). |
+| `exec.rs` | Launch templates: the environment and presentation layers, placeholder rendering and quoting per reader, launcher files, the `ETXTBSY` retry. |
+| `params/mod.rs` | The parameter and metadata-tag catalogue the parser, diagnostics and documentation are generated from. |
+| `package.rs` | Packaged plugins: reading an archive or directory into staged files, entry and name rules. |
+| `permission.rs` | The `trayscripter://` permission model: the access ceiling, remembered exceptions and the decision for one command. |
+| `confirm.rs` | The prompt an external command must answer: its summary, the staged files it previews, and how long it stays open. |
+| `jobs/mod.rs` | The run supervisor: how many runs are in flight, which wait for a slot, and when a plugin's slot is released. |
+| `glob.rs` | Override and `.swiftbarignore` glob patterns. |
+| `autostart.rs` | Starting the tray with the session: an XDG autostart entry, a LaunchAgent, or a per-user `Run` value. |
+| `appicon.rs` | The program's own icon, drawn from the bundled glyph. |
+| `control/mod.rs` | The control module's surface: re-exports, so a caller writes `control::…`. |
+| `control/protocol.rs` | The wire: request and response DTOs, the endpoint file's contents, tokens, tickets and the scope a request is admitted under. |
+| `control/http.rs` | One connection in either dialect: an HTTP request from the page, or the one JSON line the tooling sends. |
+| `control/server.rs` | The listener, its connection budget, and the endpoint file. |
+| `control/snapshot.rs` | The page's snapshot builder and the bounds it applies; it takes its inputs, so the DTO can be built without an `App`. |
+| `control/service.rs` | `App::handle_control`: one arm per request, the control surface in one file. Takes `Option<&EventLoopWindowTarget>`: `None` is a test, and the arms that would open a window say so instead. |
+| `control/windows.rs` | The configuration and menu processes: launching, publishing, signalling, X display and authority. |
+| `control/log_history.rs` | Earlier runs of the log, bounded and tailed for the page. |
 | `logging.rs` | `log` backend, central append-only log file, session ring buffer, plugin-scoped records. |
 | `terminal.rs` | Action script generation and terminal command templates. |
 | `settings.rs` | Configuration page: the HTML shell, its stylesheet and script, the form's field list, the per-plugin views (status form, output with diagnostics, source) and the one-second poll. |
@@ -225,7 +247,7 @@ The title text pipeline runs in this order:
 
 A body item with no action and no children is rendered disabled. Callers use `model::has_action`.
 
-`Output.diagnostics` carries parser warnings with 1-based line numbers in the original stdout: header lines count from 1, body lines continue after the `---` line (`split_index + 2 + body_offset`). The parsed result is unchanged by a diagnostic. Reported cases are `parameter {key:?} has no '='`, `empty parameter key`, `unterminated quoted value for {key:?}`, `length is not an integer: {value}`, `length must not be negative: {value}`, and `body indentation jumps from level {previous} to {level}` (previous starts at 0). Output without `---` is valid and produces no diagnostics.
+`Output.diagnostics` carries parser warnings with 1-based line numbers in the original stdout: header lines count from 1, body lines continue after the `---` line (`split_index + 2 + body_offset`). The parsed result is unchanged by a diagnostic. Reported cases are `parameter {key:?} has no '='`, `empty parameter key`, `unterminated quoted value for {key:?}`, `length is not an integer: {value}`, `length must not be negative: {value}`, `body indentation jumps from level {previous} to {level}` (previous starts at 0), `sfconfig: {reason}` (a gradient the renderer cannot use), `sfvalue is not a number: {value}`, `sfimage: {token:?} has no glyph`, `width and height size an image together` (one edge alone), `{width|height} is not a pixel count from 1 to 1024`, and `sfsize is not a positive number of pixels`. A render hint is reported here rather than at menu-build time, so a value the page cannot draw is visible in the plugin's own output. Output without `---` is valid and produces no diagnostics.
 
 ## 9. Plugin execution
 
@@ -291,6 +313,24 @@ Refresh reasons: `FirstLaunch` at startup, `Schedule` from the timer, `Manual` f
 
 A manual refresh or a schedule tick while a plugin is running cancels and kills the current child through the child slot and starts the new run.
 
+**Runs in flight.** At most `jobs::MAX_RUNS` (4) runs are admitted at once. A run that finds
+every slot taken is queued with the reason it was asked for, and starts with that reason when
+a slot frees; a queued run whose plugin disappeared by then is dropped. A slot is keyed by
+`(plugin, sequence)`, so a run that a new refresh superseded frees its own slot and can never
+release the newer run's.
+
+**Blocked plugins.** A plugin whose configured environment cannot be resolved — an unknown
+`environment` name, or a template the audit rejects — is `PluginState::blocked`: the sentence
+is shown in its menu and on its Status tab, the scheduler starts nothing for it, and a manual
+refresh returns before overwriting that state. A reload re-evaluates the environment, so a
+fixed configuration unblocks the plugin without a restart.
+
+**Disabled plugins.** Disabling renames the file with a `.disabled` suffix and enabling removes
+it, so `plugin::discover` never lists a disabled plugin and every discovered plugin is
+enabled. The page and the management menu read `plugin::discover_disabled`, which scans the
+same roots one level deep with the same ignore rules, and marks a mapping whose plugin it does
+not find.
+
 A plugin reload — after add, remove, enable, disable or a configuration save — kills every child, increments every run sequence so late `RunDone` events are ignored, drops all trays and action ids, rediscovers the configured roots, and rebuilds the trays. A plugin that still exists keeps its output, error, run history and header index; a new plugin starts empty. Every plugin then starts a `Manual` run.
 
 After `RunDone` the output or error is stored, the output is parsed, and the tray and menu are updated. `PluginState.last_run` keeps the raw stdout and stderr, exit status, timeout and truncation flags, the refresh reason and the finish time in Unix epoch milliseconds; `last_updated` and `next_due` stay `Instant` values and are converted to wall-clock milliseconds only when a snapshot is taken.
@@ -301,7 +341,7 @@ The event loop runs a 1-second tick thread for due plugins and uses `ControlFlow
 
 ## 11. Tray rendering
 
-There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. A plugin whose last run failed has no item at all: `Tray::update` hides it instead of drawing an error glyph, so a session where nothing runs successfully shows the app-level tray and nothing else, and the failure is reported where it can be acted on — the `Plugins` submenu and the configuration window. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes the same application items as the `trayscripter` submenu of a plugin menu. Its status icon is the app icon alone (`src/appicon.rs`) — no title text on macOS and no text in the Linux/Windows pixmap — with the tooltip `trayscripter`.
+There is one `TrayIcon` per plugin, built with the plugin id, a tooltip and a menu. A plugin whose last run failed has no item at all: `present::Presentation::update_tray` hides it instead of drawing an error glyph, so a session where nothing runs successfully shows the app-level tray and nothing else, and the failure is reported where it can be acted on — the `Plugins` submenu and the configuration window. An additional app-level tray is shown when no plugin tray is visible, or always when `always_show_app_tray` is set; it exposes the same application items as the `trayscripter` submenu of a plugin menu. Its status icon is the app icon alone (`src/appicon.rs`) — no title text on macOS and no text in the Linux/Windows pixmap — with the tooltip `trayscripter`.
 
 The current header line is `header[header_index % header.len()]`. An empty header or empty output hides the tray icon.
 
@@ -309,7 +349,8 @@ On macOS the tray uses the native title: `set_title(Some(text_with_symbol_tokens
 
 On Linux and Windows the whole header line is rasterised into one RGBA icon; no title text is set. Leading and inline symbols, filled symbols, and `image=`/`templateImage=` are drawn into the pixmap. A line with no visible content hides the tray.
 
-The tooltip is `tooltip`, else the metadata title when non-empty, else the plugin name. A failed run has no icon and no tooltip: the item is invisible until a run succeeds (`tray::update`).
+The tooltip is `tooltip`, else the metadata title when non-empty, else the plugin name. A failed run has no icon and no tooltip: the item is invisible until a run succeeds
+(`present::Presentation::update_tray`).
 
 Pixmap parameters:
 
@@ -324,7 +365,7 @@ Pixmap parameters:
 
 ## 12. Native menus and actions
 
-Menu construction is split in two. `menu::model` / `menu::app_model` decide what the menu contains and return a `MenuModel`: plain nodes with text, id, enabled/checked flags, an already-decoded icon image and accelerator, plus the id-to-action map. `to_native` turns that model into `muda` widgets. The split exists because `muda` may only create menus on the main thread on macOS: the model is pure data, so menu tests run on any thread of any platform, and the conversion happens where the event loop runs. A fresh `Menu` is installed when its content changed: on the click that is about to present it (macOS, Windows), or immediately (Linux).
+Menu construction is split in two. `menu::model` / `menu::app_model` (both in `src/menu/mod.rs`) decide what the menu contains and return a `MenuModel`: plain nodes with text, id, enabled/checked flags, an already-decoded icon image and accelerator, plus the id-to-action map. `to_native` turns that model into `muda` widgets. The split exists because `muda` may only create menus on the main thread on macOS: the model is pure data, so menu tests run on any thread of any platform, and the conversion happens where the event loop runs. A fresh `Menu` is installed when its content changed: on the click that is about to present it (macOS, Windows), or immediately (Linux).
 
 Menu order:
 
@@ -338,17 +379,18 @@ The application items are shared by every menu. `menu::trayscripter_items` build
 
 `Settings` opens the configuration window on the `Settings` tab (`open_settings_window_at(target, None, Some("settings"))`), not on the plugin list.
 
-The `Plugins` submenu lists one submenu per enabled plugin — `Refresh`, `Settings…` when the control server is running, and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. A plugin's own submenu row carries its state: a red `x-circle` when the last run failed, an amber `warning-circle` when its output produced parser diagnostics, and no icon otherwise (`menu::status_icon`; a native Linux menu has no row icons, so there the state is the configuration window's to show). `Settings…` opens the window on that plugin's page. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations.
+The `Plugins` submenu lists one submenu per enabled plugin — `Refresh`, `Settings…` when the control server is running, and `Disable {name}` unless `hideDisablePlugin` — then, after a separator, one `Enable {name}` row per disabled plugin. A plugin's own submenu row carries its state: a red `x-circle` when the last run failed, an amber `warning-circle` when its output produced parser diagnostics, and no icon otherwise (`menu::status_picture`; a native Linux menu has no row icons, so there the state is the configuration window's to show). `Settings…` opens the window on that plugin's page. Neither list repeats the application items, so there is no recursion. `Disable {name}` renames the plugin file to `<name>.disabled` and reloads; `Enable {name}` strips the suffix and reloads; the window performs the same two operations.
 
 The disabled list is discovered once at startup, on every reload and on the five-second cycle tick, and cached in `App`, so building menus and answering snapshots never walks the plugin directories.
 
 Actions for the application items keep stable ids across menus (`app:refresh`, `app:manage`, `app:quit`, `app:refresh:{index}`, `app:disable:{index}`, `app:enable:{path}`), so a menu built for one plugin can drive every plugin.
 
-Menu updates are lazy where the platform allows it. On macOS and Windows the app presents menus itself: `tray::PRESENT_MENUS_OURSELVES` disables the platform's own menu-on-click, the click handler installs the pending content and then calls `TrayIcon::show_menu` (`show_plugin_menu`, `show_app_menu`). A run completion, theme change, disabled-list change or configuration reload therefore only *marks* a menu stale, and the installed menu is replaced at most once per click, from the handler that is about to present it — a menu is never replaced while it is open, without needing to know whether it is. `refreshOnOpen` presents the menu from the run handler and applies the pending content first.
+Menu updates are lazy where the platform allows it. On macOS and Windows the app presents menus itself: `tray::PRESENT_MENUS_OURSELVES` disables the platform's own menu-on-click, the click handler installs the pending content and then calls the item's `show_menu`
+(`present::Presentation::present_menu`, `show_app_menu`). A run completion, theme change, disabled-list change or configuration reload therefore only *marks* a menu stale, and the installed menu is replaced at most once per click, from the handler that is about to present it — a menu is never replaced while it is open, without needing to know whether it is. `refreshOnOpen` presents the menu from the run handler and applies the pending content first.
 
 On Linux the host (the StatusNotifier host) owns presentation: the item itself is ours (`tray/sni.rs`), so `PRESENT_MENUS_OURSELVES` is false there and changes are installed immediately; a host that supports `AboutToShow` reports the open through `menu_about_to_show`, which is handled as a click. There is no popup in our process to replace: `set_menu` swaps a snapshot handle and ksni emits `com.canonical.dbusmenu.LayoutUpdated`, which the host's `DbusmenuGtkMenu` applies to its live menu (waybar 0.9.24 creates the menu once and never rebuilds it). Refreshing therefore updates an open menu in place rather than dismissing it; whether a structural change is relaid out or the popup is dismissed is host and GTK-version behaviour. `refreshDelay` remains useful there to keep the content stable while it is read.
 
-Signatures avoid needless work in both modes: `App::app_menu_signature` covers the plugin set, their names and enabled flags, the disabled list, `always_show_app_tray` and whether the control server exists — no clock. `menu::plugin_menu_signature` covers theme, the plugin's parsed output, error, metadata flags, the rendered `Last updated` stamp and the shared application items. A click that finds no change installs nothing.
+Signatures avoid needless work in both modes: `present::Presentation::app_menu_signature` covers the plugin set, their names and enabled flags, the disabled list, `always_show_app_tray` and whether the control server exists — no clock. `menu::plugin_menu_signature` covers theme, the plugin's parsed output, error, metadata flags, the rendered `Last updated` stamp and the shared application items. A click that finds no change installs nothing.
 
 `Last updated` shows a fixed wall-clock time (`HH:MM:SS` in the user's timezone) taken from `last_run.finished_ms` rather than a relative age. An age would change on every tick and force periodic menu replacement; a stamp stays true without one. The configuration window shows relative ages live in the plugin `Status` tab. No menu currently carries time-relative content, so nothing on a timer closes a menu.
 
@@ -531,7 +573,7 @@ environment. `action_uses_environment` gives `bash=` actions the plugin's
 environment; when it is false, `action_command` and `action_script` are used,
 and a blank field inherits the environment's.
 
-The placeholder vocabulary is per layer, and the layer decides what a name means: a command template knows the body file it starts — `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}` and `{script_text}` (the body itself, for a command that carries it elsewhere, e.g. `ssh host sh -c {script_text}`) — plus `{cwd}`, `{cwd_posix}` and `{path}`; a body template knows the plugin — `{plugin}`, `{plugin_dir}`, `{plugin_name}`, `{plugin_posix}` — plus `{args}`, `{cwd}`, `{path}`, `{shebang}`, `{shebang_abs}`, `{shebang_raw}`, `{command}` (the rendered `{shebang} {plugin} {args}`) and `{script_body}` (the plugin's own text, up to 1 MiB, read only for a body that asks for it); a presentation body knows `{run}`. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
+The placeholder vocabulary is per layer, and the layer decides what a name means: a command template knows the body file it starts — `{script}`, `{script_dir}`, `{script_name}`, `{script_posix}` and `{script_text}` (the body itself, for a command that carries it elsewhere, e.g. `ssh host sh -c {script_text}`) — plus `{cwd}`, `{cwd_posix}` and `{path}`; a body template knows the plugin — `{plugin}`, `{plugin_dir}`, `{plugin_name}`, `{plugin_rel}` (the plugin inside `{cwd}`, which is how a container reaches it), `{plugin_posix}` — plus `{args}`, `{cwd}`, `{path}`, `{shebang}`, `{shebang_abs}`, `{shebang_raw}`, `{command}` (the rendered `{shebang} {plugin} {args}`) and `{script_body}` (the plugin's own text, up to 1 MiB, read only for a body that asks for it); a presentation body knows `{run}`. `:raw` inserts a value with no quoting layer and `:slash` writes a path's `\` as `/`; both may be combined. `validate_templates` refuses an unknown name, an unknown modifier, a placeholder from the other layer, and a `presentation_command` without `{launcher}`; `normalize` replaces a template that fails with the platform default so one typo cannot fail every run, and the settings window reports the error instead of saving it.
 
 `Config::write_to` edits the document instead of regenerating it. The file is parsed as a `toml_edit::DocumentMut`, a fresh document is merged in, and every item that already says the same thing keeps its text, its spacing and its comment — `[plugin_environments]` and `[plugin_environments] = {}` count as the same setting, so a table form is not rewritten into an inline one. An `[[environments]]` or `[[overrides]]` array that changed is written fresh, because an array of tables has no identity to match entries by, so comments inside those entries are dropped. A key absent from the file is added at the end. The temporary file is named per write (target name, process id, counter) and renamed into place, because two saves into one directory at the same moment must not share a path.
 
@@ -551,7 +593,7 @@ Launchers are written to `dirs::cache_dir()/trayscripter/run`, one per spawn, mo
 
 The settings window's presets are UI-only data: a label, the platforms it applies to, and the fields it fills. Nothing in the program reads them, so a new preset is a row in the page and a named environment later needs no new mechanism — only a table of environments and a name on the plugin.
 
-The configuration window saves through the tray process, which validates the submitted templates (before normalisation, so a typo is reported rather than repaired), normalises the rest of the `Config`, rejects an invalid `log_level`, `menu_renderer`, `menu_surface` or `menu_shadow`, keeps the command-line plugin directories authoritative, and writes `.config.toml.tmp` before renaming. A failed validation or write leaves both the active configuration and the file unchanged.
+The configuration window saves through the tray process, which validates the submitted templates (before normalisation, so a typo is reported rather than repaired), normalises the rest of the `Config`, rejects an invalid `log_level`, `menu_renderer`, `menu_surface` or `menu_shadow`, keeps the command-line plugin directories authoritative, and writes a per-write temporary file in the target directory before renaming. A failed validation or write leaves both the active configuration and the file unchanged.
 
 Data locations: per-plugin data and the UI endpoint under the application data root (`dirs::data_dir()`, or `dirs::data_local_dir()` on Windows), cache under `dirs::cache_dir()`, vars at `<entry>.vars.json` or `<bundle>.vars.json`, and launch scripts under `dirs::cache_dir()/trayscripter/run/` (one per spawn, pruned after ten minutes).
 
