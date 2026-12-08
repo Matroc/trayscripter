@@ -168,6 +168,7 @@ fn run(args: &cli::Args, config: &config::Config) -> Result<()> {
         };
     }
     if args.dump.is_some()
+        || args.dump_docs
         || args.render_tray.is_some()
         || args.render_menu.is_some()
         || args.render_settings

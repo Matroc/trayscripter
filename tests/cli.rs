@@ -187,3 +187,56 @@ fn register_scheme_cannot_be_mixed_with_a_tray_command() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// `--dump-docs` is a one-shot like `--dump`: it prints the two regions and
+/// exits. Left out of the one-shot list it printed them and then started the
+/// tray, which aborts without a display and hangs on one.
+#[test]
+fn dump_docs_prints_the_regions_and_exits() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = command()
+        .arg("--dump-docs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary starts");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child can be polled") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("--dump-docs did not exit: it started the tray");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().expect("the output is readable");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        status.success(),
+        "{status:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("<!-- generated:params -->"), "{stdout}");
+    assert!(stdout.contains("<!-- /generated:tags -->"), "{stdout}");
+}
+
+/// A tray needs a display; without one the start is refused with a sentence
+/// naming the variables, not a GTK abort inside `tao`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_tray_refuses_to_start_without_a_display() {
+    let output = command()
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no display"), "{stderr}");
+    assert!(stderr.contains("WAYLAND_DISPLAY"), "{stderr}");
+    assert!(stderr.contains("DISPLAY"), "{stderr}");
+}

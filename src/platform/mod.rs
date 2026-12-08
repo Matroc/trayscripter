@@ -197,3 +197,47 @@ pub fn hide_console(command: &mut std::process::Command) {
         let _ = command;
     }
 }
+
+/// Why the tray cannot start here, when the session offers nowhere to draw it.
+///
+/// `tao` aborts inside GTK with a library message when neither variable is set,
+/// which is what a tray started from `ssh`, a container or a cron job meets.
+/// Only the environment counts: `display_env` discovers sockets for *child*
+/// processes, and this process cannot borrow that discovery for its own toolkit.
+pub fn display_refusal(wayland: Option<&str>, x11: Option<&str>) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let named = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+        if named(wayland) || named(x11) {
+            return None;
+        }
+        Some(
+            "no display: set WAYLAND_DISPLAY or DISPLAY, or start trayscripter from the desktop session that owns the tray",
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (wayland, x11);
+        None
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::display_refusal;
+
+    /// A tray needs a display, and the sentence names the two variables that
+    /// give it one: `tao` otherwise aborts inside GTK with a library message.
+    #[test]
+    fn a_missing_display_is_refused_by_name() {
+        let message = display_refusal(None, None).expect("no display is a refusal");
+        assert!(message.contains("WAYLAND_DISPLAY"), "{message}");
+        assert!(message.contains("DISPLAY"), "{message}");
+        // A variable that is set to nothing is not a display.
+        assert!(display_refusal(Some(""), Some("  ")).is_some());
+        // Either one is enough.
+        assert!(display_refusal(Some("wayland-0"), None).is_none());
+        assert!(display_refusal(None, Some(":0")).is_none());
+        assert!(display_refusal(Some("wayland-0"), Some(":0")).is_none());
+    }
+}

@@ -25,6 +25,14 @@ pub fn run(
     config_path: Option<PathBuf>,
     plugin_dir_override: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
+    // A tray needs somewhere to draw. Without either variable `tao` aborts
+    // inside GTK with a library message; say what is missing before the loop is
+    // built, in the words the person can act on.
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    if let Some(message) = crate::platform::display_refusal(wayland.as_deref(), x11.as_deref()) {
+        anyhow::bail!("{message}");
+    }
     // The renderer mitigation is an environment variable the engine's driver
     // reads when the first webview starts: the tray hosts `webview=true`
     // documents itself, so it needs the same protection the menu and settings

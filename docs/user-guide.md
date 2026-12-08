@@ -374,6 +374,10 @@ Every flag is in `USAGE` (`src/cli.rs`). Output commands are mutually exclusive,
 
 Check `url_access` first: the handler is registered only while the level is `all`, and `off` refuses a menu row's `href` too. At a level that allows it, the problem is usually the browser. Firefox resolves a scheme through GIO; Chromium and Brave hand it to `xdg-open`, which consults desktop entries only when `DISPLAY` or `WAYLAND_DISPLAY` is set and, on an `xdg-utils` older than 1.2, cannot resolve `x-scheme-handler/*` at all. Run `xdg-open '<url>'` in a terminal to see which of the two is missing, and click the URL as a link rather than typing it: a typed URL is not a protocol invocation in every Chromium build. On macOS the link must reach the running copy, which is why the app bundle is what LaunchServices activates; a tray started from the bare binary is a different process (`README.md`, macOS section).
 
+### The tray does not start
+
+`trayscripter` with no `DISPLAY` and no `WAYLAND_DISPLAY` exits 1 with `no display: set WAYLAND_DISPLAY or DISPLAY, or start trayscripter from the desktop session that owns the tray`. That is what a start from `ssh`, a container or a cron job looks like: the tray needs the session's display, and it cannot borrow one from a socket the way a child window can. Start it from the session itself — the autostart entry does — or export the variable the session uses before starting it.
+
 ### A plugin shows nothing
 
 Run `trayscripter --dump path/to/plugin.1m.sh`. It prints the parsed header, menu and diagnostics, and the exit status of the run, so an empty output, a failing script and a parse problem look different. Check next that the file name carries a usable interval, that the script is executable (or that `auto_chmod` is on), and that its environment can find the tools it calls. A plugin whose `<swiftbar.schedule>` is invalid has its rejected entries listed in the **Status** tab.
