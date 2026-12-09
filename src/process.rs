@@ -164,8 +164,19 @@ impl Running {
         if let Some(error) = &exit.error {
             log::warn!("process {}: waiting for it failed: {error}", self.pid);
         }
+        // Both pipes share one budget, so they are drained side by side: one
+        // after the other would spend the grace twice, and a descendant that
+        // holds both open — which every descendant does — would hold the run
+        // for a second instead of half of one.
+        let stderr = std::thread::spawn(move || drain_pipe(readers.stderr, STDERR_CAP, KILL_GRACE));
         let stdout = drain_pipe(readers.stdout, STDOUT_CAP, KILL_GRACE);
-        let stderr = drain_pipe(readers.stderr, STDERR_CAP, KILL_GRACE);
+        let stderr = stderr.join().unwrap_or(Drained {
+            // A drain that failed leaves its pipe unread: treat it as held, so
+            // the process group is killed rather than left writing.
+            data: Vec::new(),
+            truncated: false,
+            detached: true,
+        });
         if stdout.detached || stderr.detached {
             // A pipe that does not reach end-of-file is held by a descendant:
             // the group kill above did not happen, so do it now.
