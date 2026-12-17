@@ -51,7 +51,7 @@ jobs:
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
       - name: Version
@@ -130,11 +130,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/smoke"
-          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+          # Git Bash hands out a Windows path (`D:\a\_temp`); `tar` only opens
+          # the POSIX form.
+          smoke="$(cygpath -u "$RUNNER_TEMP")/smoke"
+          mkdir -p "$smoke"
+          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$smoke"
           # The release build carries `windows_subsystem = "windows"`, so it has
           # no console and prints nothing; only the exit code is observable.
-          if "$RUNNER_TEMP/smoke/trayscripter.exe" --version; then
+          if "$smoke/trayscripter.exe" --version; then
             echo "the packaged binary starts"
           else
             echo "the packaged binary does not start" >&2
@@ -142,7 +145,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-${{ matrix.target }}
           path: trayscripter-${{ matrix.target }}.tar.gz
@@ -153,7 +156,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
       - name: Version
@@ -165,7 +168,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: nightly-*
           merge-multiple: true
@@ -175,7 +178,7 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           # One rolling page. The tag stays where it was first created; the
           # assets and this body name the commit they came from, and every run
