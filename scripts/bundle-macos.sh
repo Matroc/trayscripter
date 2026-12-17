@@ -18,13 +18,18 @@ if [ ! -f "$binary" ]; then
   echo "bundle-macos.sh: no binary at $binary" >&2
   exit 1
 fi
-# The plist's version is the tag's; the binary's is the crate's. They must be
-# the same, or the bundle lies about what it contains.
+# The plist's version is the release's; the binary's is the crate's, plus a
+# `+<commit>` suffix in a nightly build. A release build must match exactly, or
+# the bundle lies about what it contains; a nightly is allowed the suffix and
+# keeps the plain version in the plist.
 built=$("$binary" --version)
-if [ "$built" != "trayscripter $version" ]; then
-  printf '%s\n' "bundle-macos.sh: the binary reports '$built', expected 'trayscripter $version'" >&2
-  exit 1
-fi
+case "$built" in
+  "trayscripter $version" | "trayscripter $version+"*) ;;
+  *)
+    printf '%s\n' "bundle-macos.sh: the binary reports '$built', expected 'trayscripter $version'" >&2
+    exit 1
+    ;;
+esac
 
 app="$out/Trayscripter.app"
 rm -rf "$app"

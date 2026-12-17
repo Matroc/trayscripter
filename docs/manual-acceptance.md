@@ -13,7 +13,7 @@ happen). Anything else is a defect; note the checkpoint number with it.
      build works the same.
    - macOS: a plain `cargo build` produces a binary macOS will not route a
      `trayscripter://` URL to, so the test target is an app bundle. Pick one:
-     - Nix: `nix build .#default` → `result/Applications/Trayscripter.app`
+     - Nix: `nix build .#source` → `result/Applications/Trayscripter.app`
      - no Nix: `cargo +1.99.1 build --release`, then
        `scripts/bundle-macos.sh target/release/trayscripter dist`
        → `dist/Trayscripter.app`

@@ -1,13 +1,15 @@
 #!/bin/sh
-# The released-artifact hashes of one version, as `nix/release.nix`.
+# The current release, as `nix/release.nix`: its version and one artifact per
+# system.
 #
 #   scripts/release-hashes.sh 0.1.0 > nix/release.nix
 #
 # Run it after the release is published: every tarball is downloaded once so
 # `fetchurl` has the hash it needs. The Windows artifacts are not used by Nix.
 #
-# The output covers one version. A release that follows an earlier one needs
-# that version's block kept beside the new one; `docs/release.md` says so.
+# The file it writes is the release a Nix install gets, whatever the crate
+# version says; `{ }` there means "no release recorded" and builds from source.
+# Git history keeps the earlier versions, so nothing is merged by hand.
 set -eu
 
 version=${1:?usage: release-hashes.sh <version>}
@@ -35,14 +37,16 @@ entry() {
 }
 
 cat <<'HEADER'
-# The released artifacts, per version and system.
+# The current release: its version, and the artifact each Nix system installs.
 #
-# Written by `scripts/release-hashes.sh <version>` once a release is published;
-# a version that is absent here builds from source instead, so an install
-# always resolves to something.
+# Written only by `scripts/release-hashes.sh <version>` after a release is
+# published. `{ }` means no release is recorded yet, and an install then builds
+# from source; nothing here follows `Cargo.toml`, so a version bump during
+# development never changes what a user installs. Never edit by hand.
 HEADER
 printf '{\n'
-printf '  "%s" = {\n' "$version"
+printf '  version = "%s";\n' "$version"
+printf '  systems = {\n'
 entry x86_64-linux x86_64-unknown-linux-gnu
 entry aarch64-linux aarch64-unknown-linux-gnu
 entry x86_64-darwin x86_64-apple-darwin

@@ -37,9 +37,12 @@ fn version_prints_name_and_version() {
     let output = command().arg("--version").output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        stdout.trim(),
-        format!("trayscripter {}", env!("CARGO_PKG_VERSION"))
+    // A nightly build appends `+<commit>`; a release build does not, because
+    // that string is the tag and the bundle's version.
+    let version = format!("trayscripter {}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        stdout.trim() == version || stdout.trim().starts_with(&format!("{version}+")),
+        "{stdout:?}"
     );
 }
 

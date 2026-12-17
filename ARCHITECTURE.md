@@ -179,9 +179,9 @@ Parsing, interval arithmetic, due-time computation, menu mapping and pixmap rend
 | `platform/windows.rs` | URL opening, OS version, interpreter lookup, terminal default. |
 | `build.rs` | Build-time Phosphor CSS to name/codepoint table. |
 | `scripts/bundle-macos.sh` | Writes `Trayscripter.app` around a built binary, with the version it is told; used by the Nix package, the release workflow and the manual guide. |
-| `nix/release.nix` | Released-artifact hashes per version and system; empty until a release is published. |
+| `nix/release.nix` | The current release: its version and one artifact hash per system. Written only by `scripts/release-hashes.sh`; `{ }` until a release is published, and `default` then builds from source. |
 | `nix/binary.nix` | Installs a published artifact: unpack, patch the Linux interpreter and runpaths, expose the binary or the bundle. |
-| `scripts/release-hashes.sh` | Writes `nix/release.nix` for one published version. |
+| `scripts/release-hashes.sh` | Writes `nix/release.nix` — the release pointer and its hashes — for one published version. |
 | `testdata/plugins/` | Fixtures used by tests and manual verification. |
 | `tests/` | Integration tests. |
 

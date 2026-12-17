@@ -53,8 +53,10 @@ if [ "$mode" = "linux" ]; then
     echo "== done: target/release/trayscripter"
 else
     # `path:.` so files that are not committed yet are part of the build; a
-    # flake build from `.#default` reads the git tree only. The derivation
-    # compiles the release binary, runs the test suite and signs the bundle.
-    step nix build path:.#default
+    # flake build from `.#source` reads the git tree only. `.#default` is the
+    # *released* binary — the flake's pointer, not this tree — so the gate asks
+    # for the source output. The derivation compiles the release binary, runs
+    # the test suite and signs the bundle.
+    step nix build path:.#source
     echo "== done: result/Applications/Trayscripter.app"
 fi

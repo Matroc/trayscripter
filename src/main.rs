@@ -17,7 +17,15 @@ fn main() {
         return;
     }
     if args.version {
-        println!("trayscripter {}", env!("CARGO_PKG_VERSION"));
+        // A nightly build names the commit it came from; a release build is
+        // plain semver, because the same string is the tag and the bundle's
+        // version.
+        match option_env!("TRAYSCRIPTER_BUILD") {
+            Some(build) if !build.is_empty() => {
+                println!("trayscripter {}+{}", env!("CARGO_PKG_VERSION"), build)
+            }
+            _ => println!("trayscripter {}", env!("CARGO_PKG_VERSION")),
+        }
         return;
     }
     if args.settings_window {

@@ -67,17 +67,20 @@
       packages = forAll (pkgs:
         let
           pkg = package pkgs;
-          # A published artifact is what a user installs: it needs no compiler
-          # and no dependency tree. A version with no entry here builds from
-          # source, so every version resolves to something.
-          release = import ./nix/release.nix;
           system = pkgs.stdenv.hostPlatform.system;
-          entry = release.${version}.${system} or null;
+          # The current release, written only by `scripts/release-hashes.sh`. It
+          # names the version and one artifact per system, so what a user
+          # installs changes when a release is recorded and never when the crate
+          # version is bumped during development. `{ }` before the first
+          # release, which builds from source.
+          release = import ./nix/release.nix;
+          systems = release.systems or { };
+          entry = systems.${system} or null;
           fromRelease = pkgs.callPackage ./nix/binary.nix {
-            inherit version;
+            version = release.version or "0.0.0";
             src =
               if entry == null then
-                throw "trayscripter ${version}: no released ${system} artifact in nix/release.nix; run scripts/release-hashes.sh ${version} after the release is published, or use packages.source"
+                throw "trayscripter: no released ${system} artifact in nix/release.nix; run scripts/release-hashes.sh <version> after a release is published, or use packages.source"
               else
                 pkgs.fetchurl { inherit (entry) url hash; };
           };

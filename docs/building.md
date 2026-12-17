@@ -105,7 +105,7 @@ With Nix the same script runs from the package, and the bundle is in the
 output:
 
 ```sh
-nix build .#default
+nix build .#source
 open result/Applications/Trayscripter.app       # or run its Contents/MacOS/trayscripter
 ```
 
@@ -207,7 +207,7 @@ What they run, in order:
 |---|---|
 | Linux | `cargo audit`, `fmt --check`, `clippy --all-targets -D warnings`, page tests, `test`, `--no-default-features` check and test, `cargo build --release` |
 | Windows | `cargo audit` when installed, `fmt --check`, `clippy --all-targets -D warnings`, `test`, `cargo build --release`, and the page tests when Node is installed |
-| macOS | `cargo audit`, `fmt --check`, `clippy --all-targets -D warnings`, `nix build path:.#default`, and the page tests when Node is installed |
+| macOS | `cargo audit`, `fmt --check`, `clippy --all-targets -D warnings`, `nix build path:.#source`, and the page tests when Node is installed |
 
 Node is required on Linux and optional elsewhere: the page tests are
 platform-independent JavaScript, and CI runs them in its single `page` job on
@@ -238,8 +238,8 @@ What each leaves behind: `target/release/trayscripter` on Linux,
 `result/Applications/Trayscripter.app` plus `result/bin/trayscripter` on macOS.
 The macOS run's `nix build` compiles the release binary, runs the test suite in
 the derivation and signs the bundle, so it is that platform's build-and-test
-step. `path:.` rather than `.#default` makes the build include files that are
-not committed yet; a flake build of `.#default` reads the git tree only.
+step. `path:.` rather than `.#source` makes the build include files that are
+not committed yet; a flake build of `.#source` reads the git tree only.
 
 The Linux suite also runs through `scripts/test.sh`, which reports the cgroup's
 process budget and defaults to one test thread when it is close.
@@ -303,14 +303,18 @@ published binaries, is in [release.md](release.md).
 **The Nix flake.** `flake.nix` exposes `packages.<system>.default`,
 `packages.<system>.trayscripter`, `packages.<system>.source` and
 `packages.<system>.binary` for `aarch64-linux`, `x86_64-linux`,
-`aarch64-darwin` and `x86_64-darwin`. `default` is the published binary when
-`nix/release.nix` has one for that version and system, and the source build
-otherwise; `source` always builds from source:
+`aarch64-darwin` and `x86_64-darwin`. `default` is the **current release** —
+the version and artifact `nix/release.nix` records, written only by
+`scripts/release-hashes.sh` — so it does not depend on the crate version in the
+tree. `source` builds the checkout itself, which is what a developer wants:
 
 ```sh
-nix build .#default
-./result/bin/trayscripter
+nix build .#source
+./result/bin/trayscripter --version
 ```
+
+With no release recorded, `default` builds from source and `binary` refuses with
+a sentence naming `release-hashes.sh`.
 
 A flake build reads the repository's **git tree**, so a file that is not
 tracked (`git status` shows it as `??`) is absent from the store copy and a
@@ -319,7 +323,7 @@ tracked (`git status` shows it as `??`) is absent from the store copy and a
 plain path, which skips the git filter:
 
 ```sh
-nix build path:.#default
+nix build path:.#source
 ```
 
 On Linux the derivation supplies GTK 3, WebKitGTK 4.1, libsoup 3, `libxkbcommon`,

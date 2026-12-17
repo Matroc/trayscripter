@@ -73,13 +73,23 @@ A home-manager configuration works the same way:
 }
 ```
 
-`nix/release.nix` in the revision you name decides what is installed: the
-published binary for a version and system it lists, and a build from source for
-one it does not. The hashes are recorded right after a release, so the branch (or
-a commit from it) installs the binary, while a tag from before that commit builds
-from source — which needs the Rust toolchain and the GTK/WebKit development
-packages. `packages.<system>.source` and `packages.<system>.binary` name the two
-builds explicitly.
+`nix profile install` above installs the **current release**, whatever revision
+you name: `nix/release.nix` records that release's version and artifact, and only
+`scripts/release-hashes.sh` writes it. Bumping the crate version during
+development changes nothing about what a user installs.
+
+To build the checkout instead — the development head, which needs the Rust
+toolchain and the GTK/WebKit development packages — ask for it by name:
+
+```sh
+nix build github:matroc/trayscripter#source
+```
+
+`packages.<system>.binary` is the recorded release artifact, and it refuses with
+a sentence naming `release-hashes.sh` while no release is recorded.
+
+Preview builds of `main` are published as the `nightly` prerelease, replaced on
+every push to `main`; those binaries report `{version}+{commit}`.
 
 ### macOS
 
