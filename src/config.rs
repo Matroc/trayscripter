@@ -338,6 +338,60 @@ impl Config {
 
 /// Apply `fresh` over `existing`, leaving every item that already says the
 /// same thing untouched.
+/// Merge an override document over a base one: tables merge key by key, and
+/// everything else is replaced.
+fn overlay(existing: &mut toml_edit::DocumentMut, over: &toml_edit::DocumentMut) {
+    for (key, item) in over.iter() {
+        match existing.get_mut(key) {
+            Some(current) => overlay_item(current, item),
+            None => {
+                existing.insert(key, item.clone());
+            }
+        }
+    }
+}
+
+fn overlay_item(existing: &mut toml_edit::Item, over: &toml_edit::Item) {
+    match (existing, over) {
+        (toml_edit::Item::Table(current), toml_edit::Item::Table(next)) => {
+            for (key, item) in next.iter() {
+                match current.get_mut(key) {
+                    Some(current) => overlay_item(current, item),
+                    None => {
+                        current.insert(key, item.clone());
+                    }
+                }
+            }
+        }
+        (existing, over) => *existing = over.clone(),
+    }
+}
+
+/// What the override has to say: every table entry of `fresh` that differs
+/// from `base`, key by key, and nothing else.
+fn changed_table(out: &mut toml_edit::Table, base: &toml_edit::Table, fresh: &toml_edit::Table) {
+    for (key, item) in fresh.iter() {
+        match base.get(key) {
+            Some(base_item) if items_equal(base_item, item) => {}
+            Some(toml_edit::Item::Table(base_table)) => match item {
+                toml_edit::Item::Table(fresh_table) => {
+                    let mut table = toml_edit::Table::new();
+                    changed_table(&mut table, base_table, fresh_table);
+                    if !table.is_empty() {
+                        out.insert(key, toml_edit::Item::Table(table));
+                    }
+                }
+                _ => {
+                    out.insert(key, item.clone());
+                }
+            },
+            _ => {
+                out.insert(key, item.clone());
+            }
+        }
+    }
+}
+
 fn merge_document(existing: &mut toml_edit::DocumentMut, fresh: &toml_edit::DocumentMut) {
     for (key, item) in fresh.iter() {
         match existing.get_mut(key) {
@@ -607,36 +661,55 @@ impl Config {
             Some(path) => path.to_path_buf(),
             None => default_path.to_path_buf(),
         };
-        if !path.exists() {
-            if explicit.is_some() {
-                return Err(ConfigError::NotFound(path.clone()));
+        // The base file is optional when it is the default one: a first run
+        // has none. The local override is read either way, so a save next to a
+        // base that a package manager owns still loads.
+        let mut document = match std::fs::read_to_string(&path) {
+            Ok(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|e| ConfigError::Parse {
+                    path: path.clone(),
+                    message: e.to_string(),
+                })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if explicit.is_some() {
+                    return Err(ConfigError::NotFound(path.clone()));
+                }
+                toml_edit::DocumentMut::new()
             }
-            return Ok(Self::default());
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    what: "cannot read configuration file",
+                    path: path.clone(),
+                    source,
+                })
+            }
+        };
+        let local = override_path(&path);
+        match std::fs::read_to_string(&local) {
+            Ok(text) => {
+                let local_document =
+                    text.parse::<toml_edit::DocumentMut>()
+                        .map_err(|e| ConfigError::Parse {
+                            path: local.clone(),
+                            message: e.to_string(),
+                        })?;
+                overlay(&mut document, &local_document);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    what: "cannot read configuration file",
+                    path: local,
+                    source,
+                })
+            }
         }
-        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
-            what: "cannot read configuration file",
-            path: path.clone(),
-            source,
-        })?;
-        let document = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| ConfigError::Parse {
-                path: path.clone(),
-                message: e.to_string(),
-            })?;
         // A key this build does not read is reported by its full path and
         // ignored: a file written by a newer build, or one with a typo, still
         // loads with every key it does know. A value of the wrong type is
         // still an error.
-        let config: Config =
-            serde_ignored::deserialize(toml_edit::de::Deserializer::from(document), |path| {
-                log::warn!("ignoring unknown configuration key `{path}`")
-            })
-            .map_err(|e| ConfigError::Parse {
-                path: path.clone(),
-                message: e.to_string(),
-            })?;
-        Ok(config)
+        Self::from_document(document, &path)
     }
 
     /// Write the configuration, replacing the file atomically.
@@ -656,16 +729,7 @@ impl Config {
         }
         // The pretty form: tables as `[table]` sections and an array of tables
         // as `[[table]]` entries, which is what a reader edits by hand.
-        // A write canonicalises first: a value that exists only in an older
-        // shape — the single-kind URL allowance — must reach the file as the
-        // rule it means, not be dropped because the writer no longer has that
-        // field.
-        let mut canonical = self.clone();
-        let _ = canonical.repair();
-        let fresh = toml_edit::ser::to_string_pretty(&canonical)
-            .map_err(|e| ConfigError::Encode(e.to_string()))?
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| ConfigError::Encode(e.to_string()))?;
+        let fresh = self.document()?;
         let mut document = match std::fs::read_to_string(path) {
             Ok(text) => text
                 .parse::<toml_edit::DocumentMut>()
@@ -700,6 +764,94 @@ impl Config {
             path: target,
             source,
         })
+    }
+
+    /// Write a save to the local override next to the base configuration.
+    ///
+    /// The base file may be owned by a package manager, so it is never
+    /// written: only the settings that differ from it go to
+    /// `<stem>.local.toml`, which [`Config::load`] merges over it. The
+    /// override is regenerated from the difference on every save, so it holds
+    /// exactly what the user changed and a key set back to the base value
+    /// disappears from it.
+    pub fn write_override(&self, base: &Path) -> Result<(), ConfigError> {
+        let path = override_path(base);
+        let base_config = match base.exists() {
+            true => Self::load_file_only(base)?,
+            false => Self::default(),
+        };
+        let base_document = base_config.document()?;
+        let fresh = self.document()?;
+        for key in base_document.iter().map(|(key, _)| key) {
+            if fresh.get(key).is_none() {
+                log::warn!(
+                    "cannot unset `{key}`: the base configuration sets it; write the value you want in {}",
+                    path.display()
+                );
+            }
+        }
+        let mut changed = toml_edit::DocumentMut::new();
+        changed_table(
+            changed.as_table_mut(),
+            base_document.as_table(),
+            fresh.as_table(),
+        );
+        if let Some(parent) = path.parent() {
+            crate::fsutil::create_private_dir(parent).map_err(|e| ConfigError::Io {
+                what: "cannot create",
+                path: parent.to_path_buf(),
+                source: std::io::Error::other(e.to_string()),
+            })?;
+        }
+        crate::fsutil::replace_private(&path, changed.to_string().as_bytes()).map_err(|source| {
+            ConfigError::Io {
+                what: "cannot write",
+                path: path.clone(),
+                source,
+            }
+        })
+    }
+
+    /// The base file alone, without its override: what a save compares
+    /// against, so the override is never folded into itself.
+    fn load_file_only(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            what: "cannot read configuration file",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let document = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| ConfigError::Parse {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?;
+        let mut config = Self::from_document(document, path)?;
+        config.normalize();
+        Ok(config)
+    }
+
+    fn from_document(document: toml_edit::DocumentMut, path: &Path) -> Result<Self, ConfigError> {
+        serde_ignored::deserialize(toml_edit::de::Deserializer::from(document), |key| {
+            log::warn!("ignoring unknown configuration key `{key}`")
+        })
+        .map_err(|e| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })
+    }
+
+    /// This configuration as the document a file holds, after the repairs a
+    /// write applies: a value that exists only in an older shape — the
+    /// single-kind URL allowance — must reach the file as the rule it means,
+    /// not be dropped because the writer no longer has that field.
+    fn document(&self) -> Result<toml_edit::DocumentMut, ConfigError> {
+        let mut canonical = self.clone();
+        let _ = canonical.repair();
+        toml_edit::ser::to_string_pretty(&canonical)
+            .map_err(|e| ConfigError::Encode(e.to_string()))?
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| ConfigError::Encode(e.to_string()))
     }
 
     /// Every problem this configuration has: what a load can repair, and what
@@ -1162,6 +1314,16 @@ pub fn default_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("trayscripter")
         .join("config.toml")
+}
+
+/// The local override a save writes, next to the base configuration:
+/// `config.toml` → `config.local.toml`.
+pub fn override_path(base: &Path) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    base.with_file_name(format!("{stem}.local.toml"))
 }
 
 /// Expand a leading `~/` or `$HOME/`.

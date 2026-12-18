@@ -22,7 +22,11 @@ in {
     settings = lib.mkOption {
       type = toml.type;
       default = { };
-      description = "Contents of trayscripter's config.toml.";
+      description = ''
+        Contents of trayscripter's config.toml, installed read-only. The app
+        saves changes to config.local.toml next to it, which overrides this
+        file; a key set back to the value here leaves the override.
+      '';
     };
 
     pluginDirs = lib.mkOption {

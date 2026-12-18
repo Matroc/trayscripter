@@ -553,6 +553,8 @@ Sleep/wake timestamps (`OS_LAST_SLEEP_TIME`/`OS_LAST_WAKE_TIME` are exported emp
 
 Config path: `--config`, else `dirs::config_dir()/trayscripter/config.toml` (`~/Library/Application Support/trayscripter/config.toml` on macOS, `%APPDATA%\trayscripter\config.toml` on Windows). A missing file means defaults; the tray app writes the effective configuration on startup when it had to fall back to the platform `terminal` template, so first start creates the file and logs `wrote configuration <path>`. A configured plugin directory that does not exist is created at startup (`created plugin directory <path>`). A leading `~/` or `$HOME/` in paths is expanded.
 
+The base file is read-only when a package manager owns it (the home-manager module links it into the store), so a save never writes it: settings go to the sibling override `<stem>.local.toml` (`config.local.toml`), which load merges over the base table by table, and which is regenerated on every save as exactly the keys that differ from the base (`Config::write_override`, `override_path`). A key set back to the base value leaves the override. A base key the configuration can no longer express (an optional value cleared to its skipped default) cannot be unset through the override and is logged as `cannot unset`. Without a base file the override holds the whole configuration and loads as the default path's file.
+
 ```toml
 plugin_dirs = []
 timeout_secs = 120
@@ -748,6 +750,7 @@ in `Owns`.
 | [docs/manual-acceptance.md](docs/manual-acceptance.md) | a reviewer | The per-milestone manual checkpoints | What to click, what to expect, and the demo plugins that exercise each surface. | The per-milestone manual checkpoints |
 | [docs/settings-page.md](docs/settings-page.md) | maintainers of the settings page | The page's behaviour inventory | Each capability of the configuration page and the invariants its implementation keeps. | The page's behaviour inventory |
 | [docs/plugin-compatibility.md](docs/plugin-compatibility.md) | a developer deciding what to support | The corpus survey and its numbers, dated | How the survey was taken, what the reference hosts do, the parameter and tag tables, and the gaps found. | The corpus survey and its numbers |
+| [docs/nightly.md](docs/nightly.md) | a developer or tester wanting the latest `main` | The rolling preview build | What the `nightly` release is, its stable asset names and `SHA256SUMS`, the Nix package and its `nightly-sums` pin, and what a hash mismatch means. | The nightly release, the `nightly-sums` pin and how to refresh it |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | a developer changing the code | Design ground truth | Data flow, module boundaries, algorithms, invariants, the feature table and the constraints. | Design, data flow, algorithms, invariants, feature status |
 | [AGENTS.md](AGENTS.md) | an AI agent or a contributor | The working agreement | Authority, documentation rules, milestones, the review phase, testing rules, and the interaction boundary. | The working agreement and the documentation rules |
 | [PROBLEMS.md](PROBLEMS.md) | the implementer | Open problems for this milestone | One entry per confirmed problem: symptom, reproduction, mechanism, status, fix. | Open problems for the current milestone |

@@ -2,8 +2,15 @@
   description = "trayscripter — SwiftBar/xbar/BitBar compatible system tray app";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # The checksum list of the rolling `nightly` release: the assets have stable
+  # names and change on every push, so their hash is read from this file.
+  # `nix flake update nightly-sums` re-pins it.
+  inputs.nightly-sums = {
+    url = "file+https://github.com/Matroc/trayscripter/releases/download/nightly/SHA256SUMS";
+    flake = false;
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nightly-sums }:
     let
       systems = [ "aarch64-linux" "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -87,6 +94,8 @@
         in {
           source = pkg;
           binary = fromRelease;
+          # What `nightly` carries right now, from the pinned SHA256SUMS.
+          nightly = pkgs.callPackage ./nix/nightly.nix { sums = nightly-sums; };
           default = if entry == null then pkg else fromRelease;
           trayscripter = if entry == null then pkg else fromRelease;
         });

@@ -56,6 +56,14 @@ const placeRoot = () => {
   const a = root.dataset.anchor;
   const x = parseFloat(root.dataset.x) || 0,
     y = parseFloat(root.dataset.y) || 0;
+  // On a first open the page can run before the window has its size, and the
+  // anchor clamp below would then pin the panel to the top-left corner: keep
+  // asking for a moment instead of showing it there.
+  if ((!a || !innerWidth || !innerHeight) && placeRoot.tries < 40) {
+    placeRoot.tries = (placeRoot.tries || 0) + 1;
+    setTimeout(placeRoot, 50);
+    return;
+  }
   if (!a) {
     root.style.left = "0px";
     root.style.top = "0px";
@@ -81,6 +89,7 @@ const placeRoot = () => {
   root.style.top =
     Math.max(MARGIN, Math.min(top, innerHeight - root.offsetHeight - MARGIN)) +
     "px";
+  placeRoot.tries = 0;
   syncShade(root);
 };
 const placePanel = (row, panel) => {

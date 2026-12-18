@@ -88,9 +88,6 @@ nix build github:matroc/trayscripter#source
 `packages.<system>.binary` is the recorded release artifact, and it refuses with
 a sentence naming `release-hashes.sh` while no release is recorded.
 
-Preview builds of `main` are published as the `nightly` prerelease, replaced on
-every push to `main`; those binaries report `{version}+{commit}`.
-
 ### macOS
 
 **Requires** macOS 12 or newer, on Apple silicon or Intel.

@@ -120,6 +120,8 @@ The environment list enforces its own rules while saving: the first entry is nam
 
 This tab edits the configuration file as a whole. **Save and reload** validates the draft and writes it; **Revert from snapshot** discards the draft; **Open config folder** opens the directory holding the file. The file is `~/.config/trayscripter/config.toml` on Linux, `~/Library/Application Support/trayscripter/config.toml` on macOS and `%APPDATA%\trayscripter\config.toml` on Windows (`src/config.rs`, `default_config_path`).
 
+A save never rewrites that file. It writes the sibling `config.local.toml` with only the settings that differ from it, and the two are merged on load with the local file winning. That keeps a `config.toml` that a package manager installed (for example the home-manager module, which links it into the nix store) read-only and still lets the app save. Setting a value back to what `config.toml` says removes it from `config.local.toml`. If you edit settings by hand, put them in `config.toml` unless a package manager owns it.
+
 ### plugin_dirs
 
 Directories scanned for plugins. The default is the platform's plugin folder: `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `~/Library/Application Support/trayscripter/Plugins` on macOS, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows (`src/platform/`). The first entry is the managed directory: installs from the window land there.

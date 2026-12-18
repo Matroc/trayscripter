@@ -62,7 +62,7 @@ impl ConfigStore {
     /// Write the in-memory configuration to the configured path.
     pub fn persist(&self) -> Result<(), String> {
         self.file_config()
-            .write_to(&self.path)
+            .write_override(&self.path)
             .map_err(|e| format!("{e:#}"))
     }
 
@@ -92,7 +92,7 @@ impl ConfigStore {
             });
         }
 
-        next.write_to(&self.path)
+        next.write_override(&self.path)
             .map_err(|e| crate::config::Audit {
                 errors: vec![crate::config::Problem {
                     key: self.path.display().to_string(),
@@ -140,7 +140,7 @@ mod tests {
         );
         store.config_mut().plugin_dirs = vec![PathBuf::from("/override")];
         store.save(config).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(crate::config::override_path(&path)).unwrap();
         assert!(text.contains("/configured"), "{text}");
         assert!(!text.contains("/override"), "{text}");
         assert_eq!(
@@ -158,7 +158,8 @@ mod tests {
         let path = temp_path("refused");
         let mut store = ConfigStore::new(Config::default(), path.clone(), Vec::new(), Vec::new());
         store.persist().unwrap();
-        let before = std::fs::read_to_string(&path).unwrap();
+        let local = crate::config::override_path(&path);
+        let before = std::fs::read_to_string(&local).unwrap();
         let broken = Config {
             log_level: "loud".to_string(),
             ..Config::default()
@@ -166,7 +167,7 @@ mod tests {
         let audit = store.save(broken).unwrap_err();
         assert_eq!(audit.errors.len(), 1, "{audit:?}");
         assert_eq!(audit.errors[0].key, "log_level");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), before);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -187,13 +188,18 @@ mod tests {
             ..Config::default()
         };
         store.save(draft).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# top comment, written by hand"), "{text}");
-        assert!(text.contains("# beside the value"), "{text}");
-        assert!(text.contains("# about the scale below"), "{text}");
+        let base = std::fs::read_to_string(&path).unwrap();
+        assert!(base.contains("# top comment, written by hand"), "{base}");
+        assert!(base.contains("# beside the value"), "{base}");
+        assert!(base.contains("# about the scale below"), "{base}");
+        let text = std::fs::read_to_string(crate::config::override_path(&path)).unwrap();
         assert!(text.contains("tray_scale = 1.5"), "{text}");
-        assert!(text.contains("log_level = \"info\""), "{text}");
+        assert!(
+            !text.contains("log_level"),
+            "an unchanged setting stays out of the override: {text}"
+        );
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::config::override_path(&path));
     }
 
     /// Saving the configuration a second time changes not one byte: a page
@@ -203,11 +209,18 @@ mod tests {
     fn an_unchanged_save_is_byte_identical() {
         let path = temp_path("identical");
         let mut store = ConfigStore::new(Config::default(), path.clone(), Vec::new(), Vec::new());
-        store.save(Config::default()).unwrap();
-        let first = std::fs::read_to_string(&path).unwrap();
+        store
+            .save(Config {
+                tray_scale: 1.5,
+                ..Config::default()
+            })
+            .unwrap();
+        let local = crate::config::override_path(&path);
+        let first = std::fs::read_to_string(&local).unwrap();
         assert!(first.contains("tray_scale"), "{first}");
         store.save(store.file_config()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), first);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&local);
     }
 }

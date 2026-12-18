@@ -736,3 +736,103 @@ fn normalise_drops_empty_variable_names_and_keeps_bad_ones() {
     assert!(!config::env_name_ok("1LEADING"));
     assert!(!config::env_name_ok(""));
 }
+
+#[test]
+fn the_override_file_sits_next_to_the_base() {
+    let base = PathBuf::from("/home/user/Library/Application Support/trayscripter/config.toml");
+    assert_eq!(
+        config::override_path(&base),
+        PathBuf::from("/home/user/Library/Application Support/trayscripter/config.local.toml")
+    );
+}
+
+#[test]
+fn a_local_override_loads_over_the_base() {
+    let dir = common::temp_dir("config-override-load");
+    let base = dir.join("config.toml");
+    std::fs::write(&base, "tray_compact = true\nurl_access = \"cli\"\n").unwrap();
+    std::fs::write(dir.join("config.local.toml"), "tray_compact = false\n").unwrap();
+    let config = Config::load(Some(&base)).unwrap();
+    assert!(!config.tray_compact, "the override wins");
+    assert_eq!(
+        config.url_access, "cli",
+        "the base keeps what it alone sets"
+    );
+}
+
+#[test]
+fn a_save_writes_only_what_differs_from_the_base() {
+    let dir = common::temp_dir("config-override-save");
+    let base = dir.join("config.toml");
+    std::fs::write(&base, "tray_compact = true\nrun_at_startup = true\n").unwrap();
+    let base_before = std::fs::read_to_string(&base).unwrap();
+    let mut config = Config::load(Some(&base)).unwrap();
+    config.tray_compact = false;
+    config.presentation_command = "my-terminal -e {script}".into();
+    config.write_override(&base).unwrap();
+    let text = std::fs::read_to_string(dir.join("config.local.toml")).unwrap();
+    assert!(text.contains("tray_compact = false"), "{text}");
+    assert!(text.contains("presentation_command = "), "{text}");
+    assert!(
+        !text.contains("run_at_startup"),
+        "unchanged keys stay out: {text}"
+    );
+    assert_eq!(std::fs::read_to_string(&base).unwrap(), base_before);
+    let reloaded = Config::load(Some(&base)).unwrap();
+    assert!(!reloaded.tray_compact);
+    assert!(reloaded.run_at_startup);
+    assert_eq!(reloaded.presentation_command, "my-terminal -e {script}");
+}
+
+#[test]
+fn a_key_set_back_to_the_base_value_leaves_the_override() {
+    let dir = common::temp_dir("config-override-revert");
+    let base = dir.join("config.toml");
+    std::fs::write(&base, "tray_compact = true\n").unwrap();
+    let mut config = Config::load(Some(&base)).unwrap();
+    config.tray_compact = false;
+    config.write_override(&base).unwrap();
+    assert!(std::fs::read_to_string(dir.join("config.local.toml"))
+        .unwrap()
+        .contains("tray_compact = false"));
+    config.tray_compact = true;
+    config.write_override(&base).unwrap();
+    let text = std::fs::read_to_string(dir.join("config.local.toml")).unwrap();
+    assert!(!text.contains("tray_compact"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_does_not_write_through_a_symlinked_base() {
+    let dir = common::temp_dir("config-override-symlink");
+    let managed = dir.join("managed.toml");
+    std::fs::write(&managed, "tray_compact = true\n").unwrap();
+    let base = dir.join("config.toml");
+    std::os::unix::fs::symlink(&managed, &base).unwrap();
+    let mut config = Config::load(Some(&base)).unwrap();
+    config.tray_compact = false;
+    config.write_override(&base).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&managed).unwrap(),
+        "tray_compact = true\n"
+    );
+    assert!(std::fs::symlink_metadata(&base)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(dir.join("config.local.toml").exists());
+}
+
+#[test]
+fn without_a_base_the_override_holds_everything() {
+    let dir = common::temp_dir("config-override-only");
+    let base = dir.join("config.toml");
+    let config = Config {
+        tray_compact: true,
+        ..Config::default()
+    };
+    config.write_override(&base).unwrap();
+    assert!(!base.exists());
+    let reloaded = Config::load_with_default(None, &base).unwrap();
+    assert!(reloaded.tray_compact);
+}
