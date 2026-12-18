@@ -140,20 +140,23 @@ fn a_descendant_that_keeps_writing_does_not_hold_the_run() {
         &root.join("trickle.sh"),
         "#!/bin/sh\necho ok\n(sh -c 'while :; do echo .; sleep 0.1; done' &)\n",
     );
-    let started = Instant::now();
-    let result = run(
-        &common::load(&root, "trickle.sh"),
-        &common::config_for(&root),
-        RefreshReason::Manual,
-    );
     // The descendant writes into the same pipe, so its dots arrive too; what
     // matters is that the run ends and the plugin's own output is complete.
+    // The run is waited for with a limit rather than timed: on a loaded runner
+    // the wall clock of a correct run is scheduler noise (0.6 s here, 2.7 s
+    // seen on CI), while a run that never ends is the defect this pins.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(
+            &common::load(&root, "trickle.sh"),
+            &common::config_for(&root),
+            RefreshReason::Manual,
+        ));
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a writing descendant held the run: the drain budget is not a whole-join budget");
     assert!(result.stdout.starts_with("ok"), "{:?}", result.stdout);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the run took {:?}; a writing descendant must not hold it",
-        started.elapsed()
-    );
 }
 
 #[test]
