@@ -754,10 +754,14 @@ fn css(font_px: f32, shadow: bool, opaque: bool) -> String {
 /// no cross-window event to lose. Positioning happens in the page, where the
 /// rendered size is known.
 ///
-/// One classic script, so the helpers are hoisted whichever part they come from.
+/// One classic script, so the helpers are hoisted whichever part they come from
+/// — function declarations only. The navigation part comes first because its
+/// `const`s are not hoisted: the page program calls `firstRow` at its top level,
+/// and that reads a `const` of the navigation part, which would still be in its
+/// temporal dead zone if the order were reversed.
 fn script(damage: bool) -> String {
-    let mut base = String::from(include_str!("../../assets/menu/menu.mjs"));
-    base.push_str(&navigation());
+    let mut base = navigation();
+    base.push_str(include_str!("../../assets/menu/menu.mjs"));
     base.push('\n');
     if damage {
         base.push_str(include_str!("../../assets/menu/damage.mjs"));
@@ -1564,5 +1568,24 @@ mod tests {
         let click = anchor_attribute(MenuAnchor::Click { x: 5.0, y: 7.5 });
         assert!(click.contains("data-anchor=\"click\""), "{click}");
         assert!(click.contains("data-y=\"7.5\""), "{click}");
+    }
+
+    /// Regression: the page program's top-level code calls `firstRow`, which
+    /// reads `rowsOf`, a `const` of the navigation part. With the program
+    /// first, that was a temporal dead zone error that aborted the rest of the
+    /// script: the menu opened, but no click or hover handler was ever
+    /// registered.
+    #[test]
+    fn the_navigation_helpers_run_before_the_page_program() {
+        let page = script(false);
+        assert!(
+            page.starts_with(&navigation()),
+            "navigation must come first"
+        );
+        let rows_of = page.find("const rowsOf").expect("rowsOf is declared");
+        let first_call = page
+            .find("focusRow(firstRow(")
+            .expect("the initial focus call");
+        assert!(rows_of < first_call, "rowsOf must be initialized first");
     }
 }
