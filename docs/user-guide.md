@@ -307,6 +307,8 @@ A picture the line sized with `width=`/`height=` never sits in the column, so it
 
 Open the web engine's inspector in embedded webviews. Off by default. The inspector belongs to a webview window, so it does nothing for native menus; leave it off outside development.
 
+Where it appears depends on the engine. macOS has no in-app inspector: the page becomes inspectable for Safari's Web Inspector, which you reach through Safari → Settings → Advanced → **Show features for web developers**, then Develop → trayscripter → the page (it must be open). On Linux, WebKitGTK shows it on a right click → **Inspect Element**. On Windows, WebView2 opens its DevTools with F12 or the context menu.
+
 ### refresh_env_allowed
 
 Plugin names allowed to take variables from a `refreshplugin` link without asking again. Empty by default (`src/config.rs`, `refresh_env_allowed`). The list is filled by the **Always allow variables for this plugin** checkbox in the variables prompt and emptied here with **Revoke**.
