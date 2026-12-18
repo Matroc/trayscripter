@@ -178,12 +178,20 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
           cat SHA256SUMS
+      - name: Move the nightly tag
+        shell: bash
+        run: |
+          # The release action never moves an existing tag, so the pointer is
+          # moved here: `nightly` names the newest green `main`, and checking
+          # it out should give that commit, not the one it was created on.
+          git tag -f nightly "${{ steps.version.outputs.sha }}"
+          git push --force origin refs/tags/nightly
       - uses: softprops/action-gh-release@v3
         with:
-          # One rolling page. The tag stays where it was first created; the
-          # assets and this body name the commit they came from, and every run
-          # replaces them. `make_latest: false` keeps `releases/latest` on the
-          # stable release, and `prerelease` marks this as not a release.
+          # One rolling page, with the tag moved to this commit just above and
+          # the assets and body replaced on every run. `make_latest: false`
+          # keeps `releases/latest` on the stable release, and `prerelease`
+          # marks this as not a release.
           tag_name: nightly
           name: nightly ${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}
           body: |
