@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.trayscripter.app</id>
+  <name>Trayscripter</name>
+  <summary>Menu bar tray for xbar and SwiftBar plugins</summary>
+  <description>
+    <p>Trayscripter runs xbar, SwiftBar and BitBar plugins and shows their output in a system tray menu.</p>
+  </description>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/Matroc/trayscripter</url>
+  <launchable type="desktop-id">com.trayscripter.app.desktop</launchable>
+  <releases>
+    <release version="0.1.1" date="2026-12-22"/>
+  </releases>
+</component>

@@ -4,8 +4,9 @@
 #
 #   scripts/release-hashes.sh 0.1.0 > nix/release.nix
 #
-# Run it after the release is published: every tarball is downloaded once so
-# `fetchurl` has the hash it needs. The Windows artifacts are not used by Nix.
+# Run it after the release is published: every artifact is downloaded once so
+# `fetchurl` has the hash it needs. Windows artifacts are not used by Nix;
+# macOS uses the universal DMG for both systems.
 #
 # The file it writes is the release a Nix install gets, whatever the crate
 # version says; `{ }` there means "no release recorded" and builds from source.
@@ -16,8 +17,8 @@ version=${1:?usage: release-hashes.sh <version>}
 base="https://github.com/matroc/trayscripter/releases/download/v${version}"
 
 hash_of() {
-  target=$1
-  url="${base}/trayscripter-${target}.tar.gz"
+  asset=$1
+  url="${base}/${asset}"
   hash=$(nix store prefetch-file --json --hash-type sha256 "$url" 2>/dev/null | jq -r .hash) || hash=
   if [ -z "$hash" ] || [ "$hash" = "null" ]; then
     printf '%s\n' "release-hashes.sh: cannot download ${url}" >&2
@@ -28,13 +29,17 @@ hash_of() {
 
 entry() {
   system=$1
-  target=$2
-  hash=$(hash_of "$target")
+  asset=$2
+  hash=$3
   printf '    %s = {\n' "$system"
-  printf '      url = "%s/trayscripter-%s.tar.gz";\n' "$base" "$target"
+  printf '      url = "%s/%s";\n' "$base" "$asset"
   printf '      hash = "%s";\n' "$hash"
   printf '    };\n'
 }
+
+linux_x86=$(hash_of trayscripter-x86_64-unknown-linux-gnu.tar.gz)
+linux_arm=$(hash_of trayscripter-aarch64-unknown-linux-gnu.tar.gz)
+macos=$(hash_of trayscripter-macos-universal.dmg)
 
 cat <<'HEADER'
 # The current release: its version, and the artifact each Nix system installs.
@@ -47,9 +52,9 @@ HEADER
 printf '{\n'
 printf '  version = "%s";\n' "$version"
 printf '  systems = {\n'
-entry x86_64-linux x86_64-unknown-linux-gnu
-entry aarch64-linux aarch64-unknown-linux-gnu
-entry x86_64-darwin x86_64-apple-darwin
-entry aarch64-darwin aarch64-apple-darwin
+entry x86_64-linux trayscripter-x86_64-unknown-linux-gnu.tar.gz "$linux_x86"
+entry aarch64-linux trayscripter-aarch64-unknown-linux-gnu.tar.gz "$linux_arm"
+entry x86_64-darwin trayscripter-macos-universal.dmg "$macos"
+entry aarch64-darwin trayscripter-macos-universal.dmg "$macos"
 printf '  };\n'
 printf '}\n'

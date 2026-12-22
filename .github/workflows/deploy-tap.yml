@@ -1,0 +1,27 @@
+name: deploy-tap
+
+on:
+  push:
+    branches: [main]
+    paths: ["tap/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  tap:
+    name: homebrew-trayscripter
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Publish tap
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/Matroc/homebrew-trayscripter.git" tap-clone
+          cp -R tap/. tap-clone/
+          cd tap-clone
+          git add -A
+          git diff --cached --quiet || git -c user.name=github-actions -c user.email=actions@github.com \
+            commit -m "trayscripter $(sed -n 's/^  version "\(.*\)"/\1/p' ../tap/Casks/trayscripter.rb)"
+          git push

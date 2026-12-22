@@ -12,12 +12,16 @@ The page patches what it shows once a second instead of rebuilding it, so typing
 
 ## What a plugin's menu looks like
 
-![A plugin's dropdown: a header row with its symbol, checkbox rows, a disabled row, a submenu, then Refresh, Disable and Last updated](images/menu-overview.png)
+![A plugin's dropdown: a header row with its symbol, checkbox rows, a disabled row, a submenu, then Refresh, Last updated and the trayscripter submenu](images/menu-overview.png)
 
 The dropdown `testdata/manual/overview.1m.sh` produces: its first line is the
-tray item, then the rows it prints, then the rows every plugin menu carries
-(`Refresh`, `Disable …`, `Last updated` and the `trayscripter` submenu). The
-rich renderer drew it; the same menu in a platform's native menu drops the
+tray item, then the rows it prints, then the rows every plugin menu carries:
+`Refresh`, `Last updated`, and — for a streamable plugin once a frame has
+arrived — `Last frame`, followed by the `trayscripter` submenu. `Variables` and
+`Disable …` live under `trayscripter` → `Plugins` → `<plugin>`; `Disable` is
+hidden unless the plugin sets
+`<swiftbar.hideDisablePlugin>false</swiftbar.hideDisablePlugin>`. The rich
+renderer drew the image; the same menu in a platform's native menu drops the
 symbol's colour, which [the feature matrix](feature-matrix.md) lists per
 platform.
 
@@ -124,7 +128,7 @@ A save never rewrites that file. It writes the sibling `config.local.toml` with 
 
 ### plugin_dirs
 
-Directories scanned for plugins. The default is the platform's plugin folder: `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `~/Library/Application Support/trayscripter/Plugins` on macOS, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows (`src/platform/`). The first entry is the managed directory: installs from the window land there.
+Directories scanned for plugins. The default is the platform's plugin folder: `$XDG_DATA_HOME/trayscripter/Plugins` on Linux, `~/Library/Application Support/trayscripter/Plugins` on macOS, `%LOCALAPPDATA%\trayscripter\Plugins` on Windows (`src/platform/`). The first entry is the managed directory: installs from the window land there. A Flatpak install sees `~/.local/share/trayscripter/Plugins` through the manifest's `--filesystem=xdg-data/trayscripter` permission.
 
 **Add directory**, **Browse…**, **Move up**, **Move down** and **Remove** edit the list; at least one directory is required. Missing directories are created at startup. A `--plugin-dir` on the command line replaces the configured list for that run and is never written back, and the page says so with `Command-line plugin directories are authoritative until restart.`
 

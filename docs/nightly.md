@@ -8,62 +8,64 @@ broken at any time.
 ## What it is
 
 The `nightly` prerelease on the releases page, replaced on every push to
-`main` (`.github/workflows/nightly.yml`). Its assets have stable names,
-`trayscripter-<target>.tar.gz`, so a URL keeps working while its content
-changes; the release also carries `SHA256SUMS` for all of them. The binaries
-report `{version}+{commit}`, so a running nightly says exactly which commit it
-is.
+`main` (`.github/workflows/nightly.yml`). Its assets have stable names, so a
+URL keeps working while its content changes:
+
+| Platform | Asset |
+|---|---|
+| Linux x86_64 | `trayscripter-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux aarch64 | `trayscripter-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS (both architectures) | `trayscripter-macos-universal.dmg` |
+| Windows x86_64 | `trayscripter-x86_64-pc-windows-msvc.zip` |
+| Windows aarch64 | `trayscripter-aarch64-pc-windows-msvc.zip` |
+| Checksums | `SHA256SUMS` |
+
+The release also carries `SHA256SUMS` for all of them. The binaries report
+`{version}+{commit}`, so a running nightly says exactly which commit it is.
+The `nightly` tag is moved to the built commit on every run, and the release
+page is marked prerelease with `make_latest` false, so `releases/latest` stays
+on the stable release.
 
 ## Through Nix
 
-`packages.<system>.nightly` installs what the release carries right now. The
-artifact's hash is read from the release's `SHA256SUMS`, pinned as the
-`nightly-sums` input (`file+https://…/SHA256SUMS`, `flake = false`, read by
-`nix/nightly.nix`).
+The nightly flake is published on GitHub Pages as a tarball:
+`https://matroc.github.io/trayscripter/nightly/flake.tar.gz`. It is generated
+from the nightly's `SHA256SUMS` and contains `flake.nix`, `nix/binary.nix` and
+`modules/home-manager.nix`; its `fetchurl` hashes are the SRI hashes of that
+run's artifacts.
 
-The pin lives in a `flake.lock`, and a plain `nix flake update` does not refresh
-it: it re-locks the `trayscripter` input and adopts the pin committed in this
-repository's `flake.lock`, which goes stale between commits. Updating the input
-by name refetches the URL and moves to the newest nightly:
-
-```sh
-nix flake update nightly-sums              # in a checkout of this repository
-nix flake update trayscripter/nightly-sums  # from a flake that depends on it
-nix build .#nightly
-```
-
-To make a plain `nix flake update` pick up the newest nightly, declare the sums
-URL as your own input and make the nested one follow it:
+Declare it as a top-level input of your own flake:
 
 ```nix
-inputs.nightly-sums = {
-  url = "file+https://github.com/Matroc/trayscripter/releases/download/nightly/SHA256SUMS";
-  flake = false;
-};
-inputs.trayscripter.inputs.nightly-sums.follows = "nightly-sums";
+{
+  inputs.trayscripter.url = "tarball+https://matroc.github.io/trayscripter/nightly/flake.tar.gz";
+  # optional: share the nixpkgs instance
+  inputs.trayscripter.inputs.nixpkgs.follows = "nixpkgs";
+}
 ```
 
-It costs a duplicated URL, and renaming the input in this repository breaks the
-follow loudly instead of silently.
+Because the input is declared in your lock, a plain `nix flake update` fetches
+the tarball again and moves to the newest nightly. A nested input keeps its
+parent's pin, so declaring it at the top level is what makes the plain update
+move it.
 
-A one-off build straight from the repository uses the lock it ships:
+The stable channel stays `github:Matroc/trayscripter`; its `nix/release.nix`
+points at the current release, never at the nightly.
 
-```sh
-nix build github:matroc/trayscripter#nightly
-```
-
-In a flake of your own, the home-manager module runs it when you point its
-`package` at it:
+In a home-manager configuration, the generated flake exposes the same module:
 
 ```nix
-programs.trayscripter.package = inputs.trayscripter.packages.${system}.nightly;
+programs.trayscripter.enable = true;
+# or select the nightly package explicitly
+programs.trayscripter.package = inputs.trayscripter.packages.${system}.default;
 ```
 
-Without Nix, download the tarball for your target from the `nightly` release,
-check it against `SHA256SUMS`, and unpack it like a release artifact.
+Without Nix, download the artifact for your platform from the `nightly`
+release, check it against `SHA256SUMS`, and install it like a release
+artifact.
 
 ## When it does not match
 
 A nightly is rewritten in place, so a pinned hash goes stale as soon as it is
 rebuilt: the build then fails with a hash mismatch, or the URL is gone. Both
-mean the same thing: run `nix flake update nightly-sums` and build again.
+mean the same thing: run `nix flake update` and build again.

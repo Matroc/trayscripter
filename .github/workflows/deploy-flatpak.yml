@@ -1,0 +1,115 @@
+name: deploy-flatpak
+
+on:
+  push:
+    branches: [main]
+    paths: ["packaging/flatpak/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  flatpak:
+    name: flatpak (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install flatpak
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder gnupg ostree
+      - name: Add Flathub
+        run: flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+      - name: Build
+        env:
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+          FLATPAK_GPG_KEY_ID: ${{ vars.FLATPAK_GPG_KEY_ID }}
+        run: |
+          version=$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' packaging/flatpak/com.trayscripter.app.metainfo.xml | head -1)
+          mkdir -p "$RUNNER_TEMP/sources"
+          curl -fsSL -o "$RUNNER_TEMP/sources/trayscripter-${{ matrix.target }}.tar.gz" \
+            "https://github.com/Matroc/trayscripter/releases/download/v$version/trayscripter-${{ matrix.target }}.tar.gz"
+          sh scripts/flatpak-manifest.sh "$version" --source-dir "$RUNNER_TEMP/sources" \
+            > packaging/flatpak/com.trayscripter.app.yml
+          runtime=$(awk -F'"' '/^runtime-version:/{print $2}' packaging/flatpak/com.trayscripter.app.yml)
+          flatpak install -y --noninteractive flathub org.gnome.Platform//$runtime org.gnome.Sdk//$runtime
+          echo "$FLATPAK_GPG_KEY" | base64 -d | gpg --batch --import
+          flatpak-builder --force-clean --repo="$RUNNER_TEMP/repo" --gpg-sign="$FLATPAK_GPG_KEY_ID" \
+            --default-branch=stable "$RUNNER_TEMP/builddir" packaging/flatpak/com.trayscripter.app.yml
+          flatpak build-update-repo --gpg-sign="$FLATPAK_GPG_KEY_ID" "$RUNNER_TEMP/repo"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: flatpak-repo-${{ matrix.arch }}
+          path: ${{ runner.temp }}/repo
+
+  flatpak-deploy:
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: flatpak-repo-x86_64
+          path: x86_64
+      - uses: actions/download-artifact@v7
+        with:
+          name: flatpak-repo-aarch64
+          path: aarch64
+      - name: Deploy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+          FLATPAK_GPG_KEY_ID: ${{ vars.FLATPAK_GPG_KEY_ID }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak gnupg ostree
+          echo "$FLATPAK_GPG_KEY" | base64 -d | gpg --batch --import
+          git clone --branch pages --depth 1 \
+            "https://x-access-token:$GITHUB_TOKEN@github.com/Matroc/trayscripter.git" pages
+          [ -f pages/config ] || ostree init --repo=pages --mode=archive
+          for arch in x86_64 aarch64; do
+            mkdir -p pages/objects pages/refs
+            cp -R "$arch/objects/." pages/objects/
+            cp -R "$arch/refs/." pages/refs/
+          done
+          flatpak build-update-repo --gpg-sign="$FLATPAK_GPG_KEY_ID" \
+            --title=Trayscripter --default-branch=stable pages
+          key=$(base64 -w0 packaging/flatpak/trayscripter.asc)
+          cat > pages/trayscripter.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=Trayscripter
+          Url=https://matroc.github.io/trayscripter/
+          Homepage=https://github.com/Matroc/trayscripter
+          Comment=Trayscripter distribution
+          GPGKey=$key
+          EOF
+          cat > pages/trayscripter.flatpakref <<EOF
+          [Flatpak Ref]
+          Title=Trayscripter
+          Name=com.trayscripter.app
+          Branch=stable
+          Url=https://matroc.github.io/trayscripter/
+          RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo
+          IsRuntime=false
+          GPGKey=$key
+          EOF
+          version=$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' packaging/flatpak/com.trayscripter.app.metainfo.xml | head -1)
+          cd pages
+          git add -A
+          git diff --cached --quiet || git -c user.name=github-actions -c user.email=actions@github.com commit -m "flatpak $version"
+          git push

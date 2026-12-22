@@ -1,6 +1,8 @@
 /target*
 /testdata/plugins/*.vars.json
 *.log
+*.asc
+!packaging/flatpak/trayscripter.asc
 .DS_Store
 /dist
 /result*

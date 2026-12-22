@@ -200,6 +200,20 @@ Booleans accept `true`/`1`/`yes` and `false`/`0`/`no` (`src/metadata.rs`). `true
 
 Re-runs the plugin when its menu opens, before the rows the host is about to draw (`src/app.rs`). The run's refresh reason is `MenuOpen` (`src/scheduler.rs`).
 
+### `refreshrunningstreamable`
+
+```
+<trayscripter.refreshRunningStreamable>true</trayscripter.refreshRunningStreamable>
+```
+
+Restarts a running streamable plugin at its interval instead of leaving it
+running until it ends (`src/scheduler.rs`, `src/host/mod.rs`). Without the tag
+a running stream only ends when its script exits; with it, the schedule keeps
+running under the stream, a due refresh or a manual refresh cancels the current
+child (SIGTERM, then SIGKILL after the grace) and the new run starts once the
+old stream reports its end. The plugin's own menu also gains a `Last frame`
+row once a frame has arrived.
+
 ### `refreshdelay`
 
 ```
@@ -275,10 +289,11 @@ Omits the `Last updated …` row (`src/menu/mod.rs`).
 ### `hidedisableplugin`
 
 ```
-<swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
+<swiftbar.hideDisablePlugin>false</swiftbar.hideDisablePlugin>
 ```
 
-Omits the `Disable <name>` row (`src/menu/mod.rs`).
+Controls the `Disable <name>` row under `trayscripter` → `Plugins` →
+`<plugin>` (`src/menu/mod.rs`). The row is hidden by default; `false` shows it.
 
 ### `hideswiftbar`
 
@@ -1161,6 +1176,6 @@ Three groups, each with the reason and the source that decides it.
 
 - `<xbar.type>streamable` and `~~~` frames: one upstream plugin writes frames out of 794 (`src/stream.rs`, `docs/plugin-compatibility.md`, Summary).
 - `<xbar.schedule>`: no upstream plugin uses it, though 46 hand-roll a schedule in the script (`src/cron.rs`, `docs/plugin-compatibility.md`, Summary).
-- `<swiftbar.refreshdelay>`, `<swiftbar.refreshOnOpen>`, `<swiftbar.persistentWebView>`: implemented and exercised by `testdata/manual/cron.2m.sh` and the run tests, unused by the corpus (`src/app.rs`).
+- `<swiftbar.refreshdelay>`, `<swiftbar.refreshOnOpen>`, `<swiftbar.persistentWebView>`, `<trayscripter.refreshRunningStreamable>`: implemented and exercised by `testdata/manual/cron.2m.sh` and the run tests, unused by the corpus (`src/app.rs`, `src/scheduler.rs`).
 
 A feature that is honoured but only by the rich renderer is not listed here; that is a renderer limit, and [the feature matrix](feature-matrix.md) is where it is recorded per platform.

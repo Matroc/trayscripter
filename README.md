@@ -44,8 +44,58 @@ prints.
 
 ## Install
 
-**Requires** GTK 3 and WebKitGTK 4.1 at run time (`webkit2gtk-4.1` on Arch,
-`libwebkit2gtk-4.1-0` on Debian and Ubuntu).
+### macOS
+
+**Requires** macOS 12 or newer, on Apple silicon or Intel. One disk image
+serves both architectures.
+
+1. Download `trayscripter-macos-universal.dmg` from the releases page and open
+   it.
+2. Drag `Trayscripter` to `Applications`.
+3. Open `Trayscripter`. It is not signed or notarised: the first time macOS
+   refuses it, right-click it in Finder and choose **Open**, or open
+   **System Settings → Privacy & Security** and press **Open Anyway**.
+4. In the tray menu open `Settings`, set `run_at_startup`, and save.
+
+With Homebrew:
+
+```sh
+brew tap matroc/trayscripter
+brew install --cask trayscripter
+```
+
+Start the copy in `Applications`: macOS sends a `trayscripter://` link to the
+running bundle, and a copy started from anywhere else is a different app.
+
+### Windows
+
+**Requires** Windows 10 or newer.
+
+1. Download the ZIP for your machine from the releases page:
+   `trayscripter-x86_64-pc-windows-msvc.zip` for Intel and AMD,
+   `trayscripter-aarch64-pc-windows-msvc.zip` for ARM.
+2. Extract it and run `trayscripter.exe`. If SmartScreen warns that the app is
+   unrecognised, choose **More info → Run anyway**.
+3. In the tray menu open `Settings`, set `run_at_startup`, and save.
+
+With Scoop:
+
+```powershell
+scoop bucket add trayscripter https://github.com/Matroc/trayscripter
+scoop install trayscripter
+```
+
+### Linux
+
+With Flatpak (bundles GTK and WebKitGTK):
+
+```sh
+flatpak remote-add --user --from https://matroc.github.io/trayscripter/trayscripter.flatpakrepo
+flatpak install --user trayscripter com.trayscripter.app
+```
+
+Or install the tarball. **Requires** GTK 3 and WebKitGTK 4.1 at run time
+(`webkit2gtk-4.1` on Arch, `libwebkit2gtk-4.1-0` on Debian and Ubuntu).
 
 1. Download the archive for your machine from the releases page:
    `trayscripter-x86_64-unknown-linux-gnu.tar.gz` for Intel and AMD,
@@ -88,37 +138,6 @@ nix build github:matroc/trayscripter#source
 `packages.<system>.binary` is the recorded release artifact, and it refuses with
 a sentence naming `release-hashes.sh` while no release is recorded.
 
-### macOS
-
-**Requires** macOS 12 or newer, on Apple silicon or Intel.
-
-1. Download the archive for your Mac from the releases page
-   (`trayscripter-aarch64-apple-darwin.tar.gz` for Apple silicon,
-   `trayscripter-x86_64-apple-darwin.tar.gz` for Intel) and check it against
-   `SHA256SUMS`: `sha256sum -c --ignore-missing SHA256SUMS`.
-2. Unpack it: `tar xf trayscripter-<target>.tar.gz`, then move
-   `Trayscripter.app` to `Applications`.
-3. Open it. If macOS refuses an unsigned copy, allow it under `System Settings`
-   → `Privacy & Security` → `Open Anyway`.
-4. In the tray menu open `Settings`, set `run_at_startup`, and save.
-
-Start the copy in `Applications`: macOS sends a `trayscripter://` link to the
-running bundle, and a copy started from anywhere else is a different app.
-
-### Windows
-
-**Requires** Windows 10 or newer.
-
-1. Download the archive for your machine from the releases page:
-   `trayscripter-x86_64-pc-windows-msvc.tar.gz` for Intel and AMD,
-   `trayscripter-aarch64-pc-windows-msvc.tar.gz` for ARM.
-2. Check it: `Get-FileHash trayscripter-<target>.tar.gz -Algorithm SHA256` and
-   compare the hash with the release's `SHA256SUMS`.
-3. Unpack it: `tar xf trayscripter-<target>.tar.gz` (Windows 10 and later ship
-   `tar`).
-3. Run `trayscripter.exe`; it appears in the notification area.
-4. In the tray menu open `Settings`, set `run_at_startup`, and save.
-
 Building from source, the Nix flake, cross-checks and packaging are in
 [docs/building.md](docs/building.md).
 
@@ -157,7 +176,8 @@ Rows, parameters, metadata tags and everything else a plugin can write are in
 | [Building](docs/building.md) | Requirements, build and test commands, the macOS bundle, cross-checks and packaging |
 | [Architecture](ARCHITECTURE.md) | How the program is put together, for a developer changing it |
 | [Manual acceptance](docs/manual-acceptance.md) | The visual checkpoints, with demo plugins that exercise each surface |
-| [Release](docs/release.md) | How a tag becomes six published binaries, how to verify one, and how to withdraw a bad release |
+| [Release](docs/release.md) | How a tag becomes the published artifacts and channels, how to verify one, and how to withdraw a bad release |
+| [Nightly](docs/nightly.md) | What the rolling nightly build is, how to install it through Nix, and how to refresh it |
 | [Compatibility report](docs/plugin-compatibility.md) | The dated survey of the upstream plugin corpus and its numbers |
 
 ## Getting help

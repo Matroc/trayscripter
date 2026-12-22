@@ -93,18 +93,15 @@ jobs:
         run: |
           bash scripts/bundle-macos.sh target/${{ matrix.target }}/release/trayscripter dist "${{ steps.version.outputs.version }}"
           cp LICENSE NOTICE THIRD_PARTY.md dist/
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz Trayscripter.app LICENSE NOTICE THIRD_PARTY.md
 
-      # Windows 10 and later ship `tar`, so the archive format is one thing on
-      # every platform.
       - name: Package Windows
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/trayscripter.exe dist/
-          cp LICENSE NOTICE THIRD_PARTY.md dist/
-          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter.exe LICENSE NOTICE THIRD_PARTY.md
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/trayscripter.exe" dist/
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "trayscripter-${{ matrix.target }}.zip" -Force
 
       - name: Smoke test (Linux)
         if: runner.os == 'Linux'
@@ -120,46 +117,87 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/smoke"
-          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
-          app="$RUNNER_TEMP/smoke/Trayscripter.app"
+          app="dist/Trayscripter.app"
           test "$("$app/Contents/MacOS/trayscripter" --version)" = "trayscripter ${{ steps.version.outputs.version }}"
           /usr/bin/codesign --verify --strict "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" \
             = "${{ steps.version.outputs.version }}"
-          # The bundle is what LaunchServices activates, so the archive has to
-          # carry it whole.
-          tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | grep -qx "Trayscripter.app/Contents/Info.plist"
-          tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | grep -qx "Trayscripter.app/Contents/MacOS/trayscripter"
+          # The bundle is what LaunchServices activates, so it has to be whole.
+          test -f "$app/Contents/Info.plist"
+          test -f "$app/Contents/MacOS/trayscripter"
 
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
-          # Git Bash hands out a Windows path (`D:\a\_temp`); `tar` only opens
-          # the POSIX form.
-          smoke="$(cygpath -u "$RUNNER_TEMP")/smoke"
-          mkdir -p "$smoke"
-          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$smoke"
-          # The release build carries `windows_subsystem = "windows"`, so it has
-          # no console and prints nothing; only the exit code is observable.
-          if "$smoke/trayscripter.exe" --version; then
-            echo "the packaged binary starts"
-          else
-            echo "the packaged binary does not start" >&2
-            exit 1
-          fi
-          test "$(tar -tzf "trayscripter-${{ matrix.target }}.tar.gz" | sort | tr '\n' ' ')" \
-            = "LICENSE NOTICE THIRD_PARTY.md trayscripter.exe "
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke"
+          Expand-Archive -Path "trayscripter-${{ matrix.target }}.zip" -DestinationPath $smoke -Force
+          $p = Start-Process -FilePath "$smoke\trayscripter.exe" -ArgumentList "--version" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "the packaged binary does not start"; exit 1 }
+          $names = (Get-ChildItem $smoke | Select-Object -Expand Name | Sort-Object) -join " "
+          if ($names -ne "LICENSE NOTICE THIRD_PARTY.md trayscripter.exe") { Write-Error "unexpected archive contents: $names"; exit 1 }
 
-      - name: Upload artifact
+      - name: Upload artifact (Linux)
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v6
         with:
           name: trayscripter-${{ matrix.target }}
           path: trayscripter-${{ matrix.target }}.tar.gz
 
-  release:
+      - name: Upload artifact (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-app-${{ matrix.target }}
+          path: dist/Trayscripter.app
+
+      - name: Upload artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: trayscripter-${{ matrix.target }}
+          path: trayscripter-${{ matrix.target }}.zip
+
+  macos-universal:
+    name: macos-universal
     needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-app-aarch64-apple-darwin
+          path: arm
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-app-x86_64-apple-darwin
+          path: intel
+      - name: Merge and package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -R arm/Trayscripter.app dist/Trayscripter.app
+          /usr/bin/lipo -create arm/Trayscripter.app/Contents/MacOS/trayscripter \
+            intel/Trayscripter.app/Contents/MacOS/trayscripter \
+            -output dist/Trayscripter.app/Contents/MacOS/trayscripter
+          /usr/bin/codesign --force --sign - dist/Trayscripter.app
+          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
+      - name: Smoke test
+        shell: bash
+        run: |
+          mount="$RUNNER_TEMP/mnt"
+          mkdir -p "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" trayscripter-macos-universal.dmg
+          "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
+          test "$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter")" = "x86_64 arm64"
+          hdiutil detach "$mount"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: trayscripter-macos-universal
+          path: trayscripter-macos-universal.dmg
+
+  release:
+    needs: [build, macos-universal]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -175,12 +213,13 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v7
         with:
+          pattern: trayscripter-*
           merge-multiple: true
           path: dist
       - name: Checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.dmg *.zip > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:

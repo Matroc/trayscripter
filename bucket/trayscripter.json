@@ -1,0 +1,18 @@
+{
+  "version": "0.1.2",
+  "description": "Menu bar tray for xbar/SwiftBar plugins",
+  "homepage": "https://github.com/Matroc/trayscripter",
+  "license": "MIT",
+  "architecture": {
+    "64bit": { "url": "https://github.com/Matroc/trayscripter/releases/download/v0.1.2/trayscripter-x86_64-pc-windows-msvc.zip", "hash": "" },
+    "arm64": { "url": "https://github.com/Matroc/trayscripter/releases/download/v0.1.2/trayscripter-aarch64-pc-windows-msvc.zip", "hash": "" }
+  },
+  "bin": "trayscripter.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": { "url": "https://github.com/Matroc/trayscripter/releases/download/v$version/trayscripter-x86_64-pc-windows-msvc.zip" },
+      "arm64": { "url": "https://github.com/Matroc/trayscripter/releases/download/v$version/trayscripter-aarch64-pc-windows-msvc.zip" }
+    }
+  }
+}

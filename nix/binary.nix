@@ -1,14 +1,16 @@
-# Install one published artifact: the tarball a release carries, unpacked into
-# `$out`. No compiler, no cargo, and no dependency tree to fetch.
+# Install one published artifact, unpacked into `$out`. No compiler, no cargo,
+# and no dependency tree to fetch.
 #
-# The tarball holds the binary beside its licence files on Linux and Windows,
-# and the whole `Trayscripter.app` on macOS — the bundle is what LaunchServices
-# activates, so a bare binary would not register the URL scheme.
+# Linux uses the tarball, which holds the binary beside its licence files.
+# macOS uses the universal DMG, which holds the whole `Trayscripter.app` — the
+# bundle is what LaunchServices activates, so a bare binary would not register
+# the URL scheme. Windows artifacts are not used by Nix.
 {
   lib,
   stdenv,
   autoPatchelfHook,
   wrapGAppsHook3,
+  undmg,
   gtk3,
   webkitgtk_4_1,
   libsoup_3,
@@ -48,11 +50,14 @@ stdenv.mkDerivation {
 
   # The Linux artifacts are linked against Ubuntu's libraries, so their
   # interpreter and runpaths are rewritten to this store's; the wrappers add
-  # what GTK and WebKit need at run time.
-  nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
-    autoPatchelfHook
-    wrapGAppsHook3
-  ];
+  # what GTK and WebKit need at run time. On macOS `undmg` unpacks the DMG
+  # into the build directory.
+  nativeBuildInputs =
+    lib.optionals stdenv.hostPlatform.isDarwin [ undmg ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
+      autoPatchelfHook
+      wrapGAppsHook3
+    ];
   buildInputs = lib.optionals stdenv.hostPlatform.isLinux [
     gtk3
     webkitgtk_4_1
