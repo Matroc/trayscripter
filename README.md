@@ -49,7 +49,7 @@ prints.
 **Requires** macOS 12 or newer, on Apple silicon or Intel. One disk image
 serves both architectures.
 
-1. Download `trayscripter-macos-universal.dmg` from the releases page and open
+1. Download `trayscripter-universal-macos.dmg` from the releases page and open
    it.
 2. Drag `Trayscripter` to `Applications`.
 3. Open `Trayscripter`. It is not signed or notarised: the first time macOS

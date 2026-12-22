@@ -107,7 +107,7 @@ jobs:
         run: |
           mkdir -p dist
           bash scripts/bundle-macos.sh target/trayscripter-universal dist "${{ steps.version.outputs.version }}"
-          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
+          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-universal-macos.dmg
 
       - name: Package Windows
         if: runner.os == 'Windows'
@@ -144,7 +144,7 @@ jobs:
           test "$archs" = "arm64 x86_64 "
           mount="$RUNNER_TEMP/mnt"
           mkdir -p "$mount"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-macos-universal.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-universal-macos.dmg
           "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
           archs=$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
           test "$archs" = "arm64 x86_64 "
@@ -172,8 +172,8 @@ jobs:
         if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         uses: actions/upload-artifact@v6
         with:
-          name: trayscripter-macos-universal
-          path: dist/trayscripter-macos-universal.dmg
+          name: trayscripter-universal-macos
+          path: dist/trayscripter-universal-macos.dmg
 
       - name: Upload artifact (Windows)
         if: runner.os == 'Windows'

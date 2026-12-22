@@ -127,7 +127,7 @@ jobs:
         run: |
           mkdir -p dist
           bash scripts/bundle-macos.sh target/trayscripter-universal dist "${{ steps.version.outputs.version }}"
-          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
+          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-universal-macos.dmg
 
       - name: Package Windows
         if: github.event_name != 'pull_request' && runner.os == 'Windows'
@@ -164,7 +164,7 @@ jobs:
           test -f "$app/Contents/MacOS/trayscripter"
           mount="$RUNNER_TEMP/mnt"
           mkdir -p "$mount"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-macos-universal.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-universal-macos.dmg
           "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
           archs=$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
           test "$archs" = "arm64 x86_64 "
@@ -192,8 +192,8 @@ jobs:
         if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         uses: actions/upload-artifact@v6
         with:
-          name: nightly-macos-universal
-          path: dist/trayscripter-macos-universal.dmg
+          name: nightly-universal-macos
+          path: dist/trayscripter-universal-macos.dmg
 
       - name: Upload artifact (Windows)
         if: github.event_name != 'pull_request' && runner.os == 'Windows'

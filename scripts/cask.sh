@@ -9,7 +9,7 @@
 set -eu
 
 version=${1:?usage: cask.sh <version>}
-url="https://github.com/Matroc/trayscripter/releases/download/v${version}/trayscripter-macos-universal.dmg"
+url="https://github.com/Matroc/trayscripter/releases/download/v${version}/trayscripter-universal-macos.dmg"
 sri=$(nix store prefetch-file --json --hash-type sha256 "$url" 2>/dev/null | jq -r .hash) || sri=
 if [ -z "$sri" ] || [ "$sri" = "null" ]; then
   printf '%s\n' "cask.sh: cannot download ${url}" >&2
@@ -23,7 +23,7 @@ cask "trayscripter" do
   version "${version}"
   sha256 "${hex}"
 
-  url "https://github.com/Matroc/trayscripter/releases/download/v#{version}/trayscripter-macos-universal.dmg"
+  url "https://github.com/Matroc/trayscripter/releases/download/v#{version}/trayscripter-universal-macos.dmg"
   name "Trayscripter"
   desc "Menu bar tray for xbar and SwiftBar plugins"
   homepage "https://github.com/Matroc/trayscripter"

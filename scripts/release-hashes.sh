@@ -39,7 +39,7 @@ entry() {
 
 linux_x86=$(hash_of trayscripter-x86_64-unknown-linux-gnu.tar.gz)
 linux_arm=$(hash_of trayscripter-aarch64-unknown-linux-gnu.tar.gz)
-macos=$(hash_of trayscripter-macos-universal.dmg)
+macos=$(hash_of trayscripter-universal-macos.dmg)
 
 cat <<'HEADER'
 # The current release: its version, and the artifact each Nix system installs.
@@ -54,7 +54,7 @@ printf '  version = "%s";\n' "$version"
 printf '  systems = {\n'
 entry x86_64-linux trayscripter-x86_64-unknown-linux-gnu.tar.gz "$linux_x86"
 entry aarch64-linux trayscripter-aarch64-unknown-linux-gnu.tar.gz "$linux_arm"
-entry x86_64-darwin trayscripter-macos-universal.dmg "$macos"
-entry aarch64-darwin trayscripter-macos-universal.dmg "$macos"
+entry x86_64-darwin trayscripter-universal-macos.dmg "$macos"
+entry aarch64-darwin trayscripter-universal-macos.dmg "$macos"
 printf '  };\n'
 printf '}\n'

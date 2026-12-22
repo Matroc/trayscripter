@@ -32,7 +32,7 @@ release is published.
    |---|---|
    | Linux x86_64 | `trayscripter-x86_64-unknown-linux-gnu.tar.gz` |
    | Linux aarch64 | `trayscripter-aarch64-unknown-linux-gnu.tar.gz` |
-   | macOS (both architectures) | `trayscripter-macos-universal.dmg` |
+   | macOS (both architectures) | `trayscripter-universal-macos.dmg` |
    | Windows x86_64 | `trayscripter-x86_64-pc-windows-msvc.zip` |
    | Windows aarch64 | `trayscripter-aarch64-pc-windows-msvc.zip` |
    | Checksums | `SHA256SUMS` |
@@ -74,7 +74,7 @@ Get-FileHash trayscripter-<target>.zip -Algorithm SHA256   # Windows
 ./trayscripter --version                           # trayscripter X.Y.Z
 ```
 
-- **macOS:** attach `trayscripter-macos-universal.dmg`; `lipo -archs
+- **macOS:** attach `trayscripter-universal-macos.dmg`; `lipo -archs
   Trayscripter.app/Contents/MacOS/trayscripter` lists `arm64` and `x86_64`;
   `/usr/bin/codesign --verify --strict Trayscripter.app` passes;
   `/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString'
@@ -134,7 +134,9 @@ One-time setup, per channel.
 
 The `pages` branch is an orphan branch whose root is the Pages site, served at
 `https://matroc.github.io/trayscripter/`. Create it once with an initial commit,
-then set **Settings → Pages → Deploy from a branch → `pages` / root**.
+then set **Settings → Pages → Build and deployment → Source → GitHub Actions**.
+The site is deployed by `.github/workflows/pages.yml` from that branch; the
+branch-based Pages builder is not used.
 
 ```sh
 git checkout --orphan pages
@@ -206,7 +208,7 @@ Homebrew reads casks from `Casks/**/*.rb` under the clone root.
 | `FLATPAK_GPG_KEY` | secret | `flatpak` | `deploy-flatpak` | Base64 of the armored private signing key |
 | `FLATPAK_GPG_KEY_ID` | variable | `flatpak` | `deploy-flatpak` | Fingerprint passed to `--gpg-sign` |
 | `TAP_TOKEN` | secret | `flatpak` | `deploy-tap` | Pushes the cask into `Matroc/homebrew-trayscripter` |
-| `GITHUB_TOKEN` | automatic | — | `release`, `ci`, `deploy-flatpak` | Declared per job as `contents: write`; needs no setup |
+| `GITHUB_TOKEN` | automatic | — | `release`, `ci`, `deploy-flatpak`, `pages` | Declared per job as `contents: write` or `pages: write`; needs no setup |
 
 ### Local tools
 
@@ -252,6 +254,13 @@ nightly Nix flake. Two workflows push to it under the same concurrency group
 The repository files are rebuilt from the downloaded per-arch artifacts, never
 edited by hand.
 
+`pages.yml` deploys that branch after a successful non-PR `ci` or
+`deploy-flatpak` run on `main`, or by manual dispatch. It checks out `pages`,
+runs `actions/configure-pages`, uploads the tree with
+`actions/upload-pages-artifact` and deploys with `actions/deploy-pages`. Pages
+must be configured with Source **GitHub Actions**; this replaces the managed
+branch builder and its deprecated Node 20 artifact action.
+
 ### The release workflow
 
 `.github/workflows/release.yml` runs on a `v*` tag push or `workflow_dispatch`:
@@ -270,7 +279,7 @@ edited by hand.
   the x86_64 target, builds both slices, merges them with `lipo`, runs
   `scripts/bundle-macos.sh` once on the universal binary (which also ad-hoc
   signs it), builds the DMG with `scripts/dmg-macos.sh`, and uploads
-  `trayscripter-macos-universal.dmg`. The Intel runner runs the gate and native
+  `trayscripter-universal-macos.dmg`. The Intel runner runs the gate and native
   x86 tests only.
 - Windows packages a `.zip` with the binary and licence files, using `pwsh`
   `Compress-Archive`.

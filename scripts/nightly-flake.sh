@@ -37,7 +37,7 @@ sri_of() {
 
 linux_x86=$(sri_of trayscripter-x86_64-unknown-linux-gnu.tar.gz)
 linux_arm=$(sri_of trayscripter-aarch64-unknown-linux-gnu.tar.gz)
-macos=$(sri_of trayscripter-macos-universal.dmg)
+macos=$(sri_of trayscripter-universal-macos.dmg)
 
 mkdir -p "$out/nix" "$out/modules"
 cp nix/binary.nix "$out/nix/binary.nix"
@@ -54,8 +54,8 @@ cat > "$out/flake.nix" <<EOF
       artifacts = {
         x86_64-linux = { asset = "trayscripter-x86_64-unknown-linux-gnu.tar.gz"; hash = "${linux_x86}"; };
         aarch64-linux = { asset = "trayscripter-aarch64-unknown-linux-gnu.tar.gz"; hash = "${linux_arm}"; };
-        x86_64-darwin = { asset = "trayscripter-macos-universal.dmg"; hash = "${macos}"; };
-        aarch64-darwin = { asset = "trayscripter-macos-universal.dmg"; hash = "${macos}"; };
+        x86_64-darwin = { asset = "trayscripter-universal-macos.dmg"; hash = "${macos}"; };
+        aarch64-darwin = { asset = "trayscripter-universal-macos.dmg"; hash = "${macos}"; };
       };
     in {
       packages = forAll (pkgs: system: {

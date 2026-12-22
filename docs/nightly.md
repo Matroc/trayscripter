@@ -16,7 +16,7 @@ stable names, so a URL keeps working while its content changes:
 |---|---|
 | Linux x86_64 | `trayscripter-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux aarch64 | `trayscripter-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (both architectures) | `trayscripter-macos-universal.dmg` |
+| macOS (both architectures) | `trayscripter-universal-macos.dmg` |
 | Windows x86_64 | `trayscripter-x86_64-pc-windows-msvc.zip` |
 | Windows aarch64 | `trayscripter-aarch64-pc-windows-msvc.zip` |
 | Checksums | `SHA256SUMS` |

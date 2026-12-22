@@ -56,22 +56,26 @@ if [ -n "$source_dir" ]; then
   src_x86="      - type: archive
         only-arches: [x86_64]
         path: ${dir}/${asset_x86}
-        sha256: ${hash_x86}"
+        sha256: ${hash_x86}
+        strip-components: 0"
   src_arm="      - type: archive
         only-arches: [aarch64]
         path: ${dir}/${asset_arm}
-        sha256: ${hash_arm}"
+        sha256: ${hash_arm}
+        strip-components: 0"
 else
   hash_x86=$(prefetch "${base}/${asset_x86}")
   hash_arm=$(prefetch "${base}/${asset_arm}")
   src_x86="      - type: archive
         only-arches: [x86_64]
         url: ${base}/${asset_x86}
-        sha256: ${hash_x86}"
+        sha256: ${hash_x86}
+        strip-components: 0"
   src_arm="      - type: archive
         only-arches: [aarch64]
         url: ${base}/${asset_arm}
-        sha256: ${hash_arm}"
+        sha256: ${hash_arm}
+        strip-components: 0"
 fi
 
 metainfo=packaging/flatpak/com.trayscripter.app.metainfo.xml
