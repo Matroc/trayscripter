@@ -8,8 +8,9 @@ broken at any time.
 ## What it is
 
 The `nightly` prerelease on the releases page, replaced on every push to
-`main` (`.github/workflows/nightly.yml`). Its assets have stable names, so a
-URL keeps working while its content changes:
+`main` by the `nightly` jobs in `.github/workflows/ci.yml`. It is published
+only when the same run's gate and packaging jobs succeed. Its assets have
+stable names, so a URL keeps working while its content changes:
 
 | Platform | Asset |
 |---|---|

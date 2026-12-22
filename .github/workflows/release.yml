@@ -66,6 +66,9 @@ jobs:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
+      - name: Add x86_64 macOS target
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -78,7 +81,18 @@ jobs:
       - name: Test
         run: cargo test --target ${{ matrix.target }}
       - name: Build
+        if: runner.os != 'macOS'
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build macOS universal
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          /usr/bin/lipo -create \
+            target/aarch64-apple-darwin/release/trayscripter \
+            target/x86_64-apple-darwin/release/trayscripter \
+            -output target/trayscripter-universal
 
       - name: Package Linux
         if: runner.os == 'Linux'
@@ -88,11 +102,12 @@ jobs:
           cp LICENSE NOTICE THIRD_PARTY.md dist/
           tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter LICENSE NOTICE THIRD_PARTY.md
 
-      - name: Package macOS
-        if: runner.os == 'macOS'
+      - name: Package macOS universal
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         run: |
-          bash scripts/bundle-macos.sh target/${{ matrix.target }}/release/trayscripter dist "${{ steps.version.outputs.version }}"
-          cp LICENSE NOTICE THIRD_PARTY.md dist/
+          mkdir -p dist
+          bash scripts/bundle-macos.sh target/trayscripter-universal dist "${{ steps.version.outputs.version }}"
+          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
 
       - name: Package Windows
         if: runner.os == 'Windows'
@@ -114,7 +129,7 @@ jobs:
             = "LICENSE NOTICE THIRD_PARTY.md trayscripter "
 
       - name: Smoke test (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         shell: bash
         run: |
           app="dist/Trayscripter.app"
@@ -125,6 +140,15 @@ jobs:
           # The bundle is what LaunchServices activates, so it has to be whole.
           test -f "$app/Contents/Info.plist"
           test -f "$app/Contents/MacOS/trayscripter"
+          archs=$(/usr/bin/lipo -archs "$app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
+          test "$archs" = "arm64 x86_64 "
+          mount="$RUNNER_TEMP/mnt"
+          mkdir -p "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-macos-universal.dmg
+          "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
+          archs=$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
+          test "$archs" = "arm64 x86_64 "
+          hdiutil detach "$mount"
 
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
@@ -145,11 +169,11 @@ jobs:
           path: trayscripter-${{ matrix.target }}.tar.gz
 
       - name: Upload artifact (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         uses: actions/upload-artifact@v6
         with:
-          name: macos-app-${{ matrix.target }}
-          path: dist/Trayscripter.app
+          name: trayscripter-macos-universal
+          path: dist/trayscripter-macos-universal.dmg
 
       - name: Upload artifact (Windows)
         if: runner.os == 'Windows'
@@ -158,46 +182,8 @@ jobs:
           name: trayscripter-${{ matrix.target }}
           path: trayscripter-${{ matrix.target }}.zip
 
-  macos-universal:
-    name: macos-universal
-    needs: build
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v7
-        with:
-          name: macos-app-aarch64-apple-darwin
-          path: arm
-      - uses: actions/download-artifact@v7
-        with:
-          name: macos-app-x86_64-apple-darwin
-          path: intel
-      - name: Merge and package
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp -R arm/Trayscripter.app dist/Trayscripter.app
-          /usr/bin/lipo -create arm/Trayscripter.app/Contents/MacOS/trayscripter \
-            intel/Trayscripter.app/Contents/MacOS/trayscripter \
-            -output dist/Trayscripter.app/Contents/MacOS/trayscripter
-          /usr/bin/codesign --force --sign - dist/Trayscripter.app
-          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
-      - name: Smoke test
-        shell: bash
-        run: |
-          mount="$RUNNER_TEMP/mnt"
-          mkdir -p "$mount"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount" trayscripter-macos-universal.dmg
-          "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
-          test "$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter")" = "x86_64 arm64"
-          hdiutil detach "$mount"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: trayscripter-macos-universal
-          path: trayscripter-macos-universal.dmg
-
   release:
-    needs: [build, macos-universal]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -75,7 +75,7 @@ Get-FileHash trayscripter-<target>.zip -Algorithm SHA256   # Windows
 ```
 
 - **macOS:** attach `trayscripter-macos-universal.dmg`; `lipo -archs
-  Trayscripter.app/Contents/MacOS/trayscripter` prints `x86_64 arm64`;
+  Trayscripter.app/Contents/MacOS/trayscripter` lists `arm64` and `x86_64`;
   `/usr/bin/codesign --verify --strict Trayscripter.app` passes;
   `/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString'
   Trayscripter.app/Contents/Info.plist` equals the tag. The bundle is ad-hoc
@@ -206,7 +206,7 @@ Homebrew reads casks from `Casks/**/*.rb` under the clone root.
 | `FLATPAK_GPG_KEY` | secret | `flatpak` | `deploy-flatpak` | Base64 of the armored private signing key |
 | `FLATPAK_GPG_KEY_ID` | variable | `flatpak` | `deploy-flatpak` | Fingerprint passed to `--gpg-sign` |
 | `TAP_TOKEN` | secret | `flatpak` | `deploy-tap` | Pushes the cask into `Matroc/homebrew-trayscripter` |
-| `GITHUB_TOKEN` | automatic | — | `release`, `nightly`, `deploy-flatpak` | Declared per job as `contents: write`; needs no setup |
+| `GITHUB_TOKEN` | automatic | — | `release`, `ci`, `deploy-flatpak` | Declared per job as `contents: write`; needs no setup |
 
 ### Local tools
 
@@ -247,7 +247,7 @@ nightly Nix flake. Two workflows push to it under the same concurrency group
 
 - `deploy-flatpak.yml` writes the OSTree repository at the root, the two
   `.flatpakrepo`/`.flatpakref` files, and the summary.
-- `nightly.yml` writes `nightly/flake.tar.gz`.
+- `ci.yml` (its nightly jobs) writes `nightly/flake.tar.gz`.
 
 The repository files are rebuilt from the downloaded per-arch artifacts, never
 edited by hand.
@@ -266,25 +266,36 @@ edited by hand.
 | `aarch64-pc-windows-msvc` | `windows-11-arm` |
 
 - Linux packages a `.tar.gz` with the binary and licence files.
-- macOS runs `scripts/bundle-macos.sh` to build and ad-hoc sign
-  `Trayscripter.app` and uploads it as `macos-app-<target>`.
+- macOS runs the suite natively on both runners. The arm64 runner also installs
+  the x86_64 target, builds both slices, merges them with `lipo`, runs
+  `scripts/bundle-macos.sh` once on the universal binary (which also ad-hoc
+  signs it), builds the DMG with `scripts/dmg-macos.sh`, and uploads
+  `trayscripter-macos-universal.dmg`. The Intel runner runs the gate and native
+  x86 tests only.
 - Windows packages a `.zip` with the binary and licence files, using `pwsh`
   `Compress-Archive`.
-- `macos-universal` merges the two `Trayscripter.app` uploads with `lipo`,
-  re-signs ad-hoc, and builds the DMG with `scripts/dmg-macos.sh`; its smoke
-  test mounts the DMG, runs `--version`, and checks `lipo -archs`.
 - Every archive is smoke-tested before upload: the Linux tarball by listing its
   contents and running `--version`, the Windows ZIP by extracting it and
-  checking the exit code (the release build has no console) and its file names.
+  checking the exit code (the release build has no console) and its file names,
+  and the macOS DMG by mounting it, running `--version`, verifying the signature
+  and checking `lipo -archs` lists both `arm64` and `x86_64`.
 - `release` downloads the `trayscripter-*` artifacts, writes `SHA256SUMS` over
   `*.tar.gz *.dmg *.zip`, and publishes the release (draft on dispatch).
 
-### The nightly workflow
+### The nightly jobs
 
-`.github/workflows/nightly.yml` runs after a successful `ci` on `main` or by
-dispatch. It builds the same six targets from that exact commit and packages
-the same artifact names: Linux `.tar.gz`, the universal macOS DMG, Windows
-`.zip`, plus `SHA256SUMS`. The `publish` job:
+`.github/workflows/ci.yml` runs on every push to `main`, every pull request and
+`workflow_dispatch`. Pull requests run only the gate (`audit`, the `check`
+matrix, `no-webview` and `page`). A push to `main` or a dispatch also runs the
+release build and packaging inside the same `check` matrix jobs, then
+`publish`; every job in the run must pass before `publish` starts.
+
+The `check` matrix runs the suite on the six targets, then builds
+`cargo build --release --target <target>`, packages the same artifact names as
+a release — Linux `.tar.gz`, the universal macOS DMG, Windows `.zip` — and
+smoke-tests each archive. On macOS the arm64 job cross-builds the x86_64 slice,
+merges both with `lipo`, bundles and ad-hoc signs the universal app, builds the
+DMG, and smoke-tests it; the Intel job is check-only. The `publish` job:
 
 1. Writes `SHA256SUMS`.
 2. Runs `scripts/nightly-flake.sh dist snap` and commits `snap/flake.tar.gz` to
@@ -294,7 +305,8 @@ the same artifact names: Linux `.tar.gz`, the universal macOS DMG, Windows
    (`make_latest: false`, so `releases/latest` stays on the stable release).
 
 The binaries report `{version}+{commit}`; the macOS bundle keeps the plain
-version in its plist.
+version in its plist. Job-level concurrency cancels superseded check jobs per
+target while `publish` stays in the non-cancelling `pages` group.
 
 ### Nix: stable and nightly
 
@@ -352,9 +364,10 @@ create access to the XDG config/data directories, so plugins in
 
 `deploy-flatpak.yml` runs on a push to `main` touching `packaging/flatpak/**`:
 
-1. `flatpak` matrix builds each architecture in turn: downloads the release
-   tarball for that target, regenerates the manifest with `--source-dir`,
-   installs the runtime/SDK, imports the signing key, runs `flatpak-builder
+1. `flatpak` matrix builds each architecture in turn: downloads both Linux
+   tarballs (the manifest declares a per-architecture archive source for each),
+   regenerates the manifest with `--source-dir`, installs the runtime/SDK,
+   imports the signing key, runs `flatpak-builder
    --repo=… --gpg-sign=<id> --default-branch=stable`, runs `flatpak
    build-update-repo --gpg-sign=<id>`, and uploads the repository artifact.
 2. `flatpak-deploy` downloads both repositories, clones `pages`, merges
@@ -375,6 +388,6 @@ https://matroc.github.io/trayscripter/trayscripter.flatpakrepo` and install
 | `scripts/cask.sh` | `<version>` | Downloads the DMG; writes `tap/Casks/trayscripter.rb` | `release.sh` |
 | `scripts/scoop-manifest.sh` | `<version>` | Downloads the Windows ZIPs; writes `bucket/trayscripter.json` | `release.sh` |
 | `scripts/flatpak-manifest.sh` | `<version> [--source-dir <dir>]` | Downloads (or hashes local) Linux tarballs; writes the manifest to stdout; rewrites the metainfo release line | `release.sh`, `deploy-flatpak.yml` |
-| `scripts/nightly-flake.sh` | `<dist-dir> <out-dir>` | Reads `dist/SHA256SUMS` and `Cargo.toml`; writes `flake.nix`, copies `nix/binary.nix` and `modules/home-manager.nix`, packs `flake.tar.gz` | `nightly.yml` |
-| `scripts/bundle-macos.sh` | `<binary> <out-dir> <version>` | Builds and ad-hoc signs `Trayscripter.app` | `release.yml`, `nightly.yml` |
-| `scripts/dmg-macos.sh` | `<app> <out-dir> <file-name>` | Builds the drag-to-Applications DMG with `hdiutil` | `macos-universal` job |
+| `scripts/nightly-flake.sh` | `<dist-dir> <out-dir>` | Reads `dist/SHA256SUMS` and `Cargo.toml`; writes `flake.nix`, copies `nix/binary.nix` and `modules/home-manager.nix`, packs `flake.tar.gz` | `ci.yml` |
+| `scripts/bundle-macos.sh` | `<binary> <out-dir> <version>` | Builds and ad-hoc signs `Trayscripter.app` | `release.yml`, `ci.yml` |
+| `scripts/dmg-macos.sh` | `<app> <out-dir> <file-name>` | Builds the drag-to-Applications DMG with `hdiutil` | `ci.yml`, `release.yml` |

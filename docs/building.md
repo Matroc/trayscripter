@@ -261,7 +261,8 @@ The Windows check needs the target's standard library and nothing else, because
 stops with `E0463 … target may not be installed`, and even with it a Linux host
 has no SDK or `xcrun`, so the `cc` the build would use rejects
 `-arch`/`-mmacosx-version-min` for a target that links. A macOS build is checked
-on macOS (the release workflow's `macos-15` and `macos-15-intel` runners).
+on macOS (the release workflow's `macos-15` runner builds both slices, and its
+`macos-15-intel` runner runs the native x86 tests).
 
 ## Documentation images
 

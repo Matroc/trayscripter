@@ -1,20 +1,24 @@
 name: ci
 
+# One workflow per push and pull request. Pull requests stop after the gate;
+# pushes to main (and a manual dispatch) also package the release artifacts
+# and publish the nightly. Job-level concurrency cancels superseded check jobs
+# while the publish job stays in the non-cancelling `pages` group.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: "ci-${{ github.ref }}"
-  cancel-in-progress: true
-
 jobs:
   audit:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: "ci-${{ github.ref }}-audit"
+      cancel-in-progress: true
     # The action publishes its result as a check run, which needs `checks: write`
     # on top of the workflow's read-only default.
     permissions:
@@ -51,6 +55,9 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: "ci-${{ github.ref }}-check-${{ matrix.target }}"
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v5
       - name: Install Linux dependencies
@@ -63,6 +70,9 @@ jobs:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
+      - name: Add x86_64 macOS target
+        if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -74,9 +84,129 @@ jobs:
         run: bash scripts/test-page.sh
       - name: Test
         run: cargo test
+      - name: Version
+        id: version
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sha="${{ github.sha }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        if: github.event_name != 'pull_request' && runner.os != 'macOS'
+        env:
+          # `--version` reports `{crate version}+{commit}` for this build; a
+          # release build leaves it unset and stays plain semver.
+          TRAYSCRIPTER_BUILD: ${{ steps.version.outputs.short }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build macOS universal
+        if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        env:
+          TRAYSCRIPTER_BUILD: ${{ steps.version.outputs.short }}
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          /usr/bin/lipo -create \
+            target/aarch64-apple-darwin/release/trayscripter \
+            target/x86_64-apple-darwin/release/trayscripter \
+            -output target/trayscripter-universal
+
+      - name: Package Linux
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/trayscripter dist/
+          cp LICENSE NOTICE THIRD_PARTY.md dist/
+          tar -C dist -czf trayscripter-${{ matrix.target }}.tar.gz trayscripter LICENSE NOTICE THIRD_PARTY.md
+
+      - name: Package macOS universal
+        if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: |
+          mkdir -p dist
+          bash scripts/bundle-macos.sh target/trayscripter-universal dist "${{ steps.version.outputs.version }}"
+          sh scripts/dmg-macos.sh dist/Trayscripter.app dist trayscripter-macos-universal.dmg
+
+      - name: Package Windows
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/trayscripter.exe" dist/
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "trayscripter-${{ matrix.target }}.zip" -Force
+
+      - name: Smoke test (Linux)
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf "trayscripter-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+          test "$("$RUNNER_TEMP/smoke/trayscripter" --version)" \
+            = "trayscripter ${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}"
+
+      - name: Smoke test (macOS)
+        if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          app="dist/Trayscripter.app"
+          test "$("$app/Contents/MacOS/trayscripter" --version)" \
+            = "trayscripter ${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}"
+          /usr/bin/codesign --verify --strict "$app"
+          # The plist carries the release version, not the nightly suffix.
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" \
+            = "${{ steps.version.outputs.version }}"
+          archs=$(/usr/bin/lipo -archs "$app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
+          test "$archs" = "arm64 x86_64 "
+          test -f "$app/Contents/Info.plist"
+          test -f "$app/Contents/MacOS/trayscripter"
+          mount="$RUNNER_TEMP/mnt"
+          mkdir -p "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-macos-universal.dmg
+          "$mount/Trayscripter.app/Contents/MacOS/trayscripter" --version
+          archs=$(/usr/bin/lipo -archs "$mount/Trayscripter.app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
+          test "$archs" = "arm64 x86_64 "
+          hdiutil detach "$mount"
+
+      - name: Smoke test (Windows)
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke"
+          Expand-Archive -Path "trayscripter-${{ matrix.target }}.zip" -DestinationPath $smoke -Force
+          $p = Start-Process -FilePath "$smoke\trayscripter.exe" -ArgumentList "--version" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "the packaged binary does not start"; exit 1 }
+          $names = (Get-ChildItem $smoke | Select-Object -Expand Name | Sort-Object) -join " "
+          if ($names -ne "LICENSE NOTICE THIRD_PARTY.md trayscripter.exe") { Write-Error "unexpected archive contents: $names"; exit 1 }
+
+      - name: Upload artifact (Linux)
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: nightly-${{ matrix.target }}
+          path: trayscripter-${{ matrix.target }}.tar.gz
+
+      - name: Upload artifact (macOS)
+        if: github.event_name != 'pull_request' && runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        uses: actions/upload-artifact@v6
+        with:
+          name: nightly-macos-universal
+          path: dist/trayscripter-macos-universal.dmg
+
+      - name: Upload artifact (Windows)
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: nightly-${{ matrix.target }}
+          path: trayscripter-${{ matrix.target }}.zip
 
   no-webview:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: "ci-${{ github.ref }}-no-webview"
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v5
       - name: Install Linux dependencies
@@ -95,9 +225,89 @@ jobs:
   # not wait for six toolchains to install.
   page:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: "ci-${{ github.ref }}-page"
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: 22
       - run: bash scripts/test-page.sh
+
+  publish:
+    needs: [audit, check, no-webview, page]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sha="${{ github.sha }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.dmg *.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: Generate the nightly flake
+        env:
+          GITHUB_SHA: ${{ steps.version.outputs.sha }}
+        run: sh scripts/nightly-flake.sh dist snap
+      - name: Deploy the nightly flake to Pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --branch pages --depth 1 \
+            "https://x-access-token:$GITHUB_TOKEN@github.com/Matroc/trayscripter.git" pages
+          mkdir -p pages/nightly
+          cp snap/flake.tar.gz pages/nightly/flake.tar.gz
+          cd pages
+          git add -A
+          git diff --cached --quiet || git -c user.name=github-actions -c user.email=actions@github.com \
+            commit -m "nightly ${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}"
+          git push
+      - name: Move the nightly tag
+        shell: bash
+        run: |
+          # The release action never moves an existing tag, so the pointer is
+          # moved here: `nightly` names the newest green `main`, and checking
+          # it out should give that commit, not the one it was created on.
+          git tag -f nightly "${{ steps.version.outputs.sha }}"
+          git push --force origin refs/tags/nightly
+      - uses: softprops/action-gh-release@v3
+        with:
+          # One rolling page, with the tag moved to this commit just above and
+          # the assets and body replaced on every run. `make_latest: false`
+          # keeps `releases/latest` on the stable release, and `prerelease`
+          # marks this as not a release.
+          tag_name: nightly
+          name: nightly ${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}
+          body: |
+            Built from `main` at ${{ steps.version.outputs.sha }}
+            (${{ steps.version.outputs.version }}+${{ steps.version.outputs.short }}).
+
+            These assets are replaced on every push to `main`. They are a
+            preview, not a release: there are no release notes and no stability
+            promise, and `nix/release.nix` never points at them. The stable
+            release is on the releases page.
+          prerelease: true
+          make_latest: "false"
+          files: dist/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
