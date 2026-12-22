@@ -410,6 +410,35 @@ pub(crate) fn drain_pipe(
     }
 }
 
+/// Ask the process group to stop with SIGTERM, wait up to `grace` for
+/// `child` to exit, then kill the whole group. Windows has no SIGTERM for
+/// console children, so it kills at once.
+pub fn terminate_tree(pid: u32, child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    kill_tree(pid);
+                    return;
+                }
+                Ok(None) => std::thread::sleep(POLL),
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    kill_tree(pid);
+    let _ = child.wait();
+}
+
 /// Kill a child and everything it started.
 pub fn kill_tree(pid: u32) {
     #[cfg(unix)]

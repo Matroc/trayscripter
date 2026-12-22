@@ -11,8 +11,8 @@ use crate::plugin::{self, Plugin};
 use crate::scheduler::RefreshReason;
 use crate::theme::Theme;
 
-pub use crate::process::kill_tree;
 use crate::process::ProcessSpec;
+pub use crate::process::{kill_tree, terminate_tree};
 
 static LAUNCH_TIME: LazyLock<String> = LazyLock::new(|| {
     time::OffsetDateTime::now_utc()

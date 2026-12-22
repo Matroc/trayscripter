@@ -480,6 +480,7 @@ mod tests {
                 schedule: "*/15 * * * * | nope".into(),
                 schedule_errors: vec!["nope: expected 5 fields, got 1".into()],
                 last_updated_ms: Some(1),
+                last_frame_ms: None,
                 next_due_ms: Some(2),
                 error: None,
                 output: Some(crate::parse::parse_output("H | x=1\n---\nA")),

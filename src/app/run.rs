@@ -234,6 +234,9 @@ pub fn run(
                     event_loop,
                     index,
                 );
+                if let Some(reason) = app.host.take_restart(index) {
+                    app.start_run(index, reason);
+                }
             }
             Event::UserEvent(UserEvent::Refresh { plugin, reason }) => {
                 match app.host.position(&plugin) {

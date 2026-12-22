@@ -18,9 +18,10 @@ fn defaults_match_reference_semantics() {
     let metadata = parse("");
     assert!(metadata.run_in_bash);
     assert!(!metadata.refresh_on_open);
+    assert!(!metadata.refresh_running_streamable);
     assert!(!metadata.hide_about);
     assert!(!metadata.hide_last_updated);
-    assert!(!metadata.hide_disable_plugin);
+    assert!(metadata.hide_disable_plugin);
     assert_eq!(metadata.plugin_type, "Executable");
 }
 

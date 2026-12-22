@@ -506,6 +506,7 @@ fn metadata_json(plugin: &Plugin) -> serde_json::Value {
         "environment": metadata.environment,
         "run_in_bash": metadata.run_in_bash,
         "refresh_on_open": metadata.refresh_on_open,
+        "refresh_running_streamable": metadata.refresh_running_streamable,
         "refresh_delay_secs": metadata.refresh_delay_secs,
         "collapse_on_close": metadata.collapse_on_close,
         "persistent_web_view": metadata.persistent_web_view,

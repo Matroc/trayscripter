@@ -144,10 +144,11 @@ fn find_submenu_optional<'a>(nodes: &'a [MenuNode], title: &str) -> Option<&'a M
 
 #[test]
 fn menu_order_and_mapping() {
-    let state = state(
+    let mut state = state(
         "H | tooltip=1\n---\nItem | bash=/bin/true param1=one refresh=true\n\
          Submenu\n-- Child | checked=true\n-- ---\n-- Disabled | disabled=true\nA & B",
     );
+    state.plugin.metadata.hide_disable_plugin = false;
     let model = build(&state);
     let prefix = state.plugin.id.fnv8();
     let labels = labels(&model.nodes);
@@ -161,7 +162,7 @@ fn menu_order_and_mapping() {
     assert_eq!(labels[2], "A & B");
     assert_eq!(labels[3], "<separator>");
     assert!(labels.contains(&"Refresh".to_string()));
-    assert!(labels.iter().any(|label| label.contains("Disable p")));
+    assert!(!labels.iter().any(|label| label.contains("Disable p")));
     assert!(labels
         .iter()
         .any(|label| label.starts_with("Last updated ")));
@@ -172,6 +173,11 @@ fn menu_order_and_mapping() {
         find_submenu(&model.nodes, "trayscripter").view.text.label,
         "trayscripter"
     );
+    let app = find_submenu(&model.nodes, "trayscripter");
+    let plugins = find_submenu(&app.children, "Plugins");
+    let plugin_entry = find_submenu(&plugins.children, "p");
+    let plugin_texts: Vec<String> = plugin_entry.children.iter().map(text).collect();
+    assert_eq!(plugin_texts, ["Refresh", "Disable p"]);
     assert!(!model.actions.contains_key(&format!("{prefix}:quit")));
     assert!(
         matches!(
@@ -219,9 +225,13 @@ fn variables_submenu_lists_values_and_edit_action() {
     state.plugin.metadata.variables =
         vec![trayscripter::metadata::parse_variable(r#"string(NAME="World"): who"#).unwrap()];
     let model = build(&state);
-    let prefix = state.plugin.id.fnv8();
-    assert!(model.actions.contains_key(&format!("{prefix}:edit-vars")));
-    let variables = find_submenu(&model.nodes, "Variables");
+    assert!(model.actions.contains_key("app:edit-vars:0"));
+    let plugins = find_submenu(
+        &find_submenu(&model.nodes, "trayscripter").children,
+        "Plugins",
+    );
+    let plugin_menu = find_submenu(&plugins.children, "p");
+    let variables = find_submenu(&plugin_menu.children, "Variables");
     let texts = labels(&variables.children);
     assert_eq!(texts[0], "NAME = World");
     // The row opens the window's Variables tab; it no longer opens the file.
@@ -284,11 +294,21 @@ fn invalid_vars_file_is_surfaced_and_values_are_shown() {
     ));
     std::fs::write(&vars, "not json").unwrap();
     let model = build(&state);
-    let texts = labels(&find_submenu(&model.nodes, "Variables").children);
+    let plugins = find_submenu(
+        &find_submenu(&model.nodes, "trayscripter").children,
+        "Plugins",
+    );
+    let plugin_menu = find_submenu(&plugins.children, "p");
+    let texts = labels(&find_submenu(&plugin_menu.children, "Variables").children);
     assert!(texts.iter().any(|label| label.contains("Vars file error")));
     std::fs::write(&vars, r#"{"NAME":"a&b"}"#).unwrap();
     let model = build(&state);
-    let texts = labels(&find_submenu(&model.nodes, "Variables").children);
+    let plugins = find_submenu(
+        &find_submenu(&model.nodes, "trayscripter").children,
+        "Plugins",
+    );
+    let plugin_menu = find_submenu(&plugins.children, "p");
+    let texts = labels(&find_submenu(&plugin_menu.children, "Variables").children);
     assert!(
         texts.iter().any(|label| label.contains("NAME = a&b")),
         "{texts:?}"
@@ -338,9 +358,11 @@ fn plugin_menu_offers_the_management_submenu() {
 
 #[test]
 fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
-    let first = state("H\n---\nA | bash=/bin/true");
+    let mut first = state("H\n---\nA | bash=/bin/true");
+    first.plugin.metadata.hide_disable_plugin = false;
     let mut second = state("H2\n---\nB | bash=/bin/true");
     second.plugin.paths.name = "other".to_string();
+    second.plugin.metadata.hide_disable_plugin = false;
     let states = [first, second];
     let model = menu::model(0, &states, &[], false, Theme::Light, 2.0, false).unwrap();
     let plugins = find_submenu(&model.nodes, "Plugins");
@@ -352,9 +374,12 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
             panic!("expected a submenu, got {:?}", text(node));
         };
         let texts = labels(&submenu.children);
-        assert_eq!(texts[0], "Refresh");
-        assert!(texts[1].starts_with("Disable "));
-        assert_eq!(texts.len(), 2, "no time-dependent rows: {texts:?}");
+        let expected = if index == 0 {
+            "Disable p"
+        } else {
+            "Disable other"
+        };
+        assert_eq!(texts, ["Refresh", expected]);
         assert!(model.actions.contains_key(&format!("app:refresh:{index}")));
         assert!(model.actions.contains_key(&format!("app:disable:{index}")));
         assert!(
@@ -378,6 +403,22 @@ fn plugins_submenu_nests_refresh_and_disable_per_plugin() {
     );
     assert!(app.actions.contains_key("app:quit"));
     assert!(app.actions.contains_key("app:refresh:1"));
+
+    // The default hides the Disable row.
+    let hidden = state("H\n---\nA | bash=/bin/true");
+    let model = menu::model(
+        0,
+        std::slice::from_ref(&hidden),
+        &[],
+        false,
+        Theme::Light,
+        2.0,
+        false,
+    )
+    .unwrap();
+    let plugins = find_submenu(&model.nodes, "Plugins");
+    let plugin_entry = find_submenu(&plugins.children, "p");
+    assert_eq!(labels(&plugin_entry.children), ["Refresh"]);
 }
 
 #[test]

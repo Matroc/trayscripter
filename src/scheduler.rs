@@ -92,6 +92,11 @@ pub struct PluginState {
     pub schedule_errors: Vec<String>,
     pub header_index: usize,
     pub last_updated: Option<Instant>,
+    /// Wall-clock ms of the most recent stream frame, when one arrived.
+    pub last_frame_ms: Option<i64>,
+    /// The reason a cancelled restartable stream is restarted with once the
+    /// stream reports Ended.
+    pub restart_after_stream: Option<RefreshReason>,
     pub run_seq: u64,
     /// Consecutive failed runs, reset by a success. It decides the backoff.
     pub failures: u32,
@@ -117,6 +122,8 @@ impl PluginState {
             schedule_errors,
             header_index: 0,
             last_updated: None,
+            last_frame_ms: None,
+            restart_after_stream: None,
             run_seq: 0,
             failures: 0,
             last_run: None,
@@ -132,16 +139,34 @@ impl PluginState {
         self.schedule = schedule;
         self.schedule_errors = schedule_errors;
         self.next_due = None;
+        self.last_frame_ms = None;
+        self.restart_after_stream = None;
         self.child = Arc::new(Mutex::new(None));
         self.cancel = Arc::new(AtomicBool::new(false));
         self.stdin = Arc::new(Mutex::new(None));
     }
 
     fn now_due(&self, now: Instant) -> bool {
-        !self.is_running()
-            && !self.is_queued()
+        !self.is_queued()
             && !self.is_blocked()
+            && (!self.is_running() || self.restartable_stream())
             && self.next_due.is_some_and(|due| due <= now)
+    }
+
+    /// A stream that may be restarted while it runs, when its header allows it.
+    pub(crate) fn restartable_stream(&self) -> bool {
+        self.plugin.metadata.refresh_running_streamable
+            && self
+                .plugin
+                .metadata
+                .plugin_type
+                .eq_ignore_ascii_case("streamable")
+    }
+
+    /// A stream started: the interval keeps running under it, so a
+    /// restartable stream is restarted on time instead of after it ends.
+    pub fn stream_started(&mut self, now: Instant) {
+        self.next_due = next_run(now, local_now(), &self.schedule, self.plugin.interval());
     }
 
     /// Whether a run of this plugin has started and not reported yet.
@@ -303,6 +328,7 @@ impl PluginState {
         reason: RefreshReason,
     ) {
         self.last_updated = Some(now);
+        self.last_frame_ms = Some(now_millis());
         self.last_run = Some(LastRun {
             reason,
             status: None,
@@ -312,7 +338,11 @@ impl PluginState {
             stdout_truncated: truncated,
             finished_ms: now_millis(),
         });
-        self.clear();
+        // A stream that has not reported Ended is still the run in flight; a
+        // frame only clears a stale failure from an earlier run.
+        if !self.is_running() {
+            self.clear();
+        }
         self.output = Some(crate::parse::parse_output(text));
     }
 

@@ -143,6 +143,12 @@ impl PluginHost {
         }
         if state.is_running() {
             state.cancel.store(true, Ordering::SeqCst);
+            if state.restartable_stream() {
+                // The stream thread terminates the child and reports Ended; the
+                // restart runs from that report, never from this call.
+                state.restart_after_stream = Some(reason);
+                return;
+            }
             if let Ok(slot) = state.child.lock() {
                 if let Some(handle) = *slot {
                     runner::kill_tree(handle.pid);
@@ -192,6 +198,7 @@ impl PluginHost {
             // cleanup can only ever drop its own handle.
             let stdin = Arc::new(Mutex::new(None));
             state.stdin = Arc::clone(&stdin);
+            state.stream_started(Instant::now());
             let id = plugin.id.clone();
             crate::stream::spawn(
                 crate::stream::StreamRequest {
@@ -332,6 +339,13 @@ impl PluginHost {
             .release(&crate::plugin::PluginId::from(id), seq);
         self.start_queued();
         index
+    }
+
+    /// Take the reason a cancelled restartable stream should be restarted with.
+    pub fn take_restart(&mut self, index: usize) -> Option<RefreshReason> {
+        self.states
+            .get_mut(index)
+            .and_then(|state| state.restart_after_stream.take())
     }
 
     /// Apply `refreshDelay`: a refresh that would land sooner than the delay is

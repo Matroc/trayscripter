@@ -1171,6 +1171,7 @@ function statusView(plugin) {
     ["not run", plugin.blocked ? plugin.blocked : "\u2014"],
     ["next due", formatUntil(plugin.next_due_ms)],
     ["last updated", formatAge(plugin.last_updated_ms)],
+    ["last frame", formatAge(plugin.last_frame_ms)],
     ["last run", plugin.last_run ? plugin.last_run.reason + " (status " + runStatus(plugin.last_run) + ")" : "never"],
     ["last error", plugin.error ? plugin.error.message : "none"]
   ]));

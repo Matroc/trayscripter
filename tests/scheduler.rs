@@ -291,6 +291,56 @@ fn a_cancelled_stream_is_not_an_error() {
 }
 
 #[test]
+fn a_running_restartable_stream_is_due_on_its_interval() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(5))));
+    state.plugin.metadata.plugin_type = "streamable".to_string();
+    state.plugin.metadata.refresh_running_streamable = true;
+    state.begun(1);
+    state.next_due = Some(now - Duration::from_secs(1));
+    assert_eq!(
+        scheduler::due_plugins(std::slice::from_ref(&state), now),
+        vec![0]
+    );
+
+    // Without the header a running stream is never scheduled again.
+    let mut plain = PluginState::new(plugin(Some(Duration::from_secs(5))));
+    plain.plugin.metadata.plugin_type = "streamable".to_string();
+    plain.begun(1);
+    plain.next_due = Some(now - Duration::from_secs(1));
+    assert!(scheduler::due_plugins(std::slice::from_ref(&plain), now).is_empty());
+}
+
+#[test]
+fn stream_started_schedules_the_next_run_from_the_start() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
+    state.begun(1);
+    state.stream_started(now);
+    assert_eq!(state.next_due, Some(now + Duration::from_secs(60)));
+}
+
+#[test]
+fn a_frame_keeps_a_running_stream_marked_running() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
+    state.plugin.metadata.plugin_type = "streamable".to_string();
+    state.begun(1);
+    state.apply_frame("frame", false, now, RefreshReason::Manual);
+    assert!(state.is_running());
+}
+
+#[test]
+fn a_frame_records_the_last_frame_stamp() {
+    let now = Instant::now();
+    let mut state = PluginState::new(plugin(Some(Duration::from_secs(60))));
+    state.begun(1);
+    assert!(state.last_frame_ms.is_none());
+    state.apply_frame("frame", false, now, RefreshReason::Manual);
+    assert!(state.last_frame_ms.is_some());
+}
+
+#[test]
 fn set_plugin_reparses_the_schedule_and_drops_process_state() {
     let now = Instant::now();
     let mut state = PluginState::new(scheduled_plugin("*/15 * * * *", None));

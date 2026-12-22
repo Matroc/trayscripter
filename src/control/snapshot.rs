@@ -91,6 +91,7 @@ pub fn snapshot(input: Inputs<'_>) -> Snapshot {
                 last_updated_ms: state.last_updated.map(|updated| {
                     wall - now.saturating_duration_since(updated).as_millis() as i64
                 }),
+                last_frame_ms: state.last_frame_ms,
                 next_due_ms: state
                     .next_due
                     .map(|due| wall + due.saturating_duration_since(now).as_millis() as i64),

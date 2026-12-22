@@ -28,6 +28,8 @@ const POLL: Duration = Duration::from_millis(100);
 /// Bound on draining the reader after the child exits, so a descendant that
 /// keeps the pipe open cannot delay the end indefinitely.
 const DRAIN: Duration = Duration::from_secs(1);
+/// SIGTERM, up to two seconds, then SIGKILL.
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
 pub struct StreamRequest {
     pub plugin: Plugin,
@@ -192,7 +194,7 @@ fn run_stream(
                     if let Ok(mut slot) = stdin.lock() {
                         slot.take();
                     }
-                    runner::kill_tree(pid);
+                    runner::terminate_tree(pid, &mut child, TERMINATE_GRACE);
                     let _ = child.wait();
                     break None;
                 }
@@ -208,7 +210,7 @@ fn run_stream(
                 if let Ok(mut slot) = stdin.lock() {
                     slot.take();
                 }
-                runner::kill_tree(pid);
+                runner::terminate_tree(pid, &mut child, TERMINATE_GRACE);
                 let _ = child.wait();
                 break None;
             }

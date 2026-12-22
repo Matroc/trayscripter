@@ -279,6 +279,42 @@ fn trayscripter_items(
             entries.push(MenuNode::Entry(MenuEntry::action(settings_id, "Settings…")));
         }
 
+        if !state.plugin.metadata.variables.is_empty() {
+            let variables = crate::plugin::effective_variables(&state.plugin);
+            let mut children: Vec<MenuNode> = Vec::new();
+            if let Err(e) = crate::metadata::read_vars(&state.plugin.paths.vars.clone()) {
+                children.push(MenuNode::Entry(MenuEntry::label(format!(
+                    "Vars file error: {e}"
+                ))));
+            }
+            for variable in &state.plugin.metadata.variables {
+                let value = variables
+                    .get(&variable.name)
+                    .cloned()
+                    .unwrap_or_else(|| variable.default.clone());
+                children.push(MenuNode::Entry(MenuEntry::label(format!(
+                    "{} = {}",
+                    variable.name, value
+                ))));
+            }
+            let edit_id = format!("app:edit-vars:{index}");
+            actions.insert(
+                edit_id.clone(),
+                ClickAction::EditVars {
+                    plugin: state.plugin.id.clone(),
+                },
+            );
+            children.push(MenuNode::Entry(MenuEntry::action(
+                edit_id,
+                "Edit variables…",
+            )));
+            entries.push(MenuNode::Submenu(MenuSubmenu {
+                id: None,
+                view: RowView::action("Variables"),
+                children,
+            }));
+        }
+
         if !state.plugin.metadata.hide_disable_plugin {
             let disable_id = format!("app:disable:{index}");
             actions.insert(
@@ -488,42 +524,6 @@ pub fn model(
     );
     nodes.push(MenuNode::Entry(MenuEntry::action(refresh_id, "Refresh")));
 
-    if !state.plugin.metadata.variables.is_empty() {
-        let variables = crate::plugin::effective_variables(&state.plugin);
-        let mut children: Vec<MenuNode> = Vec::new();
-        if let Err(e) = crate::metadata::read_vars(&state.plugin.paths.vars.clone()) {
-            children.push(MenuNode::Entry(MenuEntry::label(format!(
-                "Vars file error: {e}"
-            ))));
-        }
-        for variable in &state.plugin.metadata.variables {
-            let value = variables
-                .get(&variable.name)
-                .cloned()
-                .unwrap_or_else(|| variable.default.clone());
-            children.push(MenuNode::Entry(MenuEntry::label(format!(
-                "{} = {}",
-                variable.name, value
-            ))));
-        }
-        let edit_id = format!("{}:edit-vars", builder.prefix);
-        builder.actions.insert(
-            edit_id.clone(),
-            ClickAction::EditVars {
-                plugin: builder.plugin_id.clone(),
-            },
-        );
-        children.push(MenuNode::Entry(MenuEntry::action(
-            edit_id,
-            "Edit variables…",
-        )));
-        nodes.push(MenuNode::Submenu(MenuSubmenu {
-            id: None,
-            view: RowView::action("Variables"),
-            children,
-        }));
-    }
-
     if let Some(error) = state.error() {
         let mut text = format!("Error: {}", error.message);
         if text.chars().count() > 120 {
@@ -561,25 +561,17 @@ pub fn model(
         )));
     }
 
-    if !metadata.hide_disable_plugin {
-        let id = format!("{}:toggle", builder.prefix);
-        builder.actions.insert(
-            id.clone(),
-            ClickAction::DisablePlugin {
-                plugin: builder.plugin_id.clone(),
-            },
-        );
-        nodes.push(MenuNode::Entry(MenuEntry::action(
-            id,
-            format!("Disable {}", state.plugin.name()),
-        )));
-    }
-
     if !metadata.hide_last_updated {
         nodes.push(MenuNode::Entry(MenuEntry::label(format!(
             "Last updated {}",
             last_updated_text(state)
         ))));
+        if let Some(frame) = state.last_frame_ms {
+            nodes.push(MenuNode::Entry(MenuEntry::label(format!(
+                "Last frame {}",
+                format_local(frame)
+            ))));
+        }
     }
 
     let app_items = trayscripter_items(
@@ -901,6 +893,7 @@ pub fn plugin_menu_signature(
             None => 0u8.hash(&mut hasher),
         }
         last_updated_text(state).hash(&mut hasher);
+        state.last_frame_ms.hash(&mut hasher);
     }
     states.len().hash(&mut hasher);
     for state in states {

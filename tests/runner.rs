@@ -449,6 +449,48 @@ fn large_stdout_is_truncated() {
     assert!(result.stdout.len() <= 1_048_576 + 4);
 }
 
+/// Start `script` in its own process group and wait until it prints `ready`,
+/// so the trap it installs is in place before the signal arrives.
+#[cfg(unix)]
+fn ready_child(script: &str) -> std::process::Child {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut ready = [0u8; 5];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    child
+}
+
+#[test]
+fn terminate_tree_stops_a_child_that_traps_term() {
+    let mut child = ready_child("trap 'exit 0' TERM; sh -c 'printf ready; exec sleep 30'");
+    let started = Instant::now();
+    trayscripter::process::terminate_tree(child.id(), &mut child, Duration::from_secs(2));
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(matches!(child.try_wait(), Ok(Some(_))));
+}
+
+#[test]
+fn terminate_tree_kills_a_child_that_ignores_term_after_the_grace() {
+    let mut child = ready_child("trap '' TERM; printf ready; while :; do sleep 0.1; done");
+    let started = Instant::now();
+    trayscripter::process::terminate_tree(child.id(), &mut child, Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    assert!(matches!(child.try_wait(), Ok(Some(_))));
+}
+
 #[test]
 fn missing_plugin_is_an_error() {
     assert!(plugin::load_one(

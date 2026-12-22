@@ -356,6 +356,7 @@ pub struct PluginSnapshot {
     /// `<swiftbar.schedule>` entries that failed to parse.
     pub schedule_errors: Vec<String>,
     pub last_updated_ms: Option<i64>,
+    pub last_frame_ms: Option<i64>,
     pub next_due_ms: Option<i64>,
     pub error: Option<RunError>,
     pub output: Option<Output>,

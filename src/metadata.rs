@@ -47,6 +47,8 @@ pub struct Metadata {
     pub environment: BTreeMap<String, String>,
     pub run_in_bash: bool,
     pub refresh_on_open: bool,
+    /// A streamable plugin whose interval restarts it while it runs.
+    pub refresh_running_streamable: bool,
     /// Seconds the next scheduled refresh is pushed out when the menu opens,
     /// so a refresh does not replace (and close) the menu right after it opens.
     pub refresh_delay_secs: Option<u64>,
@@ -75,11 +77,12 @@ impl Default for Metadata {
             hide_about: false,
             hide_run_in_terminal: false,
             hide_last_updated: false,
-            hide_disable_plugin: false,
+            hide_disable_plugin: true,
             hide_swiftbar: false,
             environment: BTreeMap::new(),
             run_in_bash: true,
             refresh_on_open: false,
+            refresh_running_streamable: false,
             refresh_delay_secs: None,
             collapse_on_close: false,
             persistent_web_view: false,
@@ -135,6 +138,9 @@ pub fn parse(script: &str) -> Metadata {
             "environment" => metadata.environment = parse_environment(&value),
             "runinbash" => metadata.run_in_bash = bool_value(&value, true),
             "refreshonopen" => metadata.refresh_on_open = bool_value(&value, false),
+            "refreshrunningstreamable" => {
+                metadata.refresh_running_streamable = bool_value(&value, false)
+            }
             "refreshdelay" => match value.trim().parse::<u64>() {
                 Ok(secs) if secs == 0 || secs > MAX_REFRESH_DELAY => {
                     log::warn!("refreshDelay {secs}s is outside 1..={MAX_REFRESH_DELAY}; ignored");
