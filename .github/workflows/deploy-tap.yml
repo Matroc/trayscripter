@@ -12,6 +12,7 @@ jobs:
   tap:
     name: homebrew-trayscripter
     runs-on: ubuntu-24.04
+    environment: flatpak
     steps:
       - uses: actions/checkout@v5
       - name: Publish tap

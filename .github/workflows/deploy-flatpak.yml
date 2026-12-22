@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths: ["packaging/flatpak/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +13,7 @@ jobs:
   flatpak:
     name: flatpak (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
+    environment: flatpak
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder gnupg ostree
       - name: Add Flathub
-        run: flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+        run: flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
       - name: Build
         env:
           FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
@@ -42,9 +44,9 @@ jobs:
           sh scripts/flatpak-manifest.sh "$version" --source-dir "$RUNNER_TEMP/sources" \
             > packaging/flatpak/com.trayscripter.app.yml
           runtime=$(awk -F'"' '/^runtime-version:/{print $2}' packaging/flatpak/com.trayscripter.app.yml)
-          flatpak install -y --noninteractive flathub org.gnome.Platform//$runtime org.gnome.Sdk//$runtime
+          flatpak --user install -y --noninteractive flathub org.gnome.Platform//$runtime org.gnome.Sdk//$runtime
           echo "$FLATPAK_GPG_KEY" | base64 -d | gpg --batch --import
-          flatpak-builder --force-clean --repo="$RUNNER_TEMP/repo" --gpg-sign="$FLATPAK_GPG_KEY_ID" \
+          flatpak-builder --user --force-clean --repo="$RUNNER_TEMP/repo" --gpg-sign="$FLATPAK_GPG_KEY_ID" \
             --default-branch=stable "$RUNNER_TEMP/builddir" packaging/flatpak/com.trayscripter.app.yml
           flatpak build-update-repo --gpg-sign="$FLATPAK_GPG_KEY_ID" "$RUNNER_TEMP/repo"
       - uses: actions/upload-artifact@v6
@@ -55,6 +57,7 @@ jobs:
   flatpak-deploy:
     needs: flatpak
     runs-on: ubuntu-24.04
+    environment: flatpak
     permissions:
       contents: write
     concurrency:

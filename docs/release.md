@@ -150,6 +150,17 @@ The branch holds the Flatpak OSTree repository at its root (`objects/`, `refs/`,
 `config`, `summary`, `summary.sig`), `trayscripter.flatpakrepo`,
 `trayscripter.flatpakref`, and `nightly/flake.tar.gz`.
 
+### The `flatpak` environment
+
+Create an environment named `flatpak` (Settings → Environments) and restrict
+its deployment branches to `main`. It holds every distribution secret and
+variable: `FLATPAK_GPG_KEY`, `FLATPAK_GPG_KEY_ID` and `TAP_TOKEN`. The jobs that
+read them (`deploy-flatpak.yml`'s `flatpak` and `flatpak-deploy` jobs, and
+`deploy-tap.yml`'s `tap` job) declare `environment: flatpak`, so the values are
+available only to those jobs on `main`. If required reviewers are configured on
+the environment, each job that declares it waits for approval; leave reviewers
+off to let pushes to `main` deploy unattended.
+
 ### Flatpak signing key
 
 The Flatpak remote is signed with a dedicated GPG key with no passphrase (a
@@ -165,9 +176,9 @@ gpg --armor --export-secret-keys "$fpr" | base64 -w0   # GitHub secret FLATPAK_G
 
 1. Commit `packaging/flatpak/trayscripter.asc` (the public key). `.gitignore`
    ignores `*.asc` and re-includes only this path.
-2. Add the fingerprint as repository variable `FLATPAK_GPG_KEY_ID` and the
-   base64 output as secret `FLATPAK_GPG_KEY` (Settings → Secrets and variables
-   → Actions).
+2. In the `flatpak` environment, add the fingerprint as variable
+   `FLATPAK_GPG_KEY_ID` and the base64 output as secret `FLATPAK_GPG_KEY`
+   (Settings → Environments → `flatpak`).
 3. Keep a backup of the private key outside the repository, for example
    `gpg --armor --export-secret-keys "$fpr" > ~/trayscripter-flatpak-secret.asc`.
    Never place it in the tree. Losing the key means generating a new one,
@@ -183,19 +194,19 @@ Homebrew reads casks from `Casks/**/*.rb` under the clone root.
 1. Create the public repository with a README commit on `main`.
 2. Create a fine-grained personal access token: resource owner `Matroc`,
    repository `homebrew-trayscripter`, permission **Contents: Read and write**.
-3. Add it as repository secret `TAP_TOKEN`.
+3. Add it as environment secret `TAP_TOKEN` on the `flatpak` environment.
 
 `deploy-tap.yml` pushes with that token; its own `permissions` is
 `contents: read`.
 
 ### Secrets and variables
 
-| Name | Kind | Used by | Purpose |
-|---|---|---|---|
-| `FLATPAK_GPG_KEY` | secret | `deploy-flatpak` | Base64 of the armored private signing key |
-| `FLATPAK_GPG_KEY_ID` | variable | `deploy-flatpak` | Fingerprint passed to `--gpg-sign` |
-| `TAP_TOKEN` | secret | `deploy-tap` | Pushes the cask into `Matroc/homebrew-trayscripter` |
-| `GITHUB_TOKEN` | automatic | `release`, `nightly`, `deploy-flatpak` | Declared per job as `contents: write`; needs no setup |
+| Name | Kind | Environment | Used by | Purpose |
+|---|---|---|---|---|
+| `FLATPAK_GPG_KEY` | secret | `flatpak` | `deploy-flatpak` | Base64 of the armored private signing key |
+| `FLATPAK_GPG_KEY_ID` | variable | `flatpak` | `deploy-flatpak` | Fingerprint passed to `--gpg-sign` |
+| `TAP_TOKEN` | secret | `flatpak` | `deploy-tap` | Pushes the cask into `Matroc/homebrew-trayscripter` |
+| `GITHUB_TOKEN` | automatic | — | `release`, `nightly`, `deploy-flatpak` | Declared per job as `contents: write`; needs no setup |
 
 ### Local tools
 
