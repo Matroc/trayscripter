@@ -138,6 +138,13 @@ then set **Settings → Pages → Build and deployment → Source → GitHub Act
 The site is deployed by `.github/workflows/pages.yml` from that branch; the
 branch-based Pages builder is not used.
 
+The `github-pages` environment must allow `main`: open **Settings →
+Environments → `github-pages` → Deployment branches and tags** and add `main`
+(remove a `pages`-only policy if one was created by the branch builder). The
+deployment runs on `main` even though it checks out the `pages` branch, so a
+`pages`-only policy rejects it with "Branch main is not allowed to deploy to
+github-pages due to environment protection rules".
+
 ```sh
 git checkout --orphan pages
 git rm -rf .
