@@ -311,3 +311,20 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           overwrite_files: true
+      - name: Remove stale nightly assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          api="https://api.github.com/repos/${{ github.repository }}"
+          release_id=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "$api/releases/tags/nightly" | jq -r .id) || exit 0
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "$api/releases/$release_id/assets?per_page=100" |
+            jq -r '.[] | "\(.id)\t\(.name)"' |
+            while IFS=$'\t' read -r id name; do
+              if [ ! -f "dist/$name" ]; then
+                echo "deleting stale nightly asset: $name"
+                curl -fsSL -X DELETE -H "Authorization: Bearer $GITHUB_TOKEN" \
+                  "$api/releases/assets/$id"
+              fi
+            done

@@ -33,6 +33,25 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: pages
+      - name: Ensure landing page
+        run: |
+          if [ ! -f index.html ]; then
+            cat > index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>Trayscripter</title></head>
+          <body>
+          <h1>Trayscripter</h1>
+          <p>Menu bar tray for xbar and SwiftBar plugins.</p>
+          <ul>
+          <li><a href="https://github.com/${{ github.repository }}">Source, releases and documentation</a></li>
+          <li><a href="trayscripter.flatpakrepo">Flatpak repository</a></li>
+          <li><a href="nightly/flake.tar.gz">Nightly Nix flake</a></li>
+          </ul>
+          </body>
+          </html>
+          EOF
+          fi
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

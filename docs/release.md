@@ -157,7 +157,9 @@ git checkout main
 
 The branch holds the Flatpak OSTree repository at its root (`objects/`, `refs/`,
 `config`, `summary`, `summary.sig`), `trayscripter.flatpakrepo`,
-`trayscripter.flatpakref`, and `nightly/flake.tar.gz`.
+`trayscripter.flatpakref`, `nightly/flake.tar.gz` and, when present, the site
+landing `index.html`. `pages.yml` creates a minimal `index.html` when the branch
+has none, so the root URL serves a page instead of 404.
 
 ### The `flatpak` environment
 
