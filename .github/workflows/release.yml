@@ -142,6 +142,7 @@ jobs:
           test -f "$app/Contents/MacOS/trayscripter"
           archs=$(/usr/bin/lipo -archs "$app/Contents/MacOS/trayscripter" | tr ' ' '\n' | sort | tr '\n' ' ')
           test "$archs" = "arm64 x86_64 "
+          hdiutil imageinfo dist/trayscripter-universal-macos.dmg | grep -q Apple_HFS
           mount="$RUNNER_TEMP/mnt"
           mkdir -p "$mount"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-universal-macos.dmg

@@ -162,6 +162,7 @@ jobs:
           test "$archs" = "arm64 x86_64 "
           test -f "$app/Contents/Info.plist"
           test -f "$app/Contents/MacOS/trayscripter"
+          hdiutil imageinfo dist/trayscripter-universal-macos.dmg | grep -q Apple_HFS
           mount="$RUNNER_TEMP/mnt"
           mkdir -p "$mount"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/trayscripter-universal-macos.dmg

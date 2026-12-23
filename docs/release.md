@@ -295,8 +295,9 @@ branch builder and its deprecated Node 20 artifact action.
 - Every archive is smoke-tested before upload: the Linux tarball by listing its
   contents and running `--version`, the Windows ZIP by extracting it and
   checking the exit code (the release build has no console) and its file names,
-  and the macOS DMG by mounting it, running `--version`, verifying the signature
-  and checking `lipo -archs` lists both `arm64` and `x86_64`.
+  and the macOS DMG by checking its filesystem is HFS+, mounting it, running
+  `--version`, verifying the signature and checking `lipo -archs` lists both
+  `arm64` and `x86_64`.
 - `release` downloads the `trayscripter-*` artifacts, writes `SHA256SUMS` over
   `*.tar.gz *.dmg *.zip`, and publishes the release (draft on dispatch).
 
@@ -333,7 +334,8 @@ a consumer's plain `nix flake update` re-evaluates it and moves to the release
 it names. `scripts/release-hashes.sh` writes it from the published artifacts:
 the Linux tarballs and the universal DMG (both Darwin systems share the DMG;
 Windows artifacts are not used by Nix). `nix/binary.nix` unpacks the tarball on
-Linux and the DMG with `undmg` on macOS.
+Linux and the DMG with `undmg` on macOS. `scripts/dmg-macos.sh` creates the DMG
+with an HFS+ filesystem (`-fs HFS+`) because `undmg` cannot read APFS.
 
 The nightly is not in this flake. `scripts/nightly-flake.sh` generates a
 self-contained flake tarball (with `nix/binary.nix` and
@@ -408,4 +410,4 @@ https://matroc.github.io/trayscripter/trayscripter.flatpakrepo` and install
 | `scripts/flatpak-manifest.sh` | `<version> [--source-dir <dir>]` | Downloads (or hashes local) Linux tarballs; writes the manifest to stdout; rewrites the metainfo release line | `release.sh`, `deploy-flatpak.yml` |
 | `scripts/nightly-flake.sh` | `<dist-dir> <out-dir>` | Reads `dist/SHA256SUMS` and `Cargo.toml`; writes `flake.nix`, copies `nix/binary.nix` and `modules/home-manager.nix`, packs `flake.tar.gz` | `ci.yml` |
 | `scripts/bundle-macos.sh` | `<binary> <out-dir> <version>` | Builds and ad-hoc signs `Trayscripter.app` | `release.yml`, `ci.yml` |
-| `scripts/dmg-macos.sh` | `<app> <out-dir> <file-name>` | Builds the drag-to-Applications DMG with `hdiutil` | `ci.yml`, `release.yml` |
+| `scripts/dmg-macos.sh` | `<app> <out-dir> <file-name>` | Builds the drag-to-Applications HFS+ DMG with `hdiutil -fs HFS+` | `ci.yml`, `release.yml` |

@@ -10,4 +10,5 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -R "$app" "$stage/"
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname Trayscripter -srcfolder "$stage" -ov -format UDZO "$out/$file"
+# HFS+ is required because `undmg` (used by nix/binary.nix) cannot unpack APFS.
+hdiutil create -volname Trayscripter -fs HFS+ -srcfolder "$stage" -ov -format UDZO "$out/$file"
